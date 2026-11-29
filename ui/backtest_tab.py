@@ -117,11 +117,12 @@ def render(names: Optional[Dict[str, str]] = None) -> None:
                 "전략 엔진 모드",
                 [
                     "자동 감지 (미국장: Dual-Sortino / 국내장: 스윙)",
+                    "미국장 3-Sleeve (User Core 65% + 인컴 30% + SGOV)",
                     "미국장 전용 (Regime-Adaptive Dual-Sortino)",
                     "국내장 전용 (KRX 스윙 & 손절)",
                 ],
-                index=0,
-                help="미국장 종목은 하방 반편차(Downside Risk) 기반 롤링 소티노 및 시장 브레드스 국면 적응형 전략을 사용합니다.",
+                index=1 if is_meritz else 0,
+                help="미국장 3-Sleeve 모드는 User Core(65%) + NAV 안정 가드 고배당 인컴(30%) + SGOV 쉴드(5%~35%)를 사용합니다.",
             )
         with col_f2:
             require_uptrend = st.checkbox(
@@ -144,7 +145,9 @@ def render(names: Optional[Dict[str, str]] = None) -> None:
             st.error("테스트 대상 종목을 최소 1개 이상 입력해주세요.")
             return
 
-        if strategy_choice.startswith("미국장"):
+        if strategy_choice.startswith("미국장 3-Sleeve"):
+            strat_mode = "us_3sleeve"
+        elif strategy_choice.startswith("미국장"):
             strat_mode = "us_adaptive"
         elif strategy_choice.startswith("국내장"):
             strat_mode = "kr_swing"

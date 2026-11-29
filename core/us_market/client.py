@@ -249,14 +249,15 @@ async def get_us_30m_bars(symbol: str, period: str = "1mo") -> pd.DataFrame:
 
 
 def _fetch_daily_bars_sync(symbol: str, period: str = "3mo") -> pd.DataFrame:
-    """일봉 OHLCV 수집.
+    """일봉 OHLCV + 배당반영 수정종가(adj_close) + 배당금(dividends) 수집.
 
-    core/indicators.compute_technical_signal() 표준 포맷(date, open, high, low, close, volume) 반환.
+    core/indicators.compute_technical_signal() 표준 포맷(date, open, high, low, close, volume)에 더해
+    미국장 3-Sleeve 전략의 토탈리턴 스코어링 및 NAV 안정성 검증을 위해 adj_close, dividends 컬럼을 함께 반환한다.
     """
     clean_sym = symbol.strip().upper()
     try:
         t = yf.Ticker(clean_sym)
-        df = t.history(interval="1d", period=period)
+        df = t.history(interval="1d", period=period, auto_adjust=False)
         if df.empty:
             return _fetch_naver_daily_bars_fallback(clean_sym)
 
@@ -268,13 +269,21 @@ def _fetch_daily_bars_sync(symbol: str, period: str = "3mo") -> pd.DataFrame:
             "High": "high",
             "Low": "low",
             "Close": "close",
+            "Adj Close": "adj_close",
             "Volume": "volume",
+            "Dividends": "dividends",
         })
-        for c in ("open", "high", "low", "close", "volume"):
+        if "adj_close" not in df.columns:
+            df["adj_close"] = df["close"]
+        if "dividends" not in df.columns:
+            df["dividends"] = 0.0
+        for c in ("open", "high", "low", "close", "adj_close", "volume", "dividends"):
             if c in df.columns:
                 df[c] = pd.to_numeric(df[c], errors="coerce")
+        df["dividends"] = df["dividends"].fillna(0.0)
+        df["adj_close"] = df["adj_close"].fillna(df["close"])
 
-        df = df[["date", "open", "high", "low", "close", "volume"]].dropna(subset=["close"]).reset_index(drop=True)
+        df = df[["date", "open", "high", "low", "close", "volume", "adj_close", "dividends"]].dropna(subset=["close"]).reset_index(drop=True)
         return df
     except Exception as e:
         fb_df = _fetch_naver_daily_bars_fallback(clean_sym)

@@ -48,6 +48,11 @@ DEFAULT_US_TARGET_WEIGHTS: Dict[str, float] = {
 # 기본 허용 오차 밴드 (±5.0%p)
 DEFAULT_REBALANCE_BAND_PCT = 0.05
 
+# 3-Sleeve 영속 상태 키 (코어 앵커 비중·국면 전환 감지·정기 리밸런싱 주기)
+STATE_US_CORE_ANCHOR = "us_core_anchor_weights_json"
+STATE_US_LAST_REGIME = "us_3sleeve_last_regime"
+STATE_US_LAST_3SLEEVE_REBAL = "us_3sleeve_last_rebal_at"
+
 # 종목별 기본 거래소 매핑 (seed 파일 동적 로드 + 기본값)
 def _load_symbol_exchange_map() -> Dict[str, str]:
     mapping: Dict[str, str] = {
@@ -152,8 +157,80 @@ async def get_us_target_weights(conn) -> Dict[str, float]:
     return us_weights
 
 
-async def set_us_target_weights(conn, weights: Dict[str, float]) -> Dict[str, float]:
-    """미국장 포트폴리오 목표 비중을 업데이트하고 정규화한다 (신규 편입 종목은 portfolio_symbols/us_watchlist에 자동 등록)."""
+async def get_us_core_anchor_weights(conn) -> Dict[str, float]:
+    """3-Sleeve 코어 슬리브(65%)의 영속 기준 비중(User Core Anchor)을 조회한다.
+
+    Risk-Off 대피나 인컴 ETF 일시 로테이션으로 active_target_weights가 변동되어도
+    사용자가 설정·편입·제외한 코어 종목의 상대 비중을 영속 보존한다.
+    저장된 앵커가 없으면 현재 active_target_weights의 코어 종목에서 자동 부트스트랩한다.
+    """
+    from core.us_market.strategy import CASH_PARKING_ETFS, is_income_covered_call_etf
+
+    raw = await db.get_state(conn, STATE_US_CORE_ANCHOR)
+    if raw:
+        try:
+            parsed = json.loads(raw)
+            clean = {
+                k.strip().upper(): float(v)
+                for k, v in parsed.items()
+                if k.strip() and float(v) > 0
+                and k.strip().upper() not in CASH_PARKING_ETFS
+                and not is_income_covered_call_etf(k)
+            }
+            if clean:
+                tot = sum(clean.values())
+                return {k: round(v / tot, 4) for k, v in clean.items()}
+        except Exception:
+            pass
+
+    active = await get_us_target_weights(conn)
+    core_only = {
+        k.upper(): float(v)
+        for k, v in active.items()
+        if float(v) > 0
+        and k.upper() not in CASH_PARKING_ETFS
+        and not is_income_covered_call_etf(k)
+    }
+    if core_only:
+        tot = sum(core_only.values())
+        normed = {k: round(v / tot, 4) for k, v in core_only.items()}
+        await db.set_state(conn, STATE_US_CORE_ANCHOR, json.dumps(normed, ensure_ascii=False))
+        return normed
+    return {}
+
+
+async def save_us_core_anchor_weights(conn, weights: Dict[str, float]) -> Dict[str, float]:
+    """전달된 목표 비중 중 코어 종목의 상대 비중을 정규화해 코어 앵커로 영속 저장한다."""
+    from core.us_market.strategy import CASH_PARKING_ETFS, is_income_covered_call_etf
+
+    core_only = {
+        k.strip().upper(): float(v)
+        for k, v in weights.items()
+        if k.strip() and float(v) > 0
+        and k.strip().upper() not in CASH_PARKING_ETFS
+        and not is_income_covered_call_etf(k)
+    }
+    if not core_only:
+        return {}
+    tot = sum(core_only.values())
+    normed = {k: round(v / tot, 4) for k, v in core_only.items()}
+    await db.set_state(conn, STATE_US_CORE_ANCHOR, json.dumps(normed, ensure_ascii=False))
+    return normed
+
+
+async def set_us_target_weights(
+    conn,
+    weights: Dict[str, float],
+    *,
+    preserve_universe: bool = False,
+    update_core_anchor: bool = True,
+) -> Dict[str, float]:
+    """미국장 포트폴리오 목표 비중을 업데이트하고 정규화한다 (신규 편입 종목은 portfolio_symbols/us_watchlist에 자동 등록).
+
+    - preserve_universe=True: 3-Sleeve 동적 로테이션/Risk-Off로 인컴 ETF가 일시적으로 0%가 되더라도
+      `finish_symbol_removal`을 호출하지 않아 `portfolio_symbols.enabled=1`을 유지(향후 재편입 가능).
+    - update_core_anchor=True: 수동 비중 설정/발굴 승인 시 코어 종목 상대 비중을 코어 앵커에 동기화.
+    """
     if getattr(settings, "DOMESTIC_ONLY", False) or getattr(settings, "BROKER", "kis").lower() != "meritz":
         raise ValueError("국내 전용 계좌에서는 미국장 목표 비중을 설정할 수 없습니다.")
 
@@ -196,11 +273,16 @@ async def set_us_target_weights(conn, weights: Dict[str, float]) -> Dict[str, fl
                 )
 
         prop_id = await db.propose_target_weight(
-            conn, sym, w, proposed_by="user", rationale="미국장 포트폴리오 목표 비중 설정"
+            conn, sym, w, proposed_by="user" if not preserve_universe else "system_3sleeve",
+            rationale="미국장 3-Sleeve 동적 목표 비중 갱신" if preserve_universe else "미국장 포트폴리오 목표 비중 설정",
         )
         await db.decide_target_weight(conn, prop_id, approve=True)
-        if w <= 0:
+        if w <= 0 and not preserve_universe:
             await db.finish_symbol_removal(conn, sym)
+
+    if update_core_anchor:
+        await save_us_core_anchor_weights(conn, clean)
+
     return {k: v for k, v in clean.items() if v > 0}
 
 
@@ -234,12 +316,47 @@ async def add_us_portfolio_symbol(
         clean_exch = SYMBOL_EXCHANGE_MAP.get(clean_sym, "NASD")
     SYMBOL_EXCHANGE_MAP[clean_sym] = clean_exch
 
+    from core.us_market.strategy import CASH_PARKING_ETFS, classify_us_symbol_role, is_income_covered_call_etf
+
     current_weights = await get_us_target_weights(conn)
     other_weights = {k: v for k, v in current_weights.items() if k != clean_sym and v > 0}
+    use_3sleeve = bool(getattr(settings, "US_THREE_SLEEVE_ENABLED", False))
+    added_role = classify_us_symbol_role(clean_sym)
 
     if auto_normalize and other_weights:
         if w >= 1.0:
             new_weights = {clean_sym: 1.0}
+        elif use_3sleeve and added_role not in ("CASH_PARKING",):
+            # 3-Sleeve 슬리브 보존 편입: 같은 슬리브 내부 비중만 비례 조정하여 타 슬리브(코어/인컴/SGOV) 구조를 보존
+            if added_role == "TACTICAL_HIGH_BETA":
+                same_sleeve = {k: v for k, v in other_weights.items() if is_income_covered_call_etf(k)}
+                other_sleeve = {k: v for k, v in other_weights.items() if k not in same_sleeve}
+                sleeve_budget = sum(same_sleeve.values()) if same_sleeve else float(getattr(settings, "US_INCOME_BUDGET_PCT", 0.30))
+            else:
+                same_sleeve = {k: v for k, v in other_weights.items() if k not in CASH_PARKING_ETFS and not is_income_covered_call_etf(k)}
+                other_sleeve = {k: v for k, v in other_weights.items() if k not in same_sleeve}
+                sleeve_budget = sum(same_sleeve.values()) if same_sleeve else float(getattr(settings, "US_CORE_BUDGET_PCT", 0.65))
+
+            if same_sleeve and w < sleeve_budget:
+                rem_sleeve = round(sleeve_budget - w, 4)
+                same_sum = sum(same_sleeve.values())
+                new_weights = {k: round(v, 4) for k, v in other_sleeve.items()}
+                for k, v in same_sleeve.items():
+                    new_weights[k] = round(v / same_sum * rem_sleeve, 4)
+                new_weights[clean_sym] = round(w, 4)
+                diff = round(1.0 - sum(new_weights.values()), 4)
+                if abs(diff) > 0:
+                    anchor = max(same_sleeve, key=lambda k: new_weights.get(k, 0.0))
+                    new_weights[anchor] = round(new_weights[anchor] + diff, 4)
+            else:
+                rem_budget = round(1.0 - w, 4)
+                other_sum = sum(other_weights.values())
+                new_weights = {k: round(v / other_sum * rem_budget, 4) for k, v in other_weights.items()}
+                new_weights[clean_sym] = round(w, 4)
+                diff = round(1.0 - sum(new_weights.values()), 4)
+                if abs(diff) > 0:
+                    anchor = max(other_weights, key=lambda k: new_weights.get(k, 0.0))
+                    new_weights[anchor] = round(new_weights[anchor] + diff, 4)
         else:
             rem_budget = round(1.0 - w, 4)
             other_sum = sum(other_weights.values())
@@ -256,9 +373,12 @@ async def add_us_portfolio_symbol(
     await db.add_portfolio_symbol(conn, clean_sym, market="overseas", exchange=clean_exch)
     for sym_k, weight_v in new_weights.items():
         prop_id = await db.propose_target_weight(
-            conn, sym_k, weight_v, proposed_by="manual", rationale=f"미국장 포트폴리오 수동 편입 ({clean_sym})"
+            conn, sym_k, weight_v, proposed_by="manual", rationale=f"미국장 포트폴리오 수동 편입 ({clean_sym}, {added_role})"
         )
         await db.decide_target_weight(conn, prop_id, approve=True)
+
+    # 코어 앵커 영속 동기화 (향후 3-Sleeve 리밸런싱·국면 복귀 시 신규 편입 코어 종목 자동 반영)
+    await save_us_core_anchor_weights(conn, new_weights)
 
     if auto_normalize and w >= 1.0:
         for old_sym in other_weights:
@@ -320,6 +440,8 @@ async def remove_us_portfolio_symbol(
                     conn, sym_k, weight_v, proposed_by="manual", rationale=f"{clean_sym} 제외 후 100% 재정규화"
                 )
                 await db.decide_target_weight(conn, p_id, approve=True)
+
+    await save_us_core_anchor_weights(conn, remaining)
 
     return {
         "symbol": clean_sym,
@@ -485,6 +607,12 @@ async def analyze_us_portfolio_drift(
     excess_list: List[USPositionStatus] = []
     deficit_list: List[USPositionStatus] = []
 
+    from core.us_market.strategy import CASH_PARKING_ETFS, is_income_covered_call_etf
+
+    use_3sleeve = bool(getattr(settings, "US_THREE_SLEEVE_ENABLED", False))
+    core_ceiling_band = float(getattr(settings, "US_CORE_BAND_CEILING_PCT", 0.12))
+    income_drift_band = float(getattr(settings, "US_INCOME_DRIFT_BAND_PCT", 0.04))
+
     for sym in symbols:
         cur_val = pos_evals.get(sym, 0.0)
         cur_w = (cur_val / total_equity_usd) if total_equity_usd > 0 else 0.0
@@ -492,20 +620,31 @@ async def analyze_us_portfolio_drift(
         drift = cur_w - tgt_w
         cur_qty = pos_qtys.get(sym, 0.0)
         cur_price = quotes.get(sym, 0.0)
-        excess_val = (cur_w - (tgt_w + band_pct)) * total_equity_usd
+
+        is_income_sym = is_income_covered_call_etf(sym)
+        is_cash_sym = sym in CASH_PARKING_ETFS
+        eff_upper_band = (
+            income_drift_band if (use_3sleeve and (is_income_sym or is_cash_sym))
+            else (max(band_pct, core_ceiling_band) if use_3sleeve else band_pct)
+        )
+        excess_val = (cur_w - (tgt_w + eff_upper_band)) * total_equity_usd
 
         h_info = holdings_dict.get(sym, {})
         avg_entry = float(h_info.get("avg_entry_price") or h_info.get("avg_price") or 0.0)
         pnl = ((cur_price - avg_entry) / avg_entry * 100) if avg_entry > 0 and cur_price > 0 else 0.0
 
         if tgt_w == 0.0 and cur_qty > 0:
-            stat_label = "UNMANAGED"
-        elif drift > band_pct:
+            # 3-Sleeve Risk-Off/NAV 이탈로 목표비중 0%가 된 인컴 ETF는 손실 여부와 무관하게 SGOV 대피 매도(EXCESS) 허용
+            if use_3sleeve and is_income_sym:
+                stat_label = "EXCESS"
+            else:
+                stat_label = "UNMANAGED"
+        elif drift > eff_upper_band:
             # 1. 고단가 1주 보호: 초과 금액이 1주 단가보다 작거나, 보유 수량이 1주 이하인 경우 슬림화 매도 불가
             if cur_qty <= 1.0 or (cur_price > 0 and excess_val < cur_price):
                 stat_label = "EXCESS_LOCKED"
-            # 2. 손실 보호 가드: 평단가 대비 마이너스 손실(-1.0% 초과 손실)인 종목은 바닥 강제 손실 확정 방지를 위해 매도 제외
-            elif avg_entry > 0 and cur_price < avg_entry * 0.99:
+            # 2. 손실 보호 가드: 코어 종목이 평단가 대비 마이너스 손실(-1.0% 초과 손실)인 경우 바닥 강제 손실 확정 방지
+            elif (not (use_3sleeve and is_income_sym)) and avg_entry > 0 and cur_price < avg_entry * 0.99:
                 stat_label = "EXCESS_LOSS_LOCKED"
             else:
                 stat_label = "EXCESS"
@@ -575,29 +714,34 @@ def build_us_rebalance_plan(
         rationale = f"일부 종목이 목표비중 대비 +{int(band_pct*100)}%p를 초과하여 초과분 매도 및 저비중 재배치"
 
         for p in excess_positions:
-            excess_pct = p.current_weight - (p.target_weight + band_pct)
-            if excess_pct > 0 and p.current_price > 0:
-                excess_val = excess_pct * total_equity
-                sell_qty = int(math.floor(excess_val / p.current_price))
-                if sell_qty > 0 and sell_qty <= p.qty:
-                    amt = round(sell_qty * p.current_price, 2)
-                    total_sell_usd += amt
-                    post_w = round((p.eval_value_usd - amt) / total_equity, 4)
-                    action_desc = "이익실현" if p.pnl_pct >= 0 else "비중 축소"
-                    pnl_str = f"수익률 {p.pnl_pct:+.1f}%, " if p.avg_price > 0 else ""
-                    items.append(
-                        USRebalanceItem(
-                            symbol=p.symbol,
-                            exchange=p.exchange,
-                            action="SELL",
-                            qty=sell_qty,
-                            estimated_price=p.current_price,
-                            estimated_amount_usd=amt,
-                            reason=f"밴드 상한 초과분 {action_desc} ({pnl_str}{p.current_weight*100:.1f}% -> {post_w*100:.1f}%)",
-                            pre_weight=p.current_weight,
-                            post_weight=post_w,
-                        )
+            if p.target_weight <= 0.0 and p.qty > 0 and p.current_price > 0:
+                # 3-Sleeve Risk-Off 또는 NAV 이탈로 목표비중 0%가 된 인컴 ETF 전량 매도
+                sell_qty = int(math.floor(p.qty))
+                reason_label = f"3-Sleeve Risk-Off/NAV 이탈 전량 대피 ({p.current_weight*100:.1f}% -> 0.0%)"
+            else:
+                excess_pct = p.current_weight - (p.target_weight + band_pct)
+                sell_qty = int(math.floor((excess_pct * total_equity) / p.current_price)) if (excess_pct > 0 and p.current_price > 0) else 0
+                action_desc = "이익실현" if p.pnl_pct >= 0 else "비중 축소"
+                pnl_str = f"수익률 {p.pnl_pct:+.1f}%, " if p.avg_price > 0 else ""
+                reason_label = None
+            if sell_qty > 0 and sell_qty <= p.qty:
+                amt = round(sell_qty * p.current_price, 2)
+                total_sell_usd += amt
+                post_w = round((p.eval_value_usd - amt) / total_equity, 4)
+                final_reason = reason_label or f"밴드 상한 초과분 {action_desc} ({pnl_str}{p.current_weight*100:.1f}% -> {post_w*100:.1f}%)"
+                items.append(
+                    USRebalanceItem(
+                        symbol=p.symbol,
+                        exchange=p.exchange,
+                        action="SELL",
+                        qty=sell_qty,
+                        estimated_price=p.current_price,
+                        estimated_amount_usd=amt,
+                        reason=final_reason,
+                        pre_weight=p.current_weight,
+                        post_weight=post_w,
                     )
+                )
 
     # 2. 신규 가용 달러가 충분하고 저비중 종목이 있는 경우 (CASH_INFLOW) -> 세금 없는 매수 리밸런싱
     elif available_usd >= 30.0 and (inflow_usd >= 30.0 or deficit_positions or force_inflow_rebalance):
@@ -668,6 +812,32 @@ def build_us_rebalance_plan(
                             post_weight=post_w,
                         )
                     )
+
+    # 3-Sleeve 유휴 달러(배당금/부분익절 잔여 현금) SGOV 자동 파킹
+    from core.us_market.strategy import CASH_PARKING_ETFS
+    if getattr(settings, "US_THREE_SLEEVE_ENABLED", False) and getattr(settings, "US_PARK_IDLE_CASH_IN_SGOV", True):
+        residual_after_buys = round(available_usd + total_sell_usd - total_buy_usd, 2)
+        sgov_pos = next((p for p in positions if p.symbol in CASH_PARKING_ETFS and p.current_price > 0), None)
+        already_buying_sgov = any(it.symbol in CASH_PARKING_ETFS and it.action == "BUY" for it in items)
+        if sgov_pos is not None and not already_buying_sgov and residual_after_buys >= sgov_pos.current_price * 1.01:
+            park_qty = int(math.floor(residual_after_buys / sgov_pos.current_price))
+            if park_qty > 0:
+                cost = round(park_qty * sgov_pos.current_price, 2)
+                total_buy_usd += cost
+                post_w = round((sgov_pos.eval_value_usd + cost) / total_equity, 4)
+                items.append(
+                    USRebalanceItem(
+                        symbol=sgov_pos.symbol,
+                        exchange=sgov_pos.exchange,
+                        action="BUY",
+                        qty=park_qty,
+                        estimated_price=sgov_pos.current_price,
+                        estimated_amount_usd=cost,
+                        reason=f"유휴 달러 SGOV 자동 파킹 ({sgov_pos.current_weight*100:.1f}% -> {post_w*100:.1f}%)",
+                        pre_weight=sgov_pos.current_weight,
+                        post_weight=post_w,
+                    )
+                )
 
     projected_residual = round(available_usd + total_sell_usd - total_buy_usd, 2)
 
@@ -905,8 +1075,13 @@ async def propose_us_sortino_optimal_weights(
     top_k: int = 3,
     apply_immediately: bool = False,
 ) -> Dict[str, Any]:
-    """백테스트(4x1Y & 4x6M 전승, Sortino >= 2.52)에서 검증된 국면 적응형 듀얼-소티노(Regime-Adaptive Dual-Sortino)
-    알고리즘으로 현재 계좌 포트폴리오 종목들의 실시간 최적 목표 비중을 진단하고, 선택적으로 즉시 적용한다.
+    """미국장 3-Sleeve (User Core 65% + NAV-Guarded Income Top-2 30% + SGOV Shield 5%~35%)
+    또는 Dual-Sortino 알고리즘으로 현재 계좌 포트폴리오의 실시간 최적 목표 비중을 진단하고, 선택적으로 즉시 적용한다.
+
+    - 일봉은 배당 수정종가(adj_close) + 실제 종가(close)가 모두 포함된 `get_us_daily_bars(..., period="6mo")`를
+      최우선으로 사용하여 토탈리턴 스코어링 및 NAV 안정성 검증의 실전 정합성을 보장한다.
+    - `apply_immediately=True` 적용 시 `preserve_universe=True, update_core_anchor=False`로 저장하여
+      Risk-Off나 로테이션으로 일시 0%가 된 인컴 ETF가 유니버스에서 영구 삭제되지 않고 향후 자동 복귀할 수 있게 한다.
     """
     if getattr(settings, "DOMESTIC_ONLY", False) or getattr(settings, "BROKER", "kis").lower() != "meritz":
         raise ValueError("국내 전용 계좌에서는 미국장 Dual-Sortino 최적 비중을 산출할 수 없습니다.")
@@ -914,7 +1089,10 @@ async def propose_us_sortino_optimal_weights(
     from datetime import timedelta
     import pandas as pd
     from core.backtest.data import HistoricalDataManager
-    from core.us_market.strategy import compute_us_live_optimal_weights
+    from core.us_market.strategy import (
+        compute_us_live_optimal_weights,
+        get_active_us_three_sleeve_config,
+    )
     from core.us_market.client import get_us_daily_bars
 
     current_weights = await get_us_target_weights(conn)
@@ -930,26 +1108,64 @@ async def propose_us_sortino_optimal_weights(
     dm = HistoricalDataManager(conn, client)
     data_by_symbol: Dict[str, pd.DataFrame] = {}
     for sym in symbols:
-        exch = SYMBOL_EXCHANGE_MAP.get(sym, "NASD")
-        df = await dm.get_ohlcv(sym, start_str, today_str, market="overseas", exchange=exch, include_padding=False)
+        df = None
+        # 1) Total Return(adj_close) + Raw Close(NAV)를 동시에 얻기 위해 yfinance 6mo 일봉 최우선 조회
+        try:
+            df_yf = await get_us_daily_bars(sym, period="6mo")
+            if df_yf is not None and not df_yf.empty:
+                df = df_yf.copy()
+                if "date" not in df.columns:
+                    df = df.reset_index().rename(columns={"Date": "date", "Datetime": "date", "index": "date"})
+        except Exception:
+            pass
+        # 2) 실패 시 로컬 DB 캐시/브로커 OHLCV 폴백
         if df is None or df.empty or len(df) < 15:
-            try:
-                df_yf = await get_us_daily_bars(sym, period="6mo")
-                if df_yf is not None and not df_yf.empty:
-                    df = df_yf.copy()
-                    if "date" not in df.columns:
-                        df = df.reset_index().rename(columns={"Date": "date", "Datetime": "date", "index": "date"})
-            except Exception:
-                pass
+            exch = SYMBOL_EXCHANGE_MAP.get(sym, "NASD")
+            df_db = await dm.get_ohlcv(sym, start_str, today_str, market="overseas", exchange=exch, include_padding=False)
+            if df_db is not None and not df_db.empty:
+                df = df_db
         if df is not None and not df.empty:
             data_by_symbol[sym] = df
 
-    diag = compute_us_live_optimal_weights(symbols, data_by_symbol, top_k=top_k)
-    rec_weights = diag.get("recommended_weights", {})
+    use_3sleeve = bool(getattr(settings, "US_THREE_SLEEVE_ENABLED", False))
+    if use_3sleeve:
+        ts_cfg = get_active_us_three_sleeve_config()
+        core_anchor = await get_us_core_anchor_weights(conn)
+        # 활성 인컴 ETF 쿨다운(TR 손절/NAV 붕괴 후 10일) 목록 로드
+        now_ts = time.time()
+        cooldown_syms = set()
+        for sym in symbols:
+            cd_str = await db.get_state(conn, f"us_income_cooldown_until:{sym}")
+            if cd_str:
+                try:
+                    if float(cd_str) > now_ts:
+                        cooldown_syms.add(sym)
+                except ValueError:
+                    pass
+        diag = compute_us_live_optimal_weights(
+            symbols,
+            data_by_symbol,
+            top_k=top_k,
+            user_core_weights=core_anchor,
+            three_sleeve_config=ts_cfg,
+            sl_cooldown_symbols=cooldown_syms,
+        )
+        full_weights_to_apply = diag.get("full_weights") or diag.get("recommended_weights", {})
+    else:
+        diag = compute_us_live_optimal_weights(symbols, data_by_symbol, top_k=top_k)
+        full_weights_to_apply = diag.get("recommended_weights", {})
 
     applied = False
-    if apply_immediately and rec_weights:
-        await set_us_target_weights(conn, rec_weights)
+    if apply_immediately and full_weights_to_apply:
+        await set_us_target_weights(
+            conn,
+            full_weights_to_apply,
+            preserve_universe=use_3sleeve,
+            update_core_anchor=not use_3sleeve,
+        )
+        if use_3sleeve:
+            await db.set_state(conn, STATE_US_LAST_REGIME, str(diag.get("regime", "")))
+            await db.set_state(conn, STATE_US_LAST_3SLEEVE_REBAL, str(time.time()))
         applied = True
 
     return {

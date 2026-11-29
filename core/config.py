@@ -102,6 +102,32 @@ class Settings(BaseSettings):
     TRAILING_ARM_ATR_MULT: float = 1.5           # 고점이 평단 대비 이 배수 x ATR% 이상 올랐을 때만 트레일링 무장
     TRAILING_ARM_FALLBACK_PCT: float = 0.03      # ATR 산출 불가 시 무장 기준 (평단 대비 +3%)
 
+    # --- 미국장 3-Sleeve (User Core + NAV-Guarded Income + SGOV Shield) 전용 파라미터 ---
+    # 국내장 TRAILING_* 파라미터와 완전히 격리되어 상호 간섭을 원천 차단한다.
+    US_THREE_SLEEVE_ENABLED: bool = False             # 메리츠 해외 프로필(.env.meritz)에서 True 활성화
+    US_CORE_BUDGET_PCT: float = 0.65                  # 코어 복리 슬리브 비중 (65%)
+    US_INCOME_BUDGET_PCT: float = 0.30                # 고배당 인컴 슬리브 비중 (30%)
+    US_SGOV_FLOOR_PCT: float = 0.05                   # 강세장 최소 SGOV 현금 쉴드 바닥 비중 (5%)
+    US_CORE_WEIGHT_MODE: str = "user_weights"         # "user_weights" | "blend_50_50" | "equal"
+    US_BREADTH_DEFENSIVE_THRESHOLD: float = 0.30      # 브레드스(MA15) 이하 시 Risk-Off 즉시 SGOV 대피
+    US_REBALANCE_TRADING_DAYS: int = 20               # 인컴/3-Sleeve 정기 리밸런싱 주기 (20거래일 ≈ 월 1회)
+    US_INCOME_TOP_K: int = 2                          # 인컴 슬리브 최대 선정 종목 수 (각 15%, 미충족 슬롯 SGOV 파킹)
+    US_INCOME_NAV_SMA_DAYS: int = 20                  # 커버드콜 NAV 안정성 기준선 (Raw Close SMA20)
+    US_INCOME_NAV_BREAK_PCT: float = 0.96             # NAV 붕괴 방어 매도선 (Raw Close < SMA20 x 0.96)
+    US_INCOME_STOP_LOSS_TR_PCT: float = 0.06          # 인컴 ETF 총수익(TR) 손절 기준 (-6%)
+    US_INCOME_TRAIL_ARM_TR_PCT: float = 0.06          # 인컴 ETF 총수익(TR) 트레일링 무장 기준 (+6%)
+    US_INCOME_TRAIL_DROP_TR_PCT: float = 0.05         # 인컴 ETF 총수익(TR) 고점 대비 트레일링 폭 (-5%)
+    US_CORE_TRAILING_ARM_ATR_MULT: float = 5.5        # 코어 ATR 트레일링 무장 배수 (5.5x ATR)
+    US_CORE_TRAILING_ATR_MULT: float = 4.5            # 코어 ATR 트레일링 폭 배수 (4.5x ATR)
+    US_CORE_TRAILING_MIN_ARM_PCT: float = 0.25        # 코어 트레일링 최소 무장 수익률 (+25%)
+    US_CORE_TRAILING_MIN_PCT: float = 0.08            # 코어 트레일링 폭 하한 (8%)
+    US_CORE_TRAILING_MAX_PCT: float = 0.20            # 코어 트레일링 폭 상한 (20%)
+    US_CORE_TRAILING_UPTREND_MULT: float = 1.25       # 코어 상승추세 트레일링 확장 배수 (1.25x)
+    US_CORE_TRAILING_SELL_RATIO: float = 0.15         # 코어 상승추세 분할 익절 비율 (15% Scale-Out)
+    US_CORE_BAND_CEILING_PCT: float = 0.12            # 코어 종목 과비중 트림 허용 상한 (+12%p)
+    US_INCOME_DRIFT_BAND_PCT: float = 0.04            # 인컴 종목 드리프트 리밸런싱 폭 (+4%p)
+    US_PARK_IDLE_CASH_IN_SGOV: bool = True            # 유휴 달러(배당금/부분익절 현금) SGOV 자동 파킹
+
     # --- 분할 온보딩 매수 (신규 편입/저비중 종목을 시그널 문턱 없이 며칠에 걸쳐 목표비중까지 채움) ---
     ONBOARDING_ENABLED: bool = True
     ONBOARDING_DAYS: int = 3                     # 목표금액을 이 일수로 나눈 만큼을 하루 매수 예산으로 사용 (최적화값)

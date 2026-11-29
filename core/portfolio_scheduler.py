@@ -363,12 +363,69 @@ class PortfolioScheduler:
             await db.set_state(conn, "last_rebalance_trigger_check_at", str(time.time()))
 
             from core.us_market.rebalance import (
+                STATE_US_LAST_3SLEEVE_REBAL,
+                STATE_US_LAST_REGIME,
                 analyze_us_portfolio_drift,
                 build_us_rebalance_plan,
                 execute_us_rebalance_plan,
                 format_us_rebalance_telegram_message,
+                propose_us_sortino_optimal_weights,
             )
             from core.us_market.notifier import get_telegram_config, send_telegram_message_with_result
+
+            # 자동 적용 모드 확인
+            is_auto = settings.AI_REBALANCE_AUTO_APPLY
+            state_val = await db.get_state(conn, "ai_rebalance_auto_apply")
+            if state_val is not None:
+                is_auto = (state_val == "1")
+
+            # 2) 미국장 3-Sleeve 이벤트 기반 Risk-Off 전환 감지 + 20거래일(≈28달력일) 정기 목표비중 갱신
+            if getattr(settings, "US_THREE_SLEEVE_ENABLED", False):
+                try:
+                    last_3s_check_str = await db.get_state(conn, "us_3sleeve_last_regime_check_at")
+                    last_3s_check = float(last_3s_check_str) if last_3s_check_str else 0.0
+                    # 최소 4시간 간격으로 브레드스 국면 점검
+                    if (time.time() - last_3s_check) >= 14400:
+                        await db.set_state(conn, "us_3sleeve_last_regime_check_at", str(time.time()))
+                        diag = await propose_us_sortino_optimal_weights(conn, client=self.client, apply_immediately=False)
+                        cur_regime = str(diag.get("regime") or "")
+                        prev_regime = await db.get_state(conn, STATE_US_LAST_REGIME)
+                        last_3s_rebal_str = await db.get_state(conn, STATE_US_LAST_3SLEEVE_REBAL)
+                        last_3s_rebal = float(last_3s_rebal_str) if last_3s_rebal_str else 0.0
+                        rebal_days_cal = max(14, int(getattr(settings, "US_REBALANCE_TRADING_DAYS", 20) * 1.4))
+
+                        regime_flipped = bool(prev_regime and cur_regime and prev_regime != cur_regime)
+                        periodic_due = (time.time() - last_3s_rebal) >= (rebal_days_cal * 86400)
+
+                        if regime_flipped or periodic_due:
+                            trigger_lbl = f"국면 전환({prev_regime} -> {cur_regime})" if regime_flipped else f"{getattr(settings, 'US_REBALANCE_TRADING_DAYS', 20)}거래일 정기 갱신"
+                            if is_auto:
+                                await propose_us_sortino_optimal_weights(conn, client=self.client, apply_immediately=True)
+                                logger.info(f"🇺🇸 3-Sleeve 목표비중 자동 갱신 완료 ({trigger_lbl})")
+                            else:
+                                token, chat_id = get_telegram_config()
+                                if token and chat_id:
+                                    sb = diag.get("sleeve_breakdown", {})
+                                    rec_w = diag.get("recommended_weights", {})
+                                    w_lines = ", ".join(f"{k}:{v*100:.1f}%" for k, v in sorted(rec_w.items(), key=lambda x: -x[1])[:8])
+                                    alert_txt = (
+                                        f"[미국장 3-Sleeve 비중 갱신 권고]\n"
+                                        f"- 사유: {trigger_lbl}\n"
+                                        f"- 국면: {diag.get('regime_label')}\n"
+                                        f"- 슬리브 구성: 코어 {sb.get('core_weight', 0)*100:.1f}% / 인컴 {sb.get('income_weight', 0)*100:.1f}% / SGOV {sb.get('sgov_weight', 0)*100:.1f}%\n"
+                                        f"- 권장 비중: {w_lines}"
+                                    )
+                                    await asyncio.to_thread(
+                                        send_telegram_message_with_result, token, chat_id, alert_txt, parse_mode=""
+                                    )
+                                # 수동 모드에서도 동일 국면 중복 알림 방지용 기준 시각/국면 기록
+                                await db.set_state(conn, STATE_US_LAST_REGIME, cur_regime)
+                                if periodic_due:
+                                    await db.set_state(conn, STATE_US_LAST_3SLEEVE_REBAL, str(time.time()))
+                        elif not prev_regime and cur_regime:
+                            await db.set_state(conn, STATE_US_LAST_REGIME, cur_regime)
+                except Exception as s3_err:
+                    logger.warning(f"미국장 3-Sleeve 국면 점검 중 예외: {s3_err}")
 
             drift = await analyze_us_portfolio_drift(conn, client=self.client)
             plan = build_us_rebalance_plan(drift)
@@ -385,12 +442,6 @@ class PortfolioScheduler:
                         )
                         await db.set_state(conn, "us_last_rebalance_alerted_at", str(time.time()))
                         logger.info(f"🇺🇸 메리츠 포트폴리오 스케줄러: {plan.trigger_type} 텔레그램 브리핑 완료")
-
-                # 자동 적용 모드인 경우 정규장 시간에 자동 집행
-                is_auto = settings.AI_REBALANCE_AUTO_APPLY
-                state_val = await db.get_state(conn, "ai_rebalance_auto_apply")
-                if state_val is not None:
-                    is_auto = (state_val == "1")
 
                 if is_auto:
                     exec_res = await execute_us_rebalance_plan(conn, plan, client=self.client)

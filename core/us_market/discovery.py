@@ -658,7 +658,14 @@ async def propose_us_discovery_portfolio_weights(
       전체 비중 합계가 정확히 100%(1.0)가 되도록 기존 목표 비중을 비례 스케일링(희석)하여
       신규 달러 입금분이나 이익실현 재원이 자연스럽게 신규 주도주로 흘러가도록 설계한다.
     """
+    from core.config import settings
     from core.us_market.rebalance import DEFAULT_US_TARGET_WEIGHTS
+    from core.us_market.strategy import (
+        CASH_PARKING_ETFS,
+        classify_us_symbol_role,
+        get_active_us_three_sleeve_config,
+        is_income_covered_call_etf,
+    )
 
     active_weights = await db.get_active_target_weights(conn)
     init_weights: Dict[str, float] = {}
@@ -689,40 +696,100 @@ async def propose_us_discovery_portfolio_weights(
         ][:1]
         eligible_new = fallback_new
 
-    total_new_weight = round(len(eligible_new) * new_pick_weight_each, 4)
-    scale_factor = max(0.5, 1.0 - total_new_weight)
+    use_3sleeve = bool(getattr(settings, "US_THREE_SLEEVE_ENABLED", False))
+    ts_cfg = get_active_us_three_sleeve_config() if use_3sleeve else None
 
+    added_syms: List[str] = [c["symbol"] for c in eligible_new]
     proposed: Dict[str, float] = {}
-    for sym, w in init_weights.items():
-        proposed[sym] = round(w * scale_factor, 4)
 
-    added_syms: List[str] = []
-    for c in eligible_new:
-        s = c["symbol"]
-        proposed[s] = round(new_pick_weight_each, 4)
-        added_syms.append(s)
+    if use_3sleeve and ts_cfg is not None:
+        # 3-Sleeve 슬리브 예산 보존형 편입:
+        # 신규 발굴 성장주는 코어 슬리브(65%) 내부에서만 희석 편입하여 인컴(30%)과 SGOV 쉴드(>=5%) 구조를 유지한다.
+        existing_core = {
+            s: w for s, w in init_weights.items()
+            if s not in CASH_PARKING_ETFS and not is_income_covered_call_etf(s)
+        }
+        existing_non_core = {
+            s: w for s, w in init_weights.items()
+            if s not in existing_core
+        }
+        core_budget = sum(existing_core.values()) if existing_core else ts_cfg.core_budget
+        # 신규 추가 종목이 코어인지 인컴인지 역할에 따라 분리
+        new_core_syms = [
+            c["symbol"] for c in eligible_new
+            if not is_income_covered_call_etf(c["symbol"], name=c.get("name", ""), universe_tag=c.get("universe_tag", ""))
+            and c["symbol"] not in CASH_PARKING_ETFS
+        ]
+        new_inc_syms = [s for s in added_syms if s not in new_core_syms]
+
+        # 기존 비코어(인컴/SGOV) 비중은 우선 보존
+        for s, w in existing_non_core.items():
+            proposed[s] = round(w, 4)
+
+        # 코어 슬리브 내부 비례 희석
+        if new_core_syms:
+            new_core_total = min(core_budget * 0.45, len(new_core_syms) * new_pick_weight_each)
+            per_new_core = round(new_core_total / len(new_core_syms), 4)
+            rem_core_budget = max(0.0, core_budget - per_new_core * len(new_core_syms))
+            old_core_sum = sum(existing_core.values())
+            for s, w in existing_core.items():
+                proposed[s] = round((w / old_core_sum) * rem_core_budget, 4) if old_core_sum > 0 else 0.0
+            for s in new_core_syms:
+                proposed[s] = per_new_core
+        else:
+            for s, w in existing_core.items():
+                proposed[s] = round(w, 4)
+
+        # 신규 인컴 ETF가 제안된 경우 인컴 슬리브 내부에서만 분배
+        if new_inc_syms:
+            inc_existing = {s: w for s, w in existing_non_core.items() if is_income_covered_call_etf(s)}
+            inc_budget = sum(inc_existing.values()) if inc_existing else ts_cfg.income_budget
+            per_new_inc = round(min(inc_budget * 0.5, new_pick_weight_each * len(new_inc_syms)) / len(new_inc_syms), 4)
+            rem_inc = max(0.0, inc_budget - per_new_inc * len(new_inc_syms))
+            old_inc_sum = sum(inc_existing.values())
+            for s, w in inc_existing.items():
+                proposed[s] = round((w / old_inc_sum) * rem_inc, 4) if old_inc_sum > 0 else 0.0
+            for s in new_inc_syms:
+                proposed[s] = per_new_inc
+    else:
+        total_new_weight = round(len(eligible_new) * new_pick_weight_each, 4)
+        scale_factor = max(0.5, 1.0 - total_new_weight)
+
+        for sym, w in init_weights.items():
+            proposed[sym] = round(w * scale_factor, 4)
+
+        for c in eligible_new:
+            s = c["symbol"]
+            proposed[s] = round(new_pick_weight_each, 4)
 
     # 합계 1.0 정밀 보정
     total_w = sum(proposed.values())
     if total_w > 0 and abs(total_w - 1.0) > 1e-5:
-        first_key = next(iter(proposed))
-        proposed[first_key] = round(proposed[first_key] + (1.0 - total_w), 4)
+        anchor_key = max(proposed, key=lambda k: proposed[k])
+        proposed[anchor_key] = round(proposed[anchor_key] + (1.0 - total_w), 4)
 
     items_detail: List[Dict[str, Any]] = []
     for sym, new_w in sorted(proposed.items(), key=lambda x: x[1], reverse=True):
         prev_w = init_weights.get(sym, 0.0)
         c_info = cand_map.get(sym, {})
         is_new = sym in added_syms
+        role = classify_us_symbol_role(sym, name=c_info.get("name", ""), universe_tag=c_info.get("universe_tag", ""))
+        sleeve_label = (
+            "현금쉴드(SGOV)" if role == "CASH_PARKING"
+            else ("인컴 슬리브" if role == "TACTICAL_HIGH_BETA" else "코어 슬리브")
+        )
         items_detail.append({
             "symbol": sym,
             "name": c_info.get("name", sym),
             "sector": c_info.get("sector", "포트폴리오 코어"),
+            "sleeve": sleeve_label,
+            "role": role,
             "prev_weight": round(prev_w, 4),
             "new_weight": round(new_w, 4),
             "delta_weight": round(new_w - prev_w, 4),
             "total_score": c_info.get("total_score", 0.0),
             "grade": c_info.get("grade", "-"),
-            "action": "✨ 신규 발굴 편입 (ADD)" if is_new else "🛡️ 코어 유지 (INIT)",
+            "action": f"✨ 신규 발굴 편입 ({sleeve_label})" if is_new else f"🛡️ 기존 유지 ({sleeve_label})",
             "thesis": c_info.get("thesis", "기존 포트폴리오 코어 자산"),
         })
 
@@ -730,10 +797,11 @@ async def propose_us_discovery_portfolio_weights(
         added_desc = ", ".join(
             f"{s}({cand_map.get(s, {}).get('total_score', 0):.1f}점)" for s in added_syms
         )
+        sleeve_note = " (3-Sleeve 코어 65% / 인컴 30% / SGOV 쉴드 예산 구조 유지)" if use_3sleeve else ""
         summary_reason = (
-            f"기존 초기 포트폴리오({len(init_weights)}종목)를 코어로 유지하면서, "
+            f"기존 포트폴리오({len(init_weights)}종목)를 유지하면서, "
             f"5대 멀티팩터 발굴 엔진이 포착한 글로벌 주도주 [{added_desc}]를 "
-            f"각 {new_pick_weight_each*100:.0f}% 목표 비중으로 신규 편입(ADD) 제안합니다."
+            f"신규 편입(ADD) 제안합니다{sleeve_note}."
         )
     else:
         summary_reason = "현재 보유 포트폴리오가 최상위 점수를 유지 중이므로 기존 비중을 유지합니다."

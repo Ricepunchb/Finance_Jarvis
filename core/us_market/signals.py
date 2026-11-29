@@ -82,18 +82,47 @@ def evaluate_us_exit_guard(
     avg_entry_price: Optional[float],
     peak_price: Optional[float],
     atr_pct: Optional[float] = None,
+    *,
+    symbol: Optional[str] = None,
+    nav_sma20: Optional[float] = None,
 ) -> Optional[Dict[str, Any]]:
     """보유자의 손절 및 트레일링 익절 조건을 평가한다.
 
-    1. 손절: 고정 손절선 대신 ATR(변동성) 기반 동적 손절선 적용 (노이즈에 robust하게 대응).
-       - 기본 손절선(기본 -6%~-8%)과 변동성(2.0x ATR) 중 큰 값을 손절 폭으로 채택 (최대 15% 상한).
-    2. 트레일링 익절: 진입 후 고점(+3% 이상 또는 ATR 배수) 달성 후 고점 대비 ATR 기반 하락 시 발동.
+    - 고배당 커버드콜(인컴 슬리브, 3-Sleeve 활성 시): NAV 붕괴(Close < SMA20 × 0.96) 및 TR 손절(-6%)/트레일링(+6%/-5%) 우선 적용.
+    - 일반/코어 종목:
+      1. 손절: ATR 변동성 기반 동적 손절선(2.0x ATR, 상한 15%).
+      2. 트레일링 익절: 진입 후 고점이 무장 기준 이상 달성 후 고점 대비 ATR 기반 하락 시 발동.
     """
     if not avg_entry_price or avg_entry_price <= 0 or current_price <= 0:
         return None
 
     pnl_pct = (current_price - avg_entry_price) / avg_entry_price
     effective_peak = max(peak_price or avg_entry_price, avg_entry_price, current_price)
+
+    if symbol and getattr(settings, "US_THREE_SLEEVE_ENABLED", False):
+        from core.us_market.strategy import (
+            classify_us_symbol_role,
+            evaluate_us_income_guard,
+            get_active_us_three_sleeve_config,
+        )
+        if classify_us_symbol_role(symbol) == "TACTICAL_HIGH_BETA":
+            ts_cfg = get_active_us_three_sleeve_config()
+            inc_dec = evaluate_us_income_guard(
+                current_price=current_price,
+                nav_sma20=nav_sma20,
+                entry_tr_price=avg_entry_price,
+                peak_tr_price=effective_peak,
+                current_tr_price=current_price,
+                config=ts_cfg,
+            )
+            if inc_dec is not None:
+                trig = "STOP_LOSS" if inc_dec.trigger_cooldown else "TRAILING_TAKE_PROFIT"
+                return {
+                    "trigger": trig,
+                    "pnl_pct": round(pnl_pct * 100, 2),
+                    "reason": f"🛡️ [{inc_dec.reason}] {inc_dec.detail}",
+                }
+            return None
 
     # 1. ATR 변동성 기반 동적 손절 검사 (3번 안: 노이즈에 robust하게 대응)
     base_stop = abs(settings.STOP_LOSS_PCT)
@@ -263,7 +292,14 @@ def compute_us_signals(
         combined_action = "HOLD"
         strength = 0.0
     else:
-        exit_info = evaluate_us_exit_guard(current_price, avg_price, peak_price, atr_pct)
+        exit_info = evaluate_us_exit_guard(
+            current_price,
+            avg_price,
+            peak_price,
+            atr_pct,
+            symbol=clean_sym,
+            nav_sma20=us_sortino_sig.get("nav_sma20") if us_sortino_sig else None,
+        )
 
     # 6. 매수 확증 캔들 필터 검사 (4번 안: 노이즈 휩소 및 조기 매수 차단)
     is_buy_confirmed = True

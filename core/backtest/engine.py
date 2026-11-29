@@ -134,6 +134,21 @@ class BacktestEngine:
             from core.backtest.us_strategy import is_us_portfolio
             effective_mode = "us_adaptive" if is_us_portfolio(self.symbols) else "kr_swing"
 
+        if effective_mode == "us_3sleeve":
+            from core.backtest.us_strategy import run_us_three_sleeve_backtest
+            from core.us_market.strategy import get_active_us_three_sleeve_config
+            return run_us_three_sleeve_backtest(
+                symbols=self.symbols,
+                data_by_symbol=self.data,
+                start_date=start_date,
+                end_date=end_date,
+                initial_cash=self.initial_cash,
+                target_weights=self.target_weights,
+                fee_rate=self.fee_rate,
+                slippage_pct=self.slippage_pct,
+                config=get_active_us_three_sleeve_config(),
+            )
+
         if effective_mode == "us_adaptive":
             from core.backtest.us_strategy import run_us_adaptive_backtest
             return run_us_adaptive_backtest(

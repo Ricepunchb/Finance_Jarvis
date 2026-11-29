@@ -1001,9 +1001,18 @@ class TradingEngine:
         # --- 손절/트레일링익절: 쿨다운/일일손실한도보다 먼저, 그것들과 무관하게 평가한다.
         # 해외는 시장가 미지원(FX 리스크로 의도적 배제)이라 직전가 대비 소폭 할인된 지정가로
         # 체결확률을 확보한다. 메리츠 해외 계좌는 순수 USD 기준, KIS 프록시는 원화(KRW) 기준으로 일관되게 비교한다.
-        from core.us_market.strategy import CASH_PARKING_ETFS, evaluate_us_live_symbol_signal
+        from core.us_market.strategy import (
+            CASH_PARKING_ETFS,
+            classify_us_symbol_role,
+            evaluate_us_income_guard,
+            evaluate_us_live_symbol_signal,
+            get_active_us_three_sleeve_config,
+        )
 
         is_cash_parking_etf = symbol.strip().upper() in CASH_PARKING_ETFS
+        sym_role = classify_us_symbol_role(symbol)
+        use_3sleeve = bool(getattr(settings, "US_THREE_SLEEVE_ENABLED", False))
+        ts_cfg = get_active_us_three_sleeve_config() if use_3sleeve else None
         df = None
         tech_signal = None
         us_sortino_sig = None
@@ -1018,22 +1027,57 @@ class TradingEngine:
                 df = indicators.chart_rows_to_dataframe_overseas(chart_rows)
                 atr_pct = indicators.compute_atr_pct(df, settings.ATR_LENGTH)
                 tech_signal = indicators.compute_technical_signal(df)
-                us_sortino_sig = evaluate_us_live_symbol_signal(symbol, df)
+                us_sortino_sig = evaluate_us_live_symbol_signal(symbol, df, three_sleeve_config=ts_cfg)
                 is_uptrend = bool(us_sortino_sig.get("is_uptrend") or tech_signal.get("is_uptrend", False))
             except Exception:
                 logger.exception(f"'{symbol}' 일봉 조회 실패 - ATR 없이 고정값으로 청산 평가")
             is_accumulation = (settings.PROFILE_NAME == "isa" or getattr(settings, "ACCUMULATION_MODE", False))
-            # 초단기 국채 파킹 ETF(SGOV 등)는 기계적 손절/트레일링 익절에서 면제
+            exit_decision = None
+            income_exit_cooldown = False
+            # 1) 초단기 국채 파킹 ETF(SGOV 등)는 기계적 손절/트레일링 익절에서 면제
             if is_cash_parking_etf:
                 exit_decision = None
+            # 2) 3-Sleeve 인컴 슬리브(고배당 커버드콜 ETF): NAV 붕괴(SMA20 -4% 이탈) / TR 손절(-6%) / TR 트레일링 익절
+            elif use_3sleeve and sym_role == "TACTICAL_HIGH_BETA" and ts_cfg is not None:
+                nav_sma20 = us_sortino_sig.get("nav_sma20") if us_sortino_sig else None
+                inc_dec = evaluate_us_income_guard(
+                    current_price=price_foreign,
+                    nav_sma20=nav_sma20,
+                    entry_tr_price=eval_avg_price,
+                    peak_tr_price=peak_price,
+                    current_tr_price=eval_price,
+                    config=ts_cfg,
+                )
+                if inc_dec is not None:
+                    exit_decision = exit_guard.ExitDecision(reason=inc_dec.reason, sell_ratio=inc_dec.sell_ratio)
+                    income_exit_cooldown = inc_dec.trigger_cooldown
+            # 3) 코어 슬리브: 완화된 ATR 트레일링 분할 익절 (User Core 15% Scale-Out, ACCUMULATION_MODE=True 시 기계적 손절 면제)
+            elif use_3sleeve and ts_cfg is not None:
+                exit_decision = exit_guard.evaluate_exit(
+                    eval_avg_price,
+                    peak_price,
+                    eval_price,
+                    atr_pct,
+                    is_uptrend=is_uptrend,
+                    accumulation_mode=is_accumulation,
+                    atr_mult=ts_cfg.core_trailing_atr_mult,
+                    arm_atr_mult=ts_cfg.core_trailing_arm_atr_mult,
+                    min_pct=ts_cfg.core_trailing_min_pct,
+                    max_pct=ts_cfg.core_trailing_max_pct,
+                    min_arm_pct=ts_cfg.core_trailing_min_arm_pct,
+                    uptrend_mult=ts_cfg.core_trailing_uptrend_mult,
+                    uptrend_sell_ratio=ts_cfg.core_trailing_sell_ratio_uptrend,
+                )
             else:
                 exit_decision = exit_guard.evaluate_exit(
                     eval_avg_price, peak_price, eval_price, atr_pct, is_uptrend=is_uptrend, accumulation_mode=is_accumulation
                 )
             context["exit_check"] = {
+                "role": sym_role,
                 "eval_avg_price": eval_avg_price, "peak_price": peak_price, "atr_pct": atr_pct,
                 "is_uptrend": is_uptrend,
                 "is_cash_parking_etf": is_cash_parking_etf,
+                "nav_sma20": us_sortino_sig.get("nav_sma20") if us_sortino_sig else None,
                 "fired": exit_decision.reason if exit_decision else None,
                 "sell_ratio": exit_decision.sell_ratio if exit_decision else None,
             }
@@ -1043,6 +1087,12 @@ class TradingEngine:
                     cycle_id, symbol, exchange, target_weight, current_weight, sell_qty,
                     price_foreign, price_krw, avg_price_krw, exit_decision.reason, context,
                 )
+                if income_exit_cooldown:
+                    await db.set_state(
+                        self.conn,
+                        f"us_income_cooldown_until:{symbol.upper()}",
+                        str(time.time() + (ts_cfg.income_sl_cooldown_days if ts_cfg else 10) * 86400),
+                    )
                 if sell_qty < qty:
                     await db.reset_position_peak(self.conn, symbol, eval_price)
                 return

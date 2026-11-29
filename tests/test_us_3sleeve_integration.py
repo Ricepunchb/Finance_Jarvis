@@ -1,0 +1,283 @@
+# tests/test_us_3sleeve_integration.py
+"""미국장 User Core 3-Sleeve 최종 파라미터 및 라이브 파이프라인(발굴→편입→리밸런싱→익절/방어) 유기적 연동 검증."""
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import aiosqlite
+import numpy as np
+import pandas as pd
+import pytest
+
+from core import db, exit_guard
+from core.backtest.us_strategy import run_us_three_sleeve_backtest
+from core.config import Settings, settings
+from core.us_market.strategy import (
+    DEFAULT_US_THREE_SLEEVE_CONFIG,
+    USThreeSleeveConfig,
+    classify_us_symbol_role,
+    compute_us_live_optimal_weights,
+    evaluate_us_income_guard,
+    is_income_covered_call_etf,
+)
+
+
+def _make_bars(dates, start_price, daily_ret, div_every=0, div_amt=0.0):
+    rows = []
+    p = float(start_price)
+    adj = float(start_price)
+    for i, d in enumerate(dates):
+        p *= 1.0 + daily_ret
+        div = 0.0
+        if div_every > 0 and i > 0 and i % div_every == 0:
+            div = div_amt
+            p = max(1.0, p - div)
+        adj *= 1.0 + daily_ret
+        rows.append({
+            "date": pd.to_datetime(d),
+            "open": p * 0.995,
+            "high": p * 1.01,
+            "low": p * 0.99,
+            "close": p,
+            "adj_close": adj,
+            "volume": 100_000.0,
+            "dividends": div,
+        })
+    return pd.DataFrame(rows)
+
+
+def test_env_meritz_loads_user_core_3sleeve_params_without_affecting_kr_defaults():
+    """`.env.meritz`에 확정된 User Core 최종 파라미터가 정확히 반영되고, 기본(KR) 설정은 영향받지 않음을 검증."""
+    # KR 기본값 불변성 검증
+    kr_default = Settings(_env_file=None)
+    assert kr_default.US_THREE_SLEEVE_ENABLED is False
+    assert kr_default.TRAILING_ATR_MULT == 2.5
+    assert kr_default.TRAILING_ARM_FALLBACK_PCT == 0.03
+
+    # .env.meritz 프로파일 검증 (국장 TRAILING_* 미오염 + US_CORE_TRAILING_* 및 3-Sleeve 확정값 반영)
+    meritz_env = Path(".env.meritz")
+    if not meritz_env.exists():
+        pytest.skip(".env.meritz not present")
+    ms = Settings(_env_file=str(meritz_env))
+    assert ms.TRAILING_ATR_MULT == 2.5
+    assert ms.TRAILING_ARM_FALLBACK_PCT == 0.03
+    assert ms.US_THREE_SLEEVE_ENABLED is True
+    assert ms.US_CORE_BUDGET_PCT == 0.65
+    assert ms.US_INCOME_BUDGET_PCT == 0.30
+    assert ms.US_SGOV_FLOOR_PCT == 0.05
+    assert ms.US_CORE_WEIGHT_MODE == "user_weights"
+    assert ms.US_BREADTH_DEFENSIVE_THRESHOLD == 0.30
+    assert ms.US_REBALANCE_TRADING_DAYS == 20
+    assert ms.US_INCOME_TOP_K == 2
+    assert ms.US_INCOME_NAV_BREAK_PCT == 0.96
+    assert ms.US_INCOME_STOP_LOSS_TR_PCT == 0.06
+    assert ms.US_CORE_TRAILING_ARM_ATR_MULT == 5.5
+    assert ms.US_CORE_TRAILING_ATR_MULT == 4.5
+    assert ms.US_CORE_TRAILING_MIN_PCT == 0.08
+    assert ms.US_CORE_TRAILING_MAX_PCT == 0.20
+    assert ms.US_CORE_TRAILING_MIN_ARM_PCT == 0.25
+    assert ms.US_CORE_TRAILING_UPTREND_MULT == 1.25
+    assert ms.US_CORE_TRAILING_SELL_RATIO == 0.15
+    assert ms.US_CORE_BAND_CEILING_PCT == 0.12
+    assert ms.US_PARK_IDLE_CASH_IN_SGOV is True
+
+
+def test_covered_call_role_classification_static_and_dynamic():
+    """기존 커버드콜 ETF 및 향후 신규 발굴 커버드콜 ETF가 자동 인컴 슬리브로 분류되는지 검증."""
+    for sym in ("AMZY", "CHPY", "NVDY", "QDTY", "SDTY", "TSLW", "YANT"):
+        assert classify_us_symbol_role(sym) == "TACTICAL_HIGH_BETA"
+    assert is_income_covered_call_etf("NEWY", name="YieldMax NewCo Option Income Strategy ETF")
+    assert classify_us_symbol_role("NEWY", name="XYZ Covered Call ETF") == "TACTICAL_HIGH_BETA"
+    assert classify_us_symbol_role("SGOV") == "CASH_PARKING"
+    assert classify_us_symbol_role("WMT") == "GROWTH_MACRO_CORE"
+    assert classify_us_symbol_role("SCHD") == "DEFENSIVE_CORE"
+
+
+def test_income_guard_nav_break_tr_sl_and_tr_trailing():
+    """인컴 슬리브 전용 NAV 붕괴(SMA20 -4% 이탈), TR 손절(-6%), TR 트레일링 익절(+6%/-5%) 검증."""
+    cfg = DEFAULT_US_THREE_SLEEVE_CONFIG
+
+    # 1. Total-Return 손절 (-6%)
+    d_sl = evaluate_us_income_guard(
+        current_price=19.5, nav_sma20=20.0, entry_tr_price=100.0, peak_tr_price=101.0, current_tr_price=93.5, config=cfg
+    )
+    assert d_sl is not None and d_sl.reason == "INCOME_STOP_LOSS" and d_sl.trigger_cooldown is True
+
+    # 2. NAV 붕괴 (현재가 < SMA20 * 0.96, 총수익이 아직 -6% 안 돼도 원금 잠식 방어!)
+    d_nav = evaluate_us_income_guard(
+        current_price=18.9, nav_sma20=20.0, entry_tr_price=100.0, peak_tr_price=102.0, current_tr_price=99.0, config=cfg
+    )
+    assert d_nav is not None and d_nav.reason == "INCOME_NAV_BREAK" and d_nav.trigger_cooldown is True
+
+    # 3. Total-Return 트레일링 익절 (+8% 고점 후 -5.5% 하락)
+    d_tp = evaluate_us_income_guard(
+        current_price=20.5, nav_sma20=20.0, entry_tr_price=100.0, peak_tr_price=108.0, current_tr_price=102.0, config=cfg
+    )
+    assert d_tp is not None and d_tp.reason == "INCOME_TRAILING_TP" and d_tp.trigger_cooldown is False
+
+
+def test_3sleeve_optimal_weights_expansion_nav_guard_and_risk_off():
+    """3-Sleeve 목표 비중이 확장 국면(NAV 통과 1종목+미충족 슬롯 SGOV 파킹)과
+    Risk-Off 국면(인컴 30% 전액 SGOV 대피, 코어 65% 보존)을 정확히 계산하는지 검증."""
+    dates = [(datetime(2025, 1, 1) + timedelta(days=i)).strftime("%Y-%m-%d") for i in range(60)]
+    # 확장 국면 데이터: WMT/NVDA 강한 상승, CHPY는 NAV+TR 상승, AMZY는 NAV 하락(원금 잠식!)
+    data_exp = {
+        "WMT": _make_bars(dates, 100.0, 0.004),
+        "NVDA": _make_bars(dates, 120.0, 0.005),
+        "SCHD": _make_bars(dates, 30.0, 0.002),
+        "CHPY": _make_bars(dates, 40.0, 0.005, div_every=10, div_amt=0.10),  # NAV 상승 + TR 상승
+        "AMZY": _make_bars(dates, 20.0, -0.003),                              # NAV 하락 -> 차단되어야 함!
+        "SGOV": _make_bars(dates, 100.0, 0.0002),
+    }
+    user_core = {"WMT": 0.70, "NVDA": 0.20, "SCHD": 0.10}
+    res_exp = compute_us_live_optimal_weights(
+        symbols=list(data_exp.keys()),
+        data_by_symbol=data_exp,
+        user_core_weights=user_core,
+        three_sleeve_config=DEFAULT_US_THREE_SLEEVE_CONFIG,
+    )
+    assert res_exp["regime"] == "THREE_SLEEVE_EXPANSION"
+    assert res_exp["is_defensive"] is False
+    rec = res_exp["recommended_weights"]
+    # 코어 합계 65% (WMT 45.5%, NVDA 13%, SCHD 6.5%)
+    assert abs(res_exp["sleeve_breakdown"]["core_weight"] - 0.65) < 0.01
+    # CHPY만 통과 -> 15% 배정, 미충족 인컴 슬롯 15% + 바닥 5% = SGOV 20%!
+    assert abs(rec.get("CHPY", 0.0) - 0.15) < 0.01
+    assert "AMZY" not in rec
+    assert abs(rec.get("SGOV", 0.0) - 0.20) < 0.01
+    assert abs(sum(rec.values()) - 1.0) < 0.002
+
+    # Risk-Off 국면 데이터: 코어 성장주 하락 -> 브레드스 0.0 <= 0.30
+    data_ro = {
+        "WMT": _make_bars(dates, 100.0, -0.004),
+        "NVDA": _make_bars(dates, 120.0, -0.005),
+        "SCHD": _make_bars(dates, 30.0, -0.001),
+        "CHPY": _make_bars(dates, 40.0, 0.004),
+        "AMZY": _make_bars(dates, 20.0, 0.004),
+        "SGOV": _make_bars(dates, 100.0, 0.0002),
+    }
+    res_ro = compute_us_live_optimal_weights(
+        symbols=list(data_ro.keys()),
+        data_by_symbol=data_ro,
+        user_core_weights=user_core,
+        three_sleeve_config=DEFAULT_US_THREE_SLEEVE_CONFIG,
+    )
+    assert res_ro["regime"] == "THREE_SLEEVE_RISK_OFF"
+    assert res_ro["is_defensive"] is True
+    # Risk-Off 시 인컴 0%, 코어 65% 유지, SGOV 35%로 대피!
+    assert res_ro["sleeve_breakdown"]["income_weight"] == 0.0
+    assert abs(res_ro["sleeve_breakdown"]["core_weight"] - 0.65) < 0.01
+    assert abs(res_ro["sleeve_breakdown"]["sgov_weight"] - 0.35) < 0.01
+
+
+def test_live_pipeline_onboarding_preserve_universe_and_sgov_parking(monkeypatch, tmp_path):
+    """종목 편입(add) -> 코어 앵커 영속 동기화 -> 3-Sleeve Risk-Off(preserve_universe=True로 인컴 ETF 생존)
+    -> 리밸런싱 계획(0% 인컴 전량 매도 + 유휴 달러 SGOV 자동 파킹)의 유기적 연동을 검증."""
+    from core.us_market import rebalance as us_reb
+
+    monkeypatch.setattr(settings, "DOMESTIC_ONLY", False)
+    monkeypatch.setattr(settings, "BROKER", "meritz")
+    monkeypatch.setattr(settings, "US_THREE_SLEEVE_ENABLED", True)
+    monkeypatch.setattr(settings, "US_CORE_BUDGET_PCT", 0.65)
+    monkeypatch.setattr(settings, "US_INCOME_BUDGET_PCT", 0.30)
+    monkeypatch.setattr(settings, "US_SGOV_FLOOR_PCT", 0.05)
+    monkeypatch.setattr(settings, "US_CORE_BAND_CEILING_PCT", 0.12)
+    monkeypatch.setattr(settings, "US_INCOME_DRIFT_BAND_PCT", 0.04)
+    monkeypatch.setattr(settings, "US_PARK_IDLE_CASH_IN_SGOV", True)
+
+    db_path = tmp_path / "test_meritz_3sleeve.db"
+
+    async def run():
+        conn = await aiosqlite.connect(str(db_path))
+        conn.row_factory = aiosqlite.Row
+        await conn.executescript(db.SCHEMA)
+        await db._migrate_add_missing_columns(conn)
+        await conn.commit()
+        try:
+            # 1. 초기 3-Sleeve 포트폴리오 설정
+            init_w = {"WMT": 0.45, "NVDA": 0.20, "CHPY": 0.15, "NVDY": 0.15, "SGOV": 0.05}
+            await us_reb.set_us_target_weights(conn, init_w)
+            anchor1 = await us_reb.get_us_core_anchor_weights(conn)
+            assert set(anchor1.keys()) == {"WMT", "NVDA"}
+
+            # 2. 신규 코어 종목(AMZN, 10%) 수동 편입 -> 인컴(30%)과 SGOV(5%)는 그대로 보존되고 코어(65%) 내부만 조정!
+            add_res = await us_reb.add_us_portfolio_symbol(conn, "AMZN", 0.10, exchange="NASD", auto_normalize=True)
+            w_after = add_res["weights"]
+            assert abs(w_after["AMZN"] - 0.10) < 0.002
+            assert abs(w_after["CHPY"] - 0.15) < 0.002
+            assert abs(w_after["NVDY"] - 0.15) < 0.002
+            assert abs(w_after["SGOV"] - 0.05) < 0.002
+            assert abs((w_after["WMT"] + w_after["NVDA"] + w_after["AMZN"]) - 0.65) < 0.005
+
+            # 코어 앵커에 AMZN이 영속 반영되었는지 검증
+            anchor2 = await us_reb.get_us_core_anchor_weights(conn)
+            assert "AMZN" in anchor2 and anchor2["AMZN"] > 0.14
+
+            # 3. 3-Sleeve Risk-Off 적용 (preserve_universe=True): CHPY/NVDY 비중 0% 되어도 portfolio_symbols.enabled=1 유지!
+            risk_off_w = {"WMT": w_after["WMT"], "NVDA": w_after["NVDA"], "AMZN": w_after["AMZN"], "CHPY": 0.0, "NVDY": 0.0, "SGOV": 0.35}
+            await us_reb.set_us_target_weights(conn, risk_off_w, preserve_universe=True, update_core_anchor=False)
+            cur = await conn.execute("SELECT symbol, enabled FROM portfolio_symbols WHERE symbol IN ('CHPY', 'NVDY')")
+            rows = {r["symbol"]: r["enabled"] for r in await cur.fetchall()}
+            assert rows == {"CHPY": 1, "NVDY": 1}, "Risk-Off로 일시 0%가 된 인컴 ETF가 비활성화되면 안 됩니다!"
+            # 코어 앵커는 Risk-Off에 의해 훼손되지 않음
+            anchor3 = await us_reb.get_us_core_anchor_weights(conn)
+            assert anchor3 == anchor2
+
+            # 4. 리밸런싱 계획 검증: 목표 0% 인컴(CHPY, 손실 중이어도!) 전량 매도 + 유휴 달러 SGOV 자동 파킹
+            positions = [
+                us_reb.USPositionStatus(
+                    symbol="WMT", qty=10, avg_price=100.0, current_price=130.0, eval_value_usd=1300.0,
+                    pnl_pct=30.0, current_weight=0.52, target_weight=0.45, drift_pct=0.07, status="BALANCED",
+                ),
+                us_reb.USPositionStatus(
+                    symbol="CHPY", qty=10, avg_price=50.0, current_price=45.0, eval_value_usd=450.0,
+                    pnl_pct=-10.0, current_weight=0.18, target_weight=0.0, drift_pct=0.18, status="EXCESS",
+                ),
+                us_reb.USPositionStatus(
+                    symbol="SGOV", qty=5, avg_price=100.0, current_price=100.0, eval_value_usd=500.0,
+                    pnl_pct=0.0, current_weight=0.20, target_weight=0.35, drift_pct=-0.15, status="DEFICIT",
+                ),
+            ]
+            drift_mock = {
+                "total_equity_usd": 2500.0,
+                "available_usd": 250.0,
+                "inflow_detected_usd": 0.0,
+                "band_pct": 0.05,
+                "positions": positions,
+                "excess_positions": [positions[1]],
+                "deficit_positions": [positions[2]],
+            }
+            plan = us_reb.build_us_rebalance_plan(drift_mock)
+            assert plan.trigger_type == "BAND_DRIFT"
+            chpy_sells = [it for it in plan.items if it.symbol == "CHPY" and it.action == "SELL"]
+            sgov_buys = [it for it in plan.items if it.symbol == "SGOV" and it.action == "BUY"]
+            assert len(chpy_sells) == 1 and chpy_sells[0].qty == 10
+            assert len(sgov_buys) == 1 and sgov_buys[0].qty >= 6
+        finally:
+            await conn.close()
+
+    asyncio.run(run())
+
+
+def test_run_us_three_sleeve_backtest_smoke():
+    """core/backtest/us_strategy.py의 `run_us_three_sleeve_backtest`가 배당 현금 적립과 함께 정상 완주하는지 검증."""
+    dates = [(datetime(2024, 1, 1) + timedelta(days=i)).strftime("%Y-%m-%d") for i in range(120)]
+    data = {
+        "WMT": _make_bars(dates, 80.0, 0.003, div_every=60, div_amt=0.20),
+        "NVDA": _make_bars(dates, 100.0, 0.004),
+        "CHPY": _make_bars(dates, 40.0, 0.003, div_every=10, div_amt=0.30),
+        "SGOV": _make_bars(dates, 100.0, 0.0002, div_every=21, div_amt=0.40),
+    }
+    res = run_us_three_sleeve_backtest(
+        symbols=list(data.keys()),
+        data_by_symbol=data,
+        start_date="2024-02-15",
+        end_date=dates[-1],
+        initial_cash=50_000.0,
+        target_weights={"WMT": 0.50, "NVDA": 0.15, "CHPY": 0.30, "SGOV": 0.05},
+    )
+    assert res.final_equity > 50_000.0
+    assert res.total_return_pct > 0.0
+    assert len(res.daily_snapshots) > 50
