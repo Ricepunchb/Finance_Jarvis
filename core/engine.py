@@ -336,7 +336,9 @@ class TradingEngine:
             return
 
         cur = await self.conn.execute(
-            "SELECT intent_id, qty FROM order_intents WHERE kis_order_no = ?", (kis_order_no,)
+            "SELECT intent_id, symbol, side, qty, market, reason, kis_order_no "
+            "FROM order_intents WHERE kis_order_no = ?",
+            (kis_order_no,),
         )
         intent = await cur.fetchone()
         if intent is None:
@@ -352,13 +354,31 @@ class TradingEngine:
                 cntg_price = float(row.get("CNTG_UNPR") or 0)
             except ValueError:
                 cntg_qty, cntg_price = 0.0, 0.0
+            fill_ts = time.time()
             await self.conn.execute(
                 "INSERT INTO fills(intent_id, qty, price, filled_at, source) VALUES (?, ?, ?, ?, 'WS')",
-                (intent["intent_id"], cntg_qty, cntg_price, time.time()),
+                (intent["intent_id"], cntg_qty, cntg_price, fill_ts),
             )
             await self.conn.commit()
             status = "FILLED" if cntg_qty >= float(intent["qty"]) else "PARTIALLY_FILLED"
             await db.update_order_intent(self.conn, intent["intent_id"], status=status)
+
+            # 실제 매수/매도 체결 텔레그램 알림 발송
+            if cntg_qty > 0:
+                try:
+                    from core.us_market.notifier import notify_trade_fill
+                    await notify_trade_fill(
+                        side=str(intent["side"] or ""),
+                        symbol=str(intent["symbol"] or row.get("STCK_SHRN_ISCD") or ""),
+                        qty=cntg_qty,
+                        price=cntg_price,
+                        market=str(intent["market"] or "domestic"),
+                        reason=str(intent["reason"] or ""),
+                        order_no=str(kis_order_no or ""),
+                        filled_ts=fill_ts,
+                    )
+                except Exception:
+                    logger.exception("체결통보 텔레그램 알림 발송 중 예외")
 
             # [체결 후 실잔고 재조회 및 더블 체크]
             # 주문이 실제로 체결되었으므로 한투 API를 호출해 실제 잔고를 즉시 더블 체크하고 positions를 확정 갱신한다.

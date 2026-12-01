@@ -161,7 +161,7 @@ def test_us_market_api_endpoints():
 
 
 def test_notify_signal_only_on_change():
-    """동일 시그널 반복 발송 방지 및 시그널 전환 시에만 발송되는지 검증."""
+    """30분 기술 시그널 예고는 허용된 4대 텔레그램 트리거가 아니므로 발송이 차단되는지 검증."""
     import asyncio
     from unittest.mock import AsyncMock, patch
     from core.us_market.notifier import notify_signal_if_needed, _LAST_ALERT_SENT
@@ -186,45 +186,18 @@ def test_notify_signal_only_on_change():
             "action_recommendation": "손절 경고",
         }
 
-        weak_buy_sig = {
-            "symbol": "DEDUP_TEST",
-            "price": 100.0,
-            "combined_action": "BUY",
-            "exit_trigger": "NONE",
-            "strength": 0.45,  # 45% (< 60% 임계치)
-            "action_recommendation": "매수 관심",
-        }
-
         with patch("core.us_market.notifier.send_telegram_message_async", new_callable=AsyncMock) as mock_send:
             mock_send.return_value = (True, "성공")
 
-            # 0. 60% 미만 약한 시그널(45%) -> 발송되지 않아야 함!
-            res0 = await notify_signal_if_needed(
-                weak_buy_sig, token="dummy", chat_id="123", last_alert_key="HOLD:NONE"
-            )
-            assert res0 is False
-            assert mock_send.call_count == 0
-
-            # 1. 60% 이상 강한 시그널(80%)로 BUY 변경 -> 발송되어야 함!
             res1 = await notify_signal_if_needed(
                 buy_sig, token="dummy", chat_id="123", last_alert_key="HOLD:NONE"
             )
-            assert res1 is True
-            assert mock_send.call_count == 1
-
-            # 2. 다음 주기에서도 여전히 BUY 상태 (시그널 변경 없음) -> 발송되지 않아야 함!
             res2 = await notify_signal_if_needed(
-                buy_sig, token="dummy", chat_id="123", last_alert_key="BUY:NONE"
-            )
-            assert res2 is False
-            assert mock_send.call_count == 1  # 발송 횟수 증가 없음!
-
-            # 3. 손절(STOP_LOSS)로 시그널 전환 -> 강도와 무관하게 즉시 발송되어야 함!
-            res3 = await notify_signal_if_needed(
                 stop_sig, token="dummy", chat_id="123", last_alert_key="BUY:NONE"
             )
-            assert res3 is True
-            assert mock_send.call_count == 2
+            assert res1 is False
+            assert res2 is False
+            assert mock_send.call_count == 0
 
     asyncio.run(_run())
 
@@ -1336,6 +1309,231 @@ def test_add_and_remove_us_portfolio_symbol_separation_of_concerns(tmp_path, mon
     # 5. 미등록 종목 삭제 시도 시 404 반환 검증
     r_del_404 = client.delete("/us-market/rebalance/symbols/NOTEXIST")
     assert r_del_404.status_code == 404
+
+
+def test_us_news_watchlist_portfolio_auto_sync_and_manual_delete(tmp_path, monkeypatch):
+    """포트폴리오 종목은 뉴스 모니터링에 자동 등록·보호되고, 수동 추가 종목은 개별 삭제 가능한지 검증."""
+    import asyncio
+    from unittest.mock import AsyncMock
+    from core.config import settings
+
+    test_db = str(tmp_path / "test_news_wl.db")
+    monkeypatch.setattr(settings, "DB_PATH", test_db)
+    monkeypatch.setattr(settings, "DOMESTIC_ONLY", False)
+    monkeypatch.setattr(settings, "BROKER", "meritz")
+    monkeypatch.setattr("api.main.get_us_quote", AsyncMock(return_value={"name": "SPDR S&P 500"}))
+
+    async def init():
+        await db.init_db()
+        conn = await db.get_connection()
+        try:
+            from core.us_market.rebalance import add_us_portfolio_symbol
+            await add_us_portfolio_symbol(conn, "WMT", 0.6, exchange="NYSE", auto_normalize=False)
+            await add_us_portfolio_symbol(conn, "SGOV", 0.4, exchange="AMEX", auto_normalize=False)
+        finally:
+            await conn.close()
+
+    asyncio.run(init())
+    client = TestClient(app)
+
+    # 1. 포트폴리오 등록 종목 WMT, SGOV가 자동으로 뉴스 모니터링 목록에 포함되어야 함
+    r_list = client.get("/us-market/news-watchlist")
+    assert r_list.status_code == 200
+    items = {it["symbol"]: it for it in r_list.json()}
+    assert set(items.keys()) == {"WMT", "SGOV"}
+    assert items["WMT"]["in_portfolio"] is True
+    assert items["WMT"]["can_delete"] is False
+
+    # 2. 포트폴리오 등록 종목 삭제 시도 -> 400 보호
+    r_lock = client.delete("/us-market/news-watchlist/WMT")
+    assert r_lock.status_code == 400
+
+    # 3. 수동 종목 SPY 추가 -> in_portfolio=False, can_delete=True
+    r_add = client.post("/us-market/news-watchlist", json={"symbol": "spy"})
+    assert r_add.status_code == 200
+    assert r_add.json()["symbol"] == "SPY"
+    assert r_add.json()["in_portfolio"] is False
+    assert r_add.json()["can_delete"] is True
+
+    # 4. 수동 종목 SPY 삭제 -> 200 성공
+    r_del = client.delete("/us-market/news-watchlist/SPY")
+    assert r_del.status_code == 200
+    assert r_del.json()["status"] == "deleted"
+
+    # 5. 포트폴리오에서 WMT 제외 시 뉴스 모니터링에서도 자동 해제됨
+    r_rm = client.delete("/us-market/rebalance/symbols/WMT?auto_normalize=true")
+    assert r_rm.status_code == 200
+    r_after = client.get("/us-market/news-watchlist")
+    assert [it["symbol"] for it in r_after.json()] == ["SGOV"]
+
+
+def test_telegram_allowed_4_triggers_only(monkeypatch):
+    """텔레그램 알림이 리밸런싱/실제매수/실제매도/모니터링 종목 서프라이즈 뉴스 4종만 발송하는지 검증."""
+    import asyncio
+    from core.us_market.notifier import (
+        ALLOWED_TELEGRAM_TRIGGERS,
+        _LAST_NEWS_ALERT_SENT,
+        notify_news_surprise_if_needed,
+        notify_rebalance_event,
+        notify_trade_fill,
+    )
+    from core.us_market.surprise import SurpriseAnalysisResult
+
+    assert ALLOWED_TELEGRAM_TRIGGERS == ("REBALANCE", "TRADE_BUY", "TRADE_SELL", "NEWS_SURPRISE")
+
+    sent = []
+
+    def fake_send(token, chat_id, text, parse_mode="", timeout=10):
+        sent.append(text)
+        return True, "ok"
+
+    monkeypatch.setattr("core.us_market.notifier.send_telegram_message_with_result", fake_send)
+    _LAST_NEWS_ALERT_SENT.clear()
+
+    async def _run():
+        # 1. 실제 매수 체결 -> 종목명 함께 발송
+        ok_buy, _ = await notify_trade_fill(
+            side="buy", symbol="WMT", symbol_name="월마트", qty=3, price=95.5, market="overseas",
+            order_no="ORD1001", token="t", chat_id="1",
+        )
+        assert ok_buy is True
+        assert "[실제 매수 체결]" in sent[-1]
+        assert "WMT (월마트)" in sent[-1]
+
+        # 2. 실제 매도 체결 -> 종목명 함께 발송
+        ok_sell, _ = await notify_trade_fill(
+            side="sell", symbol="005930", symbol_name="삼성전자", qty=5, price=72000, market="domestic",
+            order_no="ORD1002", token="t", chat_id="1",
+        )
+        assert ok_sell is True
+        assert "[실제 매도 체결]" in sent[-1]
+        assert "005930 (삼성전자)" in sent[-1]
+
+        # 3. 가상(SHADOW/SIM) 체결 -> 차단
+        ok_shadow, _ = await notify_trade_fill(
+            side="buy", symbol="WMT", qty=1, price=95.5, market="overseas",
+            order_no="SHADOW_999", token="t", chat_id="1",
+        )
+        assert ok_shadow is False
+
+        # 4. 포트폴리오 리밸런싱 발생 -> 종목명 함께 발송
+        ok_reb, _ = await notify_rebalance_event(
+            title="미국장 리밸런싱 집행", summary="현금 유입 매수",
+            weights={"WMT": 0.6, "SGOV": 0.4},
+            executed_orders=[{"symbol": "WMT", "action": "BUY", "qty": 2, "amount": 190.0}],
+            symbol_names={"WMT": "월마트", "SGOV": "iShares 0-3 Month Treasury Bond ETF"},
+            token="t", chat_id="1",
+        )
+        assert ok_reb is True
+        assert "[포트폴리오 리밸런싱 발생]" in sent[-1]
+        assert "WMT (월마트)" in sent[-1]
+        assert "SGOV (iShares 0-3 Month Treasury Bond ETF)" in sent[-1]
+
+        # 5. 서프라이즈 뉴스: 모니터링 외 종목 차단, 모니터링 종목만 발송 (종목명 자동 포함)
+        hi = SurpriseAnalysisResult(
+            surprise_score=86, impact_type="호재", affected_sector_theme="유통",
+            summary_sentences=["월마트 실적 서프라이즈."], rationale="실적 상회",
+        )
+        ok_unmon, _ = await notify_news_surprise_if_needed(
+            symbol="NVDA", analysis=hi, token="t", chat_id="1", monitored_symbols={"WMT", "SGOV"},
+        )
+        assert ok_unmon is False
+
+        ok_mon, _ = await notify_news_surprise_if_needed(
+            symbol="WMT", analysis=hi, token="t", chat_id="1", monitored_symbols={"WMT", "SGOV"},
+        )
+        assert ok_mon is True
+        assert "WMT (월마트)" in sent[-1]
+        assert len(sent) == 4
+
+    asyncio.run(_run())
+
+    # 6. 단순 리밸런싱 계획 브리핑 API는 비활성화 상태 반환
+    client = TestClient(app)
+    r_notify = client.post("/us-market/rebalance/notify", json={})
+    assert r_notify.status_code == 200
+    assert r_notify.json()["status"] == "disabled"
+
+
+def test_engine_on_fill_and_reconciliation_trigger_trade_telegram(tmp_path, monkeypatch):
+    """WS 체결 시 실제 매수/매도 텔레그램이 1회 발송되고, 이후 REST 대조에서는 중복 발송되지 않는지 검증."""
+    import asyncio
+    from unittest.mock import AsyncMock
+    from core.config import settings
+    from core.engine import TradingEngine
+    from core import reconciliation
+
+    test_db = str(tmp_path / "test_fill_tg.db")
+    monkeypatch.setattr(settings, "DB_PATH", test_db)
+    monkeypatch.setattr(settings, "BROKER", "kis")
+    monkeypatch.setattr(settings, "DOMESTIC_ONLY", True)
+
+    calls = []
+
+    async def fake_notify_fill(**kwargs):
+        calls.append(kwargs)
+        return True, "ok"
+
+    monkeypatch.setattr("core.us_market.notifier.notify_trade_fill", fake_notify_fill)
+
+    async def _run():
+        await db.init_db()
+        conn = await db.get_connection()
+        try:
+            cycle_id = await db.new_cycle(conn)
+            intent_id = await db.create_order_intent(
+                conn, cycle_id, "005930", "buy", 2.0, "limit", 70000.0, "매수 테스트", market="domestic"
+            )
+            await db.update_order_intent(conn, intent_id, status="SUBMITTED", kis_order_no="00012345")
+
+            eng = TradingEngine()
+            eng.conn = conn
+            eng.client = None
+
+            # 1. WS 실제 체결 수신 -> 텔레그램 1회 발송
+            await eng._on_fill({
+                "ODER_NO": "00012345",
+                "CNTG_YN": "2",
+                "RFUS_YN": "N",
+                "CNTG_QTY": "2",
+                "CNTG_UNPR": "70000",
+            })
+            assert len(calls) == 1
+            assert calls[0]["side"] == "buy"
+            assert calls[0]["symbol"] == "005930"
+            assert calls[0]["qty"] == 2.0
+
+            # 2. 이미 WS로 전량 체결 기록된 상태에서 REST record_rest_fill 호출 -> 증분 0 -> 중복 발송 없음
+            delta = await db.record_rest_fill(conn, intent_id, 2.0, 70000.0)
+            assert delta == 0.0
+            assert len(calls) == 1
+
+            # 3. WS를 놓친 매도 주문이 REST 대조에서 체결 확정 -> 텔레그램 1회 발송
+            cycle_id2 = await db.new_cycle(conn)
+            sell_id = await db.create_order_intent(
+                conn, cycle_id2, "005930", "sell", 1.0, "limit", 72000.0, "매도 테스트", market="domestic"
+            )
+            await db.update_order_intent(conn, sell_id, status="SUBMITTED", kis_order_no="00054321")
+            monkeypatch.setattr(
+                "core.kis_domestic.get_daily_ccld",
+                AsyncMock(return_value=[{
+                    "odno": "00054321",
+                    "pdno": "005930",
+                    "sll_buy_dvsn_cd": "01",
+                    "ord_qty": "1",
+                    "ord_unpr": "72000",
+                    "tot_ccld_qty": "1",
+                    "avg_prvs": "72000",
+                }]),
+            )
+            await reconciliation.reconcile_unresolved_intents(object(), conn, min_age_sec=0)
+            assert len(calls) == 2
+            assert calls[1]["side"] == "sell"
+            assert calls[1]["qty"] == 1.0
+        finally:
+            await conn.close()
+
+    asyncio.run(_run())
 
 
 

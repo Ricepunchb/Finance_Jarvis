@@ -368,10 +368,8 @@ class PortfolioScheduler:
                 analyze_us_portfolio_drift,
                 build_us_rebalance_plan,
                 execute_us_rebalance_plan,
-                format_us_rebalance_telegram_message,
                 propose_us_sortino_optimal_weights,
             )
-            from core.us_market.notifier import get_telegram_config, send_telegram_message_with_result
 
             # 자동 적용 모드 확인
             is_auto = settings.AI_REBALANCE_AUTO_APPLY
@@ -400,25 +398,11 @@ class PortfolioScheduler:
                         if regime_flipped or periodic_due:
                             trigger_lbl = f"국면 전환({prev_regime} -> {cur_regime})" if regime_flipped else f"{getattr(settings, 'US_REBALANCE_TRADING_DAYS', 20)}거래일 정기 갱신"
                             if is_auto:
+                                # 실제 목표비중 리밸런싱 반영 (내부에서 텔레그램 리밸런싱 이벤트 알림 발송)
                                 await propose_us_sortino_optimal_weights(conn, client=self.client, apply_immediately=True)
                                 logger.info(f"🇺🇸 3-Sleeve 목표비중 자동 갱신 완료 ({trigger_lbl})")
                             else:
-                                token, chat_id = get_telegram_config()
-                                if token and chat_id:
-                                    sb = diag.get("sleeve_breakdown", {})
-                                    rec_w = diag.get("recommended_weights", {})
-                                    w_lines = ", ".join(f"{k}:{v*100:.1f}%" for k, v in sorted(rec_w.items(), key=lambda x: -x[1])[:8])
-                                    alert_txt = (
-                                        f"[미국장 3-Sleeve 비중 갱신 권고]\n"
-                                        f"- 사유: {trigger_lbl}\n"
-                                        f"- 국면: {diag.get('regime_label')}\n"
-                                        f"- 슬리브 구성: 코어 {sb.get('core_weight', 0)*100:.1f}% / 인컴 {sb.get('income_weight', 0)*100:.1f}% / SGOV {sb.get('sgov_weight', 0)*100:.1f}%\n"
-                                        f"- 권장 비중: {w_lines}"
-                                    )
-                                    await asyncio.to_thread(
-                                        send_telegram_message_with_result, token, chat_id, alert_txt, parse_mode=""
-                                    )
-                                # 수동 모드에서도 동일 국면 중복 알림 방지용 기준 시각/국면 기록
+                                # 수동 모드에서는 단순 권고 텔레그램을 발송하지 않고 기준 상태만 기록
                                 await db.set_state(conn, STATE_US_LAST_REGIME, cur_regime)
                                 if periodic_due:
                                     await db.set_state(conn, STATE_US_LAST_3SLEEVE_REBAL, str(time.time()))
@@ -431,18 +415,7 @@ class PortfolioScheduler:
             plan = build_us_rebalance_plan(drift)
 
             if plan.items and plan.trigger_type in ("CASH_INFLOW", "BAND_DRIFT"):
-                last_alert_time_str = await db.get_state(conn, "us_last_rebalance_alerted_at")
-                last_alert_time = float(last_alert_time_str) if last_alert_time_str else 0.0
-                if (time.time() - last_alert_time) > 21600:  # 6시간 쿨다운
-                    token, chat_id = get_telegram_config()
-                    if token and chat_id:
-                        msg = format_us_rebalance_telegram_message(plan)
-                        await asyncio.to_thread(
-                            send_telegram_message_with_result, token, chat_id, msg, parse_mode=""
-                        )
-                        await db.set_state(conn, "us_last_rebalance_alerted_at", str(time.time()))
-                        logger.info(f"🇺🇸 메리츠 포트폴리오 스케줄러: {plan.trigger_type} 텔레그램 브리핑 완료")
-
+                # 단순 계획 브리핑은 발송하지 않고, 실제 리밸런싱이 집행될 때(execute_us_rebalance_plan 내부)만 텔레그램 발송
                 if is_auto:
                     exec_res = await execute_us_rebalance_plan(conn, plan, client=self.client)
                     logger.info(f"🇺🇸 메리츠 포트폴리오 스케줄러 자동 리밸런싱 집행 결과: {exec_res}")

@@ -1195,6 +1195,11 @@ class USNewsScanRequest(BaseModel):
     send_notifications: bool = True
 
 
+class USNewsWatchlistAddRequest(BaseModel):
+    symbol: str
+    name: Optional[str] = None
+
+
 class USRebalancePlanRequest(BaseModel):
     band_pct: float = 0.05
     force_inflow_rebalance: bool = False
@@ -1330,16 +1335,146 @@ async def trigger_us_scan(req: USScanRequest):
     }
 
 
+@app.get("/us-market/news-watchlist")
+async def get_us_news_watchlist():
+    """글로벌 뉴스 모니터링 종목 목록 조회 (포트폴리오 활성 해외 종목 자동 동기화 포함)."""
+    conn = await db.get_connection()
+    try:
+        items = await db.list_us_news_watchlist(conn, sync_portfolio=True)
+        return items
+    finally:
+        await conn.close()
+
+
+@app.post("/us-market/news-watchlist")
+async def add_us_news_watchlist(req: USNewsWatchlistAddRequest):
+    """글로벌 뉴스 모니터링 종목 수동 추가."""
+    clean_sym = (req.symbol or "").strip().upper()
+    if not clean_sym or " " in clean_sym or any("\uac00" <= ch <= "\ud7a3" for ch in clean_sym):
+        raise HTTPException(status_code=400, detail="유효한 미국 주식 티커 심볼(예: AAPL, SPY, NVDA)을 입력하세요.")
+
+    conn = await db.get_connection()
+    try:
+        name = (req.name or "").strip()
+        if not name or name == clean_sym:
+            try:
+                q = await get_us_quote(clean_sym)
+                name = (q.get("name") or clean_sym).strip()
+            except Exception:
+                name = clean_sym
+        item = await db.upsert_us_news_watchlist_item(
+            conn=conn,
+            symbol=clean_sym,
+            name=name,
+            source="manual",
+            enabled=1,
+        )
+        return {"status": "ok", **item}
+    finally:
+        await conn.close()
+
+
+@app.delete("/us-market/news-watchlist/{symbol}")
+async def delete_us_news_watchlist(symbol: str):
+    """글로벌 뉴스 모니터링 종목 삭제 (포트폴리오 등록 종목은 자동 유지 대상이므로 삭제 불가)."""
+    conn = await db.get_connection()
+    try:
+        deleted, reason = await db.delete_us_news_watchlist_item(conn, symbol)
+        if reason == "PORTFOLIO_LOCKED":
+            raise HTTPException(
+                status_code=400,
+                detail="포트폴리오에 등록된 종목은 자동으로 뉴스 모니터링에 유지되어 삭제할 수 없습니다. 포트폴리오에서 먼저 제외해 주세요.",
+            )
+        if not deleted:
+            raise HTTPException(status_code=404, detail="뉴스 모니터링 목록에 해당 종목이 없습니다.")
+        return {"status": "deleted", "symbol": symbol.strip().upper()}
+    finally:
+        await conn.close()
+
+
 @app.get("/us-market/news-alerts")
-async def get_us_news_alerts(limit: int = 50, symbol: Optional[str] = None):
-    """최근 발송된 미국장 글로벌 뉴스 서프라이즈 알림 목록 조회."""
+async def get_us_news_alerts(
+    limit: int = 50,
+    symbol: Optional[str] = None,
+    only_monitored: bool = False,
+):
+    """최근 포착된 미국장 글로벌 뉴스 서프라이즈 알림 목록 조회 (계좌 DB + 공유 인텔 DB 병합)."""
     conn = await db.get_connection()
     try:
         clean_sym = None if not symbol or symbol.upper() == "ALL" else symbol.strip().upper()
-        alerts = await db.list_us_news_alerts(conn, limit=limit, symbol=clean_sym)
-        return alerts
+        monitored_set: Optional[set[str]] = None
+        if only_monitored and not clean_sym:
+            wl = await db.list_us_news_watchlist(conn, sync_portfolio=True)
+            monitored_set = {it["symbol"].upper() for it in wl if it.get("enabled", 1)}
+
+        alerts = await db.list_us_news_alerts(conn, limit=limit * 2, symbol=clean_sym)
     finally:
         await conn.close()
+
+    # 공유 인텔 DB(jarvis_intel.db)의 75점 이상 US 서프라이즈 사건 노드도 병합
+    seen_keys = {
+        (str(a.get("symbol", "")).upper(), str(a.get("title", "")).strip().lower())
+        for a in alerts
+    }
+    try:
+        from core.intel import db as intel_db
+        intel_path = intel_db.resolve_intel_db_path()
+        if intel_path.exists():
+            iconn = await intel_db.get_intel_connection()
+            try:
+                if clean_sym:
+                    cur = await iconn.execute(
+                        """
+                        SELECT node_id, symbol, canonical_title, surprise_score, impact_type,
+                               affected_sector, summary_ko, created_at
+                        FROM news_event_nodes
+                        WHERE market = 'US' AND surprise_score >= 75 AND symbol = ?
+                        ORDER BY created_at DESC LIMIT ?
+                        """,
+                        (clean_sym, limit),
+                    )
+                else:
+                    cur = await iconn.execute(
+                        """
+                        SELECT node_id, symbol, canonical_title, surprise_score, impact_type,
+                               affected_sector, summary_ko, created_at
+                        FROM news_event_nodes
+                        WHERE market = 'US' AND surprise_score >= 75
+                        ORDER BY created_at DESC LIMIT ?
+                        """,
+                        (limit * 2,),
+                    )
+                for r in await cur.fetchall():
+                    sym_u = str(r["symbol"] or "").upper()
+                    title_s = str(r["canonical_title"] or "").strip()
+                    key = (sym_u, title_s.lower())
+                    if key in seen_keys:
+                        continue
+                    seen_keys.add(key)
+                    alerts.append({
+                        "id": r["node_id"],
+                        "cluster_id": r["node_id"],
+                        "symbol": sym_u,
+                        "title": title_s,
+                        "surprise_score": int(r["surprise_score"] or 0),
+                        "impact_type": r["impact_type"] or "중립",
+                        "affected_sector": r["affected_sector"] or "글로벌 거시경제",
+                        "summary": r["summary_ko"] or "",
+                        "source": "외신 종합 (Intel)",
+                        "cluster_count": 1,
+                        "published_at": r["created_at"],
+                        "sent_at": r["created_at"],
+                    })
+            finally:
+                await iconn.close()
+    except Exception:
+        pass
+
+    if monitored_set is not None:
+        alerts = [a for a in alerts if str(a.get("symbol", "")).upper() in monitored_set]
+
+    alerts.sort(key=lambda a: float(a.get("sent_at") or 0.0), reverse=True)
+    return alerts[:limit]
 
 
 @app.post("/us-market/scan-news")
@@ -1430,30 +1565,11 @@ async def execute_us_rebalance_endpoint(req: USRebalanceExecuteRequest):
 
 @app.post("/us-market/rebalance/notify")
 async def notify_us_rebalance_endpoint(req: USRebalancePlanRequest):
-    """현재 리밸런싱 계획을 텔레그램으로 브리핑 발송."""
-    from core.us_market.rebalance import (
-        analyze_us_portfolio_drift,
-        build_us_rebalance_plan,
-        format_us_rebalance_telegram_message,
-    )
-    from core.us_market.notifier import get_telegram_config, send_telegram_message_with_result
-    conn = await db.get_connection()
-    try:
-        client = engine.client if getattr(engine, "is_meritz", False) else None
-        drift = await analyze_us_portfolio_drift(conn, client=client, band_pct=req.band_pct)
-        plan = build_us_rebalance_plan(drift, force_inflow_rebalance=req.force_inflow_rebalance)
-        msg = format_us_rebalance_telegram_message(plan)
-
-        token, chat_id = get_telegram_config()
-        if not token or not chat_id:
-            raise HTTPException(status_code=400, detail="텔레그램 토큰 또는 Chat ID가 설정되지 않았습니다.")
-
-        ok, desc = await asyncio.to_thread(
-            send_telegram_message_with_result, token, chat_id, msg, parse_mode=""
-        )
-        return {"status": "ok" if ok else "failed", "detail": desc, "message_preview": msg}
-    finally:
-        await conn.close()
+    """[비활성화] 단순 리밸런싱 계획 브리핑은 텔레그램 허용 이벤트 트리거가 아니므로 발송하지 않는다."""
+    return {
+        "status": "disabled",
+        "detail": "단순 리밸런싱 계획 브리핑은 비활성화되었습니다. 실제 리밸런싱 실행/반영 시 자동으로 텔레그램 알림이 발송됩니다.",
+    }
 
 
 @app.post("/us-market/rebalance/weights")

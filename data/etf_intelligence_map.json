@@ -333,5 +333,38 @@
     "macro_driven": true,
     "name": "TIGER K방산&우주",
     "dynamic": true
+  },
+  "CHPY": {
+    "type": "BROAD_INDEX",
+    "macro_driven": true,
+    "name": "YieldMax Semiconductor Portfoli",
+    "auto_discovered": true
+  },
+  "FBY": {
+    "type": "BROAD_INDEX",
+    "macro_driven": true,
+    "name": "YieldMax META Option Income Str",
+    "auto_discovered": true
+  },
+  "SDTY": {
+    "type": "THEMATIC",
+    "anchors": [
+      "FGXXX"
+    ],
+    "theme": "Derivative Income",
+    "name": "YieldMax S&P 500 0DTE Covered C",
+    "auto_discovered": true
+  },
+  "XDTE": {
+    "type": "BROAD_INDEX",
+    "macro_driven": true,
+    "name": "Roundhill S&P 500 0DTE Covered ",
+    "auto_discovered": true
+  },
+  "YANT": {
+    "type": "SINGLE_STOCK",
+    "underlying": "ANT",
+    "name": "YieldMax ANT Option Income Stra",
+    "auto_discovered": true
   }
 }

@@ -34,13 +34,12 @@ from core.lock import InstanceLock
 
 logger = logging.getLogger(__name__)
 
-US_CORE_SYMBOLS: Tuple[str, ...] = (
-    "NVDA", "PLTR", "SCHD", "SPCX", "TSLW", "VOO", "SGOV", "SPY", "QQQ",
-)
+# 과거 하드코딩 기본 종목은 제거: 실제 포트폴리오 등록 종목 및 us_news_watchlist 기준으로만 모니터링한다.
+US_CORE_SYMBOLS: Tuple[str, ...] = ()
 
 
 def discover_union_symbols(data_dir: Optional[Path] = None) -> Tuple[List[str], List[str]]:
-    """모든 계좌 프로필 DB(`data/jarvis_*.db`)에서 US/KR 활성 종목 합집합을 수집한다."""
+    """모든 계좌 프로필 DB(`data/jarvis_*.db`)에서 US/KR 활성 뉴스 모니터링 및 포트폴리오 종목 합집합을 수집한다."""
     root_dir = data_dir or Path(settings.DB_PATH).parent
     us_symbols: Set[str] = set(US_CORE_SYMBOLS)
     kr_symbols: Set[str] = set()
@@ -56,11 +55,18 @@ def discover_union_symbols(data_dir: Optional[Path] = None) -> Tuple[List[str], 
             cur = conn.cursor()
             tables = {r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
 
-            if "us_watchlist" in tables:
+            # 1) 뉴스 모니터링 전용 테이블(us_news_watchlist) 우선 사용
+            if "us_news_watchlist" in tables:
+                for (sym,) in cur.execute("SELECT symbol FROM us_news_watchlist WHERE enabled = 1").fetchall():
+                    if sym:
+                        us_symbols.add(str(sym).strip().upper())
+            elif "us_watchlist" in tables:
+                # 레거시 DB 호환 폴백 (us_news_watchlist 마이그레이션 전 DB)
                 for (sym,) in cur.execute("SELECT symbol FROM us_watchlist WHERE alert_enabled = 1").fetchall():
                     if sym:
                         us_symbols.add(str(sym).strip().upper())
 
+            # 2) 포트폴리오 등록 활성 종목은 무조건 자동 포함
             if "portfolio_symbols" in tables:
                 for sym, market in cur.execute(
                     "SELECT symbol, market FROM portfolio_symbols WHERE enabled = 1"
@@ -135,6 +141,17 @@ class IntelMasterDaemon:
         if symbols is None:
             symbols, _ = discover_union_symbols()
 
+        monitored_set = {str(s).strip().upper() for s in symbols if s and str(s).strip()}
+        if not monitored_set:
+            return {
+                "symbols": 0,
+                "clusters": 0,
+                "skipped_exact": 0,
+                "skipped_similar": 0,
+                "analyzed_new": 0,
+                "alerted": 0,
+            }
+
         llm = None
         try:
             from core.llm.factory import get_llm_provider
@@ -200,7 +217,12 @@ class IntelMasterDaemon:
                 analyzed_new += 1
 
                 is_alert = False
-                if analysis.surprise_score >= threshold and send_notifications:
+                # 모니터링 중인 종목의 서프라이즈 뉴스일 때만 텔레그램 발송
+                if (
+                    analysis.surprise_score >= threshold
+                    and send_notifications
+                    and cl.symbol.strip().upper() in monitored_set
+                ):
                     ok, _ = await notify_news_surprise_if_needed(
                         symbol=cl.symbol,
                         analysis=analysis,
@@ -208,6 +230,7 @@ class IntelMasterDaemon:
                         cluster_count=cl.count,
                         published_ts=cl.anchor.published_at,
                         threshold=threshold,
+                        monitored_symbols=monitored_set,
                     )
                     is_alert = bool(ok)
                     if is_alert:

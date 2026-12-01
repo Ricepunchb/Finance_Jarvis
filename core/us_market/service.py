@@ -101,28 +101,13 @@ async def scan_single_symbol(
             indicators_json=json.dumps(snap),
         )
 
-        # 5. 알림 전송 (텔레그램: 60% 이상 강한 시그널 및 손절/익절 시에만 발송)
+        # 5. 30분 시그널은 대시보드/DB 기록 전용 (텔레그램은 리밸런싱/실제매수/실제매도/서프라이즈뉴스 4종만 발송)
         action = sig_result.get("combined_action", "HOLD")
         exit_trigger = sig_result.get("exit_trigger", "NONE")
-        current_alert_key = f"{action}:{exit_trigger}"
         last_alert_key = holding_info.get("last_alert_key") if holding_info else None
 
-        mkt_status = get_us_market_status()
-        alert_sent = False
-        if send_notification and holding_info and holding_info.get("alert_enabled", 1):
-            alert_sent = await notify_signal_if_needed(
-                sig_result,
-                market_status_str=mkt_status["status_label"],
-                last_alert_key=last_alert_key,
-            )
-
-        # 알림이 실제로 발송되었거나, HOLD(관망) 상태로 복귀한 경우에만 DB의 last_alert_key 갱신
-        # (60% 미만 약한 시그널일 때 미리 키를 덮어써서 향후 60% 이상 강한 시그널 알림이 누락되는 현상 방지)
-        if holding_info:
-            if alert_sent:
-                await db.update_us_watchlist_alert_state(conn, clean_sym, current_alert_key)
-            elif action == "HOLD" and exit_trigger == "NONE" and last_alert_key != "HOLD:NONE":
-                await db.update_us_watchlist_alert_state(conn, clean_sym, "HOLD:NONE")
+        if holding_info and action == "HOLD" and exit_trigger == "NONE" and last_alert_key != "HOLD:NONE":
+            await db.update_us_watchlist_alert_state(conn, clean_sym, "HOLD:NONE")
 
         # 응답 패키징
         return {
@@ -198,16 +183,28 @@ async def scan_us_market_news(
 
     try:
         if not target_symbols:
-            # 워치리스트 종목 조회
-            wl_items = await db.list_us_watchlist(conn)
-            symbols = [it["symbol"].upper() for it in wl_items if it.get("alert_enabled", 1)]
-            # 기본 보유 포트폴리오 및 매크로 지수 보강
-            core_symbols = ["NVDA", "PLTR", "SCHD", "SPCX", "TSLW", "VOO", "SGOV", "SPY", "QQQ"]
-            for s in core_symbols:
-                if s not in symbols:
-                    symbols.append(s)
+            # 뉴스 모니터링 전용 목록 조회 (포트폴리오 활성 해외 종목 자동 동기화 포함, 하드코딩 종목 제거)
+            news_items = await db.list_us_news_watchlist(conn, sync_portfolio=True)
+            symbols = [it["symbol"].upper() for it in news_items if it.get("enabled", 1)]
         else:
-            symbols = [s.strip().upper() for s in target_symbols]
+            symbols = [s.strip().upper() for s in target_symbols if s and s.strip()]
+
+        monitored_set = set(symbols)
+        if not monitored_set:
+            return {
+                "scanned_symbols": 0,
+                "total_articles": 0,
+                "clusters_count": 0,
+                "processed_count": 0,
+                "filtered_count": 0,
+                "alerted_count": 0,
+                "average_score": 0.0,
+                "min_score": 0,
+                "max_score": 0,
+                "threshold": threshold,
+                "processed_clusters": [],
+                "alerted_clusters": [],
+            }
 
         # 1. 종목별 최신 뉴스 및 시세 병렬 수집
         from core.us_market.surprise import (
@@ -319,8 +316,8 @@ async def scan_us_market_news(
                 processed_clusters.append(cluster_summary_data)
 
                 alert_ok = False
-                # 임계값(Threshold) 이상일 때만 알림 발송 및 계좌 DB 알림 기록
-                if analysis.surprise_score >= threshold:
+                # 모니터링 중인 종목이면서 임계값(Threshold) 이상일 때만 알림 발송 및 계좌 DB 알림 기록
+                if analysis.surprise_score >= threshold and cl.symbol.strip().upper() in monitored_set:
                     if send_notifications:
                         alert_ok, desc = await notify_news_surprise_if_needed(
                             symbol=cl.symbol,
@@ -329,6 +326,7 @@ async def scan_us_market_news(
                             cluster_count=cl.count,
                             published_ts=cl.anchor.published_at,
                             threshold=threshold,
+                            monitored_symbols=monitored_set,
                         )
                     else:
                         alert_ok = True
@@ -462,38 +460,6 @@ class USMarketMonitorScheduler:
                         logger.info(f"🇺🇸 글로벌 뉴스 스캔 완료: {news_res.get('alerted_count', 0)}건 서프라이즈 알림 발송")
                     else:
                         logger.debug("🇺🇸 글로벌 뉴스 스캔은 intel-master 데몬에 위임됨 (consumer 모드)")
-
-                    # 미국장 포트폴리오 리밸런싱 트리거 자동 진단 (해외 실전 계좌에서만 실행)
-                    is_meritz = getattr(settings, "BROKER", "kis").lower() == "meritz"
-                    is_domestic = getattr(settings, "DOMESTIC_ONLY", False)
-                    if is_meritz and not is_domestic:
-                        try:
-                            from core.us_market.rebalance import (
-                                analyze_us_portfolio_drift,
-                                build_us_rebalance_plan,
-                                format_us_rebalance_telegram_message,
-                            )
-                            from core.us_market.notifier import get_telegram_config, send_telegram_message_with_result
-                            reb_conn = await db.get_connection()
-                            try:
-                                drift_res = await analyze_us_portfolio_drift(reb_conn, client=self.client)
-                                plan = build_us_rebalance_plan(drift_res)
-                                if plan.items and plan.trigger_type in ("CASH_INFLOW", "BAND_DRIFT"):
-                                    last_alert_time_str = await db.get_state(reb_conn, "us_last_rebalance_alerted_at")
-                                    last_alert_time = float(last_alert_time_str) if last_alert_time_str else 0.0
-                                    if (time.time() - last_alert_time) > 43200:  # 12시간 쿨다운
-                                        token, chat_id = get_telegram_config()
-                                        if token and chat_id:
-                                            msg = format_us_rebalance_telegram_message(plan)
-                                            await asyncio.to_thread(
-                                                send_telegram_message_with_result, token, chat_id, msg, parse_mode=""
-                                            )
-                                            await db.set_state(reb_conn, "us_last_rebalance_alerted_at", str(time.time()))
-                                            logger.info(f"🇺🇸 미국장 리밸런싱 계획({plan.trigger_type}) 텔레그램 알림 전송 완료")
-                            finally:
-                                await reb_conn.close()
-                        except Exception as reb_err:
-                            logger.warning(f"미국장 리밸런싱 진단 중 오류: {reb_err}")
             except Exception:
                 logger.exception("미국장 정기 스케줄러 루프 오류 발생")
 

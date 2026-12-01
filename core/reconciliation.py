@@ -214,9 +214,24 @@ async def reconcile_unresolved_intents(
                             f"계좌 잔고({pos['qty']}주)에 체결 반영되어 있어 FILLED로 확정 처리합니다."
                         )
                         await db.update_order_intent(conn, intent["intent_id"], status="FILLED")
-                        await db.record_rest_fill(
-                            conn, intent["intent_id"], float(intent["qty"]), float(intent.get("price") or 0.0)
+                        fill_price = float(intent.get("price") or 0.0)
+                        delta_qty = await db.record_rest_fill(
+                            conn, intent["intent_id"], float(intent["qty"]), fill_price
                         )
+                        if delta_qty > 0:
+                            try:
+                                from core.us_market.notifier import notify_trade_fill
+                                await notify_trade_fill(
+                                    side=str(intent.get("side") or ""),
+                                    symbol=str(intent.get("symbol") or ""),
+                                    qty=delta_qty,
+                                    price=fill_price,
+                                    market=str(intent.get("market") or "domestic"),
+                                    reason=str(intent.get("reason") or ""),
+                                    order_no=str(intent.get("kis_order_no") or ""),
+                                )
+                            except Exception:
+                                logger.exception("잔고 대조 체결 텔레그램 알림 발송 중 예외")
                     else:
                         logger.warning(
                             f"과거 주문(intent={intent['intent_id']}, odno={intent['kis_order_no']})이 24시간 이상 경과하고 "
@@ -241,10 +256,25 @@ async def reconcile_unresolved_intents(
             )
             fields = _MARKET_FIELDS[intent.get("market", "domestic")]
             try:
-                await db.record_rest_fill(
-                    conn, intent["intent_id"],
-                    float(row.get(fields["ccld_qty"]) or 0), float(row.get(fields["ccld_price"]) or 0),
+                ccld_qty_val = float(row.get(fields["ccld_qty"]) or 0)
+                ccld_price_val = float(row.get(fields["ccld_price"]) or 0)
+                delta_qty = await db.record_rest_fill(
+                    conn, intent["intent_id"], ccld_qty_val, ccld_price_val,
                 )
+                if delta_qty > 0:
+                    try:
+                        from core.us_market.notifier import notify_trade_fill
+                        await notify_trade_fill(
+                            side=str(intent.get("side") or ""),
+                            symbol=str(intent.get("symbol") or ""),
+                            qty=delta_qty,
+                            price=ccld_price_val,
+                            market=str(intent.get("market") or "domestic"),
+                            reason=str(intent.get("reason") or ""),
+                            order_no=str(row.get("odno") or intent.get("kis_order_no") or ""),
+                        )
+                    except Exception:
+                        logger.exception("REST 체결 대조 텔레그램 알림 발송 중 예외")
             except ValueError:
                 logger.warning(f"체결내역 수치 파싱 실패 - fills 기록 생략 (intent={intent['intent_id']})")
         else:

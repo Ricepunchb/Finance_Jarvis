@@ -428,28 +428,17 @@ def render_us_rebalance_section(key_prefix: str = "us_reb") -> None:
 
     st.divider()
 
-    # 5. 리밸런싱 실행 및 텔레그램 연동 제어
+    # 5. 리밸런싱 실행 제어
     st.markdown("##### ⚡ 스마트 리밸런싱 진단 & 실행 제어")
-    col_act1, col_act2, col_act3 = st.columns([1.5, 1.5, 2])
+    col_act1, col_act2 = st.columns([1.5, 2.5])
 
     with col_act1:
         btn_plan = st.button("🔍 리밸런싱 계획 수립/새로고침", width="stretch", type="secondary", key=f"{key_prefix}_btn_plan")
     with col_act2:
-        btn_notify = st.button("📨 텔레그램 브리핑 발송", width="stretch", key=f"{key_prefix}_btn_notify")
-    with col_act3:
         btn_execute = st.button("🚀 리밸런싱 즉시 실행 (정규장 주문)", width="stretch", type="primary", key=f"{key_prefix}_btn_exec")
 
     # 계획 수립
     plan_res = api_post("/us-market/rebalance/plan", {"force_inflow_rebalance": False})
-
-    if btn_notify:
-        with st.spinner("텔레그램으로 리밸런싱 계획 발송 중..."):
-            notify_res = api_post("/us-market/rebalance/notify", {})
-            if notify_res and notify_res.get("status") == "ok":
-                st.success("✅ 텔레그램으로 리밸런싱 계획 브리핑이 성공적으로 전송되었습니다!")
-            else:
-                detail = notify_res.get("detail", "전송 실패") if isinstance(notify_res, dict) else "전송 실패"
-                st.error(f"❌ 텔레그램 발송 실패: {detail}")
 
     if btn_execute:
         with st.spinner("리밸런싱 매매 주문 집행 중 (매도 우선 -> 매수 순서)..."):
@@ -524,16 +513,98 @@ def render_us_rebalance_section(key_prefix: str = "us_reb") -> None:
 # 2. ⚡ 글로벌 뉴스 서프라이즈 컴포넌트
 # =========================================================================
 def render_us_news_surprise_section(key_prefix: str = "us_news") -> None:
-    """글로벌 뉴스 군집화 및 AI Surprise 점수 분석/알림 피드."""
+    """글로벌 뉴스 모니터링 종목 관리 및 AI Surprise 점수 분석/알림 피드."""
     st.subheader("⚡ 글로벌 뉴스 서프라이즈 인텔리전스")
     st.caption(
         "로이터(Reuters), 블룸버그(Bloomberg) 등 주요 외신 뉴스를 실시간 수집 및 사건 단위로 자동 군집화(Clustering)하고, "
-        "시장 기대치 괴리도와 주가 반응을 결합한 **Surprise 점수(0~100점)**를 산출하여 핵심 요약을 전달합니다."
+        "모니터링 중인 종목의 **Surprise 점수(0~100점)**가 기준선 이상일 때 핵심 요약을 텔레그램으로 전달합니다."
     )
+
+    # ── 뉴스 모니터링 종목 관리 패널 ──────────────────────────────────────
+    news_watchlist = api_get("/us-market/news-watchlist", timeout=10) or []
+    with st.expander(f"📡 뉴스 모니터링 종목 관리 (현재 {len(news_watchlist)}종목)", expanded=True):
+        st.caption(
+            "🛡️ **포트폴리오 등록 종목**은 자동으로 뉴스 모니터링에 등록·유지되며(포트폴리오에서 제외 시 자동 해제), "
+            "별도로 관심 종목을 수동 추가하거나 개별 삭제 버튼으로 언제든 정리할 수 있습니다."
+        )
+
+        # 수동 추가 폼
+        with st.form(f"{key_prefix}_add_news_sym_form", clear_on_submit=True):
+            add_c1, add_c2, add_c3 = st.columns([1.4, 2.0, 1.2])
+            new_sym = add_c1.text_input(
+                "추가할 미국 티커",
+                placeholder="예: SPY, QQQ, NVDA",
+                key=f"{key_prefix}_add_sym_in",
+            ).strip().upper()
+            new_name = add_c2.text_input(
+                "종목명 (선택, 비워두면 자동 조회)",
+                placeholder="예: SPDR S&P 500",
+                key=f"{key_prefix}_add_name_in",
+            ).strip()
+            add_c3.write("")
+            add_c3.write("")
+            add_submitted = add_c3.form_submit_button("➕ 모니터링 추가", type="secondary", width="stretch")
+            if add_submitted:
+                if not new_sym:
+                    st.warning("추가할 티커 심볼을 입력하세요.")
+                else:
+                    add_res = api_post("/us-market/news-watchlist", {"symbol": new_sym, "name": new_name or None})
+                    if add_res and add_res.get("status") == "ok":
+                        st.toast(f"'{new_sym}' 종목이 뉴스 모니터링에 추가되었습니다.")
+                        st.rerun()
+                    else:
+                        detail = add_res.get("detail", "추가 실패") if isinstance(add_res, dict) else "추가 실패"
+                        st.error(f"종목 추가 실패: {detail}")
+
+        # 현재 모니터링 종목 목록 + 개별 삭제 버튼
+        if news_watchlist:
+            cols_per_row = 3
+            for row_start in range(0, len(news_watchlist), cols_per_row):
+                row_items = news_watchlist[row_start : row_start + cols_per_row]
+                row_cols = st.columns(cols_per_row)
+                for col_idx, item in enumerate(row_items):
+                    sym = item.get("symbol", "")
+                    nm = item.get("name") or sym
+                    in_port = bool(item.get("in_portfolio", False))
+                    with row_cols[col_idx]:
+                        inner_c1, inner_c2 = st.columns([2.6, 1.1])
+                        badge_txt = "🛡️ 포트폴리오 자동" if in_port else "📌 수동 등록"
+                        inner_c1.markdown(f"**{sym}** · {nm}  \n<span style='font-size:0.78rem; color:#9ca3af;'>{badge_txt}</span>", unsafe_allow_html=True)
+                        if in_port:
+                            inner_c2.button(
+                                "🔒 자동",
+                                key=f"{key_prefix}_locked_{sym}",
+                                disabled=True,
+                                help="포트폴리오 등록 종목은 자동으로 유지됩니다 (포트폴리오에서 제외 시 자동 해제).",
+                                width="stretch",
+                            )
+                        else:
+                            if inner_c2.button(
+                                "🗑️ 삭제",
+                                key=f"{key_prefix}_del_news_{sym}",
+                                help=f"'{sym}' 뉴스 모니터링에서 제외",
+                                width="stretch",
+                            ):
+                                del_res = api_delete(f"/us-market/news-watchlist/{sym}")
+                                if del_res and del_res.get("status") == "deleted":
+                                    st.toast(f"'{sym}' 뉴스 모니터링에서 삭제되었습니다.")
+                                    st.rerun()
+                                else:
+                                    detail = del_res.get("detail", "삭제 실패") if isinstance(del_res, dict) else "삭제 실패"
+                                    st.error(f"삭제 실패: {detail}")
+        else:
+            st.info("현재 등록된 뉴스 모니터링 종목이 없습니다. 포트폴리오에 해외 종목을 편입하거나 위에서 수동 추가해 주세요.")
+
+    st.divider()
 
     ctrl_col1, ctrl_col2, ctrl_col3 = st.columns([1.5, 2, 1.5])
     with ctrl_col1:
         news_sym_filter = st.text_input("종목 심볼 필터 (전체는 'ALL')", value="ALL", key=f"{key_prefix}_sym_filter").strip().upper()
+        only_monitored_chk = st.checkbox(
+            "현재 모니터링 종목만 보기",
+            value=True,
+            key=f"{key_prefix}_only_monitored",
+        )
     with ctrl_col2:
         threshold_slider = st.slider(
             "Surprise 점수 텔레그램 발송 기준선 (Threshold)",
@@ -541,7 +612,7 @@ def render_us_news_surprise_section(key_prefix: str = "us_news") -> None:
             max_value=95,
             value=75,
             step=5,
-            help="권장: 75점 (75점 이상 유의미한 시장 충격/호재·악재 뉴스만 텔레그램으로 즉시 발송됩니다)",
+            help="권장: 75점 (모니터링 중인 종목의 75점 이상 서프라이즈 뉴스만 텔레그램으로 발송됩니다)",
             key=f"{key_prefix}_threshold_slider",
         )
     with ctrl_col3:
@@ -578,7 +649,7 @@ def render_us_news_surprise_section(key_prefix: str = "us_news") -> None:
 
     # 뉴스 알림 목록 조회
     filter_arg = None if news_sym_filter in ("", "ALL") else news_sym_filter
-    url = f"/us-market/news-alerts?limit=50"
+    url = f"/us-market/news-alerts?limit=50&only_monitored={'true' if only_monitored_chk else 'false'}"
     if filter_arg:
         url += f"&symbol={filter_arg}"
 
@@ -938,12 +1009,12 @@ def render_us_signals_board_section(key_prefix: str = "us_board") -> None:
 # =========================================================================
 def render_us_watchlist_manage_section(key_prefix: str = "us_manage") -> None:
     """미국장 모니터링 종목 추가, 원클릭 프리셋 및 손절/익절 감시 평단가 설정."""
-    st.subheader("💼 30분 시그널 모니터링 & 알림 종목 관리")
-    st.caption("텔레그램 시그널 알림을 받을 관심 종목을 등록하거나, 보유 평단가($)를 입력하여 손절·익절 감시를 켜세요.")
+    st.subheader("💼 30분 시그널 모니터링 종목 관리")
+    st.caption("30분 시그널 보드에서 추적할 관심 종목을 등록하거나, 보유 평단가($)를 입력하여 손절·익절 지표를 확인하세요.")
     st.info(
-        "💡 **관심사 분리 안내**: 이 탭은 **텔레그램 시그널 알림을 받을 모니터링 종목(`us_watchlist`)** 전용 공간입니다. "
-        "실제 계좌의 자산배분 포트폴리오 종목 수동 편입·제외 및 목표 비중 관리는 **[⚖️ 자산배분 & 자동 리밸런싱]** 탭의 "
-        "**[➕ 미국장 계좌 포트폴리오 종목 수동 편입 & 제외]**에서 독립적으로 관리됩니다."
+        "💡 **관심사 분리 안내**: 이 탭은 **30분 시그널 보드용 모니터링 종목(`us_watchlist`)** 전용 공간입니다. "
+        "실제 계좌의 자산배분 포트폴리오 종목 편입·제외는 **[⚖️ 자산배분 & 자동 리밸런싱]** 탭에서, "
+        "글로벌 뉴스 모니터링 종목 추가·삭제는 **[⚡ 글로벌 뉴스 서프라이즈]** 탭에서 관리됩니다."
     )
 
     # 원클릭 프리셋 버튼
@@ -1125,15 +1196,13 @@ def render_us_telegram_settings_section(key_prefix: str = "us_tg") -> None:
                         st.error(f"❌ {detail}")
 
     with c_cfg2:
-        st.markdown("##### 🛡️ 시그널 및 리밸런싱 가드레일")
+        st.markdown("##### 🔔 텔레그램 알림 발송 이벤트 트리거 (4종 한정)")
         st.info(
-            f"- **기본 스캔 주기**: 30분 (정규장 개장 중 자동 실행)\n"
-            f"- **손절(Stop-Loss) 기준**: 평단가 대비 **-6.0%** 도달 시 강제 경고\n"
-            f"- **트레일링 익절 무장**: 진입 후 고점 **+3.0%** 이상 상승 시 발동 대기\n"
-            f"- **트레일링 익절 폭**: 고점 대비 **-5.0%** (또는 ATR 2.5배) 하락 시 익절 권고\n"
-            f"- **달러 입금(Cash-Inflow)**: 매도 0건(세금 0원)으로 저비중 종목만 정수 1주 우선 매수\n"
-            f"- **밴드 이탈(Band-Drift)**: 목표 대비 +5%p 초과 시 초과분 분할 매도 및 저비중 재배치\n"
-            f"- **고단가 1주 보호(EXCESS_LOCKED)**: 1주 단가가 높아 초과분으로 1주를 팔 수 없는 자산 매도 원천 방지"
+            "- **1. 포트폴리오 리밸런싱 발생**: 리밸런싱 매매 집행 또는 목표 비중 리밸런싱 반영 시\n"
+            "- **2. 실제 매수 체결**: 국내/해외 실제 매수 주문 체결 확정 시\n"
+            "- **3. 실제 매도 체결**: 국내/해외 실제 매도 주문 체결 확정 시\n"
+            "- **4. 모니터링 종목 서프라이즈 뉴스**: 뉴스 모니터링 등록 종목의 기준선 이상 서프라이즈 뉴스 포착 시\n\n"
+            "※ 30분 기술적 시그널 예고 및 단순 리밸런싱 계획 권고는 텔레그램으로 발송되지 않습니다."
         )
 
 

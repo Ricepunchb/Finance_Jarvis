@@ -1059,6 +1059,18 @@ async def execute_us_rebalance_plan(
     await db.set_state(conn, "us_last_known_available_usd", str(plan.projected_residual_usd))
     await db.set_state(conn, "us_last_rebalance_executed_at", str(time.time()))
 
+    # 실제 리밸런싱 주문이 집행되었을 때(가상 Shadow 제외) 텔레그램 리밸런싱 이벤트 알림 발송
+    if executed_orders and not is_shadow:
+        try:
+            from core.us_market.notifier import notify_rebalance_event
+            await notify_rebalance_event(
+                title=f"미국장 포트폴리오 리밸런싱 집행 ({plan.trigger_type})",
+                summary=plan.rationale,
+                executed_orders=executed_orders,
+            )
+        except Exception as tg_err:
+            logger.warning(f"미국장 리밸런싱 텔레그램 알림 발송 중 예외: {tg_err}")
+
     return {
         "status": "SUCCESS" if executed_orders else "FAILED",
         "trigger_type": plan.trigger_type,
@@ -1157,7 +1169,7 @@ async def propose_us_sortino_optimal_weights(
 
     applied = False
     if apply_immediately and full_weights_to_apply:
-        await set_us_target_weights(
+        applied_weights = await set_us_target_weights(
             conn,
             full_weights_to_apply,
             preserve_universe=use_3sleeve,
@@ -1167,6 +1179,15 @@ async def propose_us_sortino_optimal_weights(
             await db.set_state(conn, STATE_US_LAST_REGIME, str(diag.get("regime", "")))
             await db.set_state(conn, STATE_US_LAST_3SLEEVE_REBAL, str(time.time()))
         applied = True
+        try:
+            from core.us_market.notifier import notify_rebalance_event
+            await notify_rebalance_event(
+                title="미국장 3-Sleeve 목표 비중 리밸런싱 반영" if use_3sleeve else "미국장 최적 목표 비중 리밸런싱 반영",
+                summary=str(diag.get("regime_label") or "포트폴리오 목표 비중 갱신"),
+                weights=applied_weights,
+            )
+        except Exception as tg_err:
+            logger.warning(f"미국장 목표 비중 리밸런싱 텔레그램 알림 발송 중 예외: {tg_err}")
 
     return {
         "status": "ok",

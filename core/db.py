@@ -376,6 +376,17 @@ CREATE TABLE IF NOT EXISTS us_news_alerts (
 CREATE INDEX IF NOT EXISTS idx_us_news_alerts_cluster ON us_news_alerts(cluster_id);
 CREATE INDEX IF NOT EXISTS idx_us_news_alerts_sent_at ON us_news_alerts(sent_at DESC);
 CREATE INDEX IF NOT EXISTS idx_us_news_alerts_symbol ON us_news_alerts(symbol, sent_at DESC);
+
+-- 미국장 글로벌 뉴스 모니터링 전용 종목 테이블
+-- 포트폴리오 활성 해외 종목은 자동 등록(source='portfolio')되며, 수동 추가 종목(source='manual')은 개별 삭제 가능
+CREATE TABLE IF NOT EXISTS us_news_watchlist (
+    symbol TEXT PRIMARY KEY,
+    name TEXT,
+    source TEXT NOT NULL DEFAULT 'manual', -- 'portfolio' | 'manual'
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
 """
 
 
@@ -393,6 +404,7 @@ async def init_db() -> None:
     try:
         await conn.executescript(SCHEMA)
         await _migrate_add_missing_columns(conn)
+        await sync_us_news_watchlist_with_portfolio(conn)
         await conn.commit()
     finally:
         await conn.close()
@@ -472,12 +484,27 @@ async def get_state(conn: aiosqlite.Connection, key: str) -> Optional[str]:
 async def add_portfolio_symbol(
     conn: aiosqlite.Connection, symbol: str, market: str = "domestic", exchange: Optional[str] = None
 ) -> None:
+    now = time.time()
+    clean_sym = symbol.strip().upper() if str(market or "").lower() == "overseas" else symbol.strip()
     await conn.execute(
         "INSERT INTO portfolio_symbols(symbol, market, exchange, added_at, enabled) VALUES (?, ?, ?, ?, 1) "
         "ON CONFLICT(symbol) DO UPDATE SET enabled = 1, market = excluded.market, exchange = excluded.exchange, "
         "disabled_at = NULL, winding_down_at = NULL, winddown_sell_started_at = NULL",
-        (symbol, market, exchange, time.time()),
+        (clean_sym, market, exchange, now),
     )
+    if str(market or "").lower() == "overseas":
+        # 해외 포트폴리오 편입 종목은 글로벌 뉴스 모니터링 목록에 무조건 자동 등록한다.
+        await conn.execute(
+            """
+            INSERT INTO us_news_watchlist (symbol, name, source, enabled, created_at, updated_at)
+            VALUES (?, ?, 'portfolio', 1, ?, ?)
+            ON CONFLICT(symbol) DO UPDATE SET
+                source = 'portfolio',
+                enabled = 1,
+                updated_at = excluded.updated_at
+            """,
+            (clean_sym, clean_sym, now, now),
+        )
     await conn.commit()
 
 
@@ -510,6 +537,11 @@ async def finish_symbol_removal(conn: aiosqlite.Connection, symbol: str) -> None
         "winddown_sell_started_at = NULL WHERE symbol = ?", (time.time(), symbol),
     )
     await conn.execute("DELETE FROM active_target_weights WHERE symbol = ?", (symbol,))
+    # 포트폴리오 자동 등록으로 추가된 뉴스 모니터링 항목도 함께 정리 (수동 추가 항목은 유지)
+    await conn.execute(
+        "DELETE FROM us_news_watchlist WHERE symbol = ? AND source = 'portfolio'",
+        (symbol.strip().upper(),),
+    )
     await conn.commit()
 
 
@@ -892,6 +924,20 @@ async def apply_rebalance_event(
     )
     await conn.commit()
 
+    if approve:
+        try:
+            from core.us_market.notifier import notify_rebalance_event
+            active_w = await get_active_target_weights(conn)
+            trig = event.get("trigger_type") or "REBALANCE"
+            detail = event.get("trigger_detail") or event.get("summary") or f"리밸런싱 이벤트 #{event_id} 반영 ({decided_by})"
+            await notify_rebalance_event(
+                title=f"포트폴리오 리밸런싱 반영 ({trig})",
+                summary=str(detail),
+                weights=active_w,
+            )
+        except Exception:
+            pass
+
 
 # --- candidate_universe / symbol_thesis (AI 포트폴리오 에이전트 종목 발굴) ---
 
@@ -1162,20 +1208,22 @@ async def create_order_intent(
     return intent_id
 
 
-async def record_rest_fill(conn: aiosqlite.Connection, intent_id: str, total_qty: float, price: float) -> None:
+async def record_rest_fill(conn: aiosqlite.Connection, intent_id: str, total_qty: float, price: float) -> float:
     """REST 체결내역 기준 누적 체결수량/평균가를 fills에 반영한다. 웹소켓이 놓친 체결을 채우기 위한 것.
-    이미 기록된 수량(WS 포함)을 넘는 증분만 넣어 중복 기록을 피한다."""
+    이미 기록된 수량(WS 포함)을 넘는 증분만 넣어 중복 기록을 피하며, 새로 기록된 증분 수량을 반환한다."""
     if total_qty <= 0 or price <= 0:
-        return
+        return 0.0
     cur = await conn.execute("SELECT COALESCE(SUM(qty), 0) AS q FROM fills WHERE intent_id = ?", (intent_id,))
     recorded = float((await cur.fetchone())["q"])
     if total_qty <= recorded:
-        return
+        return 0.0
+    delta_qty = total_qty - recorded
     await conn.execute(
         "INSERT INTO fills(intent_id, qty, price, filled_at, source) VALUES (?, ?, ?, ?, 'REST_POLL')",
-        (intent_id, total_qty - recorded, price, time.time()),
+        (intent_id, delta_qty, price, time.time()),
     )
     await conn.commit()
+    return delta_qty
 
 
 async def update_order_intent(
@@ -2259,6 +2307,164 @@ async def list_us_news_alerts(
         )
     rows = await cur.fetchall()
     return [dict(r) for r in rows]
+
+
+# --- us_news_watchlist (미국장 글로벌 뉴스 모니터링 종목 관리) ---
+
+
+async def sync_us_news_watchlist_with_portfolio(conn: aiosqlite.Connection) -> List[str]:
+    """활성 해외 포트폴리오 종목(portfolio_symbols)을 us_news_watchlist에 무조건 자동 동기화한다.
+
+    - 포트폴리오에 등록(enabled=1, market='overseas')된 종목은 source='portfolio', enabled=1로 자동 등록/승격한다.
+    - 포트폴리오에서 제외된 기존 자동등록(source='portfolio') 항목은 정리한다.
+    - 사용자가 수동으로 추가한 항목(source='manual')은 그대로 보존한다.
+    """
+    now = time.time()
+    cur = await conn.execute(
+        "SELECT symbol FROM portfolio_symbols WHERE enabled = 1 AND lower(market) = 'overseas'"
+    )
+    portfolio_syms = sorted({str(r["symbol"]).strip().upper() for r in await cur.fetchall() if r["symbol"]})
+
+    # 기존 us_watchlist에 등록된 종목명이 있다면 보강에 활용
+    name_map: Dict[str, str] = {}
+    try:
+        wcur = await conn.execute("SELECT symbol, name FROM us_watchlist")
+        for wr in await wcur.fetchall():
+            if wr["symbol"] and wr["name"]:
+                name_map[str(wr["symbol"]).strip().upper()] = str(wr["name"]).strip()
+    except Exception:
+        pass
+
+    for sym in portfolio_syms:
+        sym_name = name_map.get(sym, "")
+        if not sym_name or sym_name.upper() == sym:
+            try:
+                from core.us_market.notifier import resolve_symbol_name
+                sym_name = resolve_symbol_name(sym, allow_network=False) or sym
+            except Exception:
+                sym_name = sym
+        await conn.execute(
+            """
+            INSERT INTO us_news_watchlist (symbol, name, source, enabled, created_at, updated_at)
+            VALUES (?, ?, 'portfolio', 1, ?, ?)
+            ON CONFLICT(symbol) DO UPDATE SET
+                name = CASE
+                    WHEN us_news_watchlist.name IS NULL OR us_news_watchlist.name = '' OR us_news_watchlist.name = us_news_watchlist.symbol
+                    THEN excluded.name
+                    ELSE us_news_watchlist.name
+                END,
+                source = 'portfolio',
+                enabled = 1,
+                updated_at = excluded.updated_at
+            """,
+            (sym, sym_name, now, now),
+        )
+
+    # 포트폴리오에서 제거된 자동등록 항목 정리
+    if portfolio_syms:
+        placeholders = ",".join("?" for _ in portfolio_syms)
+        await conn.execute(
+            f"DELETE FROM us_news_watchlist WHERE source = 'portfolio' AND symbol NOT IN ({placeholders})",
+            tuple(portfolio_syms),
+        )
+    else:
+        await conn.execute("DELETE FROM us_news_watchlist WHERE source = 'portfolio'")
+
+    await conn.commit()
+    return portfolio_syms
+
+
+async def list_us_news_watchlist(
+    conn: aiosqlite.Connection, sync_portfolio: bool = True
+) -> List[Dict[str, Any]]:
+    """글로벌 뉴스 모니터링 종목 목록을 반환한다 (포트폴리오 종목 자동 동기화 포함)."""
+    if sync_portfolio:
+        portfolio_syms = set(await sync_us_news_watchlist_with_portfolio(conn))
+    else:
+        cur_p = await conn.execute(
+            "SELECT symbol FROM portfolio_symbols WHERE enabled = 1 AND lower(market) = 'overseas'"
+        )
+        portfolio_syms = {str(r["symbol"]).strip().upper() for r in await cur_p.fetchall() if r["symbol"]}
+
+    cur = await conn.execute(
+        """
+        SELECT symbol, name, source, enabled, created_at, updated_at
+        FROM us_news_watchlist
+        WHERE enabled = 1
+        ORDER BY CASE WHEN source = 'portfolio' THEN 0 ELSE 1 END, symbol ASC
+        """
+    )
+    items: List[Dict[str, Any]] = []
+    for r in await cur.fetchall():
+        d = dict(r)
+        sym = str(d["symbol"]).strip().upper()
+        in_port = sym in portfolio_syms
+        d["symbol"] = sym
+        d["in_portfolio"] = in_port
+        d["can_delete"] = not in_port
+        items.append(d)
+    return items
+
+
+async def upsert_us_news_watchlist_item(
+    conn: aiosqlite.Connection,
+    symbol: str,
+    name: Optional[str] = None,
+    source: str = "manual",
+    enabled: int = 1,
+) -> Dict[str, Any]:
+    """글로벌 뉴스 모니터링 종목을 추가하거나 갱신한다."""
+    clean_sym = symbol.strip().upper()
+    if not clean_sym:
+        raise ValueError("유효한 티커 심볼을 입력하세요.")
+
+    now = time.time()
+    cur_p = await conn.execute(
+        "SELECT 1 FROM portfolio_symbols WHERE symbol = ? AND enabled = 1 AND lower(market) = 'overseas' LIMIT 1",
+        (clean_sym,),
+    )
+    in_portfolio = (await cur_p.fetchone()) is not None
+    effective_source = "portfolio" if in_portfolio else source
+    effective_name = (name or clean_sym).strip()
+
+    await conn.execute(
+        """
+        INSERT INTO us_news_watchlist (symbol, name, source, enabled, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(symbol) DO UPDATE SET
+            name = CASE WHEN excluded.name IS NOT NULL AND excluded.name != '' THEN excluded.name ELSE us_news_watchlist.name END,
+            source = CASE WHEN us_news_watchlist.source = 'portfolio' OR excluded.source = 'portfolio' THEN 'portfolio' ELSE excluded.source END,
+            enabled = excluded.enabled,
+            updated_at = excluded.updated_at
+        """,
+        (clean_sym, effective_name, effective_source, int(enabled), now, now),
+    )
+    await conn.commit()
+    return {
+        "symbol": clean_sym,
+        "name": effective_name,
+        "source": effective_source,
+        "enabled": int(enabled),
+        "in_portfolio": in_portfolio,
+        "can_delete": not in_portfolio,
+    }
+
+
+async def delete_us_news_watchlist_item(conn: aiosqlite.Connection, symbol: str) -> Tuple[bool, str]:
+    """글로벌 뉴스 모니터링 종목을 삭제한다. 포트폴리오 등록 종목은 자동 유지 대상이므로 삭제를 차단한다."""
+    clean_sym = symbol.strip().upper()
+    cur_p = await conn.execute(
+        "SELECT 1 FROM portfolio_symbols WHERE symbol = ? AND enabled = 1 AND lower(market) = 'overseas' LIMIT 1",
+        (clean_sym,),
+    )
+    if (await cur_p.fetchone()) is not None:
+        return False, "PORTFOLIO_LOCKED"
+
+    cur = await conn.execute("DELETE FROM us_news_watchlist WHERE symbol = ?", (clean_sym,))
+    await conn.commit()
+    if cur.rowcount > 0:
+        return True, "DELETED"
+    return False, "NOT_FOUND"
 
 
 
