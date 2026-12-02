@@ -165,6 +165,8 @@ def render_us_rebalance_section(key_prefix: str = "us_reb") -> None:
             stat_badge = "🔵 저비중 (-5%p 미달)"
         elif stat == "UNMANAGED":
             stat_badge = "⚪ 비편입 보유 (온보딩 정리 대기)"
+        elif stat == "STANDBY":
+            stat_badge = "⏸️ 대기 (0%, 유니버스 유지)"
         else:
             stat_badge = "🟢 균형 (정상)"
 
@@ -280,7 +282,8 @@ def render_us_rebalance_section(key_prefix: str = "us_reb") -> None:
         with col_del_p:
             st.markdown("###### 🗑️ 편입 종목 수동 제외")
             managed_syms = [
-                p["symbol"] for p in pos_list if float(p.get("target_weight") or 0.0) > 0
+                p["symbol"] for p in pos_list
+                if float(p.get("target_weight") or 0.0) > 0 or p.get("status") == "STANDBY"
             ]
             if managed_syms:
                 sym_to_remove = st.selectbox(
@@ -314,7 +317,11 @@ def render_us_rebalance_section(key_prefix: str = "us_reb") -> None:
     # 4. 목표 비중 편집기
     with st.expander("⚙️ 미국장 포트폴리오 목표 비중(Target Weights) 일괄 편집", expanded=False):
         st.caption("각 종목의 목표 비중을 백분율(%)로 입력하세요. 총합이 100%여야 의도한 비율대로 리밸런싱 계획이 수립됩니다.")
-        cur_targets = {p["symbol"]: round(p["target_weight"] * 100, 1) for p in pos_list}
+        cur_targets = {
+            p["symbol"]: round(p["target_weight"] * 100, 1)
+            for p in pos_list
+            if p.get("status") != "STANDBY"
+        }
         w_inputs = {}
 
         c_w1, c_w2 = st.columns(2)

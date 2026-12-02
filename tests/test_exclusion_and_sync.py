@@ -92,11 +92,36 @@ def test_trailing_not_armed_when_peak_barely_above_avg_hynix_case():
 
 
 def test_trailing_fires_after_armed_and_wider_for_volatile_symbol():
-    # ATR 4% -> 폭 10%, 무장 +6%. 고점 +10%에서 -8% 하락은 아직, -11%면 발동
+    # ATR 4% -> 폭 10%, 무장 +6%. 고점 +10%에서 -8% 하락(101.2)은 아직 홀딩,
+    # 본전+비용 보전선(100.3) 이하인 수익 구간(100.2)에서는 수익 보존 익절 발동.
     assert exit_guard.evaluate_exit(100, 110, 101.2, atr_pct=0.04) is None
-    assert exit_guard.evaluate_exit(100, 110, 97.0, atr_pct=0.04).reason == "TRAILING_TAKE_PROFIT"
-    # 고정 폴백(5%) 기준이면 같은 하락(-8%)에서 이미 발동
+    assert exit_guard.evaluate_exit(100, 110, 100.2, atr_pct=0.04).reason == "TRAILING_TAKE_PROFIT"
+    # 갭락 등으로 이미 손실 구간(97.0, -3%)이면 손실 익절을 내지 않는다 (손실 구간은 STOP_LOSS 전담).
+    assert exit_guard.evaluate_exit(100, 110, 97.0, atr_pct=0.04) is None
+    # 고정 폴백(5%) 기준이면 같은 하락(-8%, 101.2 <= 104.5)에서 이미 발동
     assert exit_guard.evaluate_exit(100, 110, 101.2, atr_pct=None).reason == "TRAILING_TAKE_PROFIT"
+
+
+def test_trailing_uptrend_respects_max_pct_and_protects_armed_winner():
+    # 상승 추세(is_uptrend=True)에서도 국내장 상한 TRAILING_MAX_PCT(12%)를 초과(예: 18%)하지 않는다.
+    up_trail, up_arm = exit_guard.trailing_params(atr_pct=0.05, is_uptrend=True)
+    assert up_trail <= 0.12
+    assert up_arm >= 0.08
+
+    # 무장된 수익 포지션(평단 14,900, 고점 16,460 +10.5%, ATR 5%)이 +0.2%까지 되돌려도
+    # -6% 손절까지 추락하기 전에 비용 보전선(평단+0.3%=14,944.7)에서 수익 익절로 방어한다.
+    dec = exit_guard.evaluate_exit(14_900.0, 16_460.0, 14_930.0, atr_pct=0.05, is_uptrend=False)
+    assert dec is not None
+    assert dec.reason == "TRAILING_TAKE_PROFIT"
+    assert dec.sell_ratio == 1.0
+
+    # 포트폴리오 편입 유지 종목(has_target_weight=True)은 비추세여도 50% 분할 익절로 회전율 완화.
+    dec_core = exit_guard.evaluate_exit(
+        14_900.0, 16_460.0, 14_930.0, atr_pct=0.05, is_uptrend=False, has_target_weight=True
+    )
+    assert dec_core is not None
+    assert dec_core.reason == "TRAILING_TAKE_PROFIT"
+    assert dec_core.sell_ratio == 0.5
 
 
 def _decide_onboard(weight, target=0.08, direction="HOLD", strength=0.1, price=100_000, prior_notional=0.0):

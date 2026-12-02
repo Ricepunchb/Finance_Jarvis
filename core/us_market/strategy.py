@@ -30,9 +30,11 @@ CASH_PARKING_ETFS: Set[str] = {"SGOV", "BIL", "SHV", "SHY", "USFR", "TFLO"}
 # 고배당 커버드콜 / 위클리 옵션 인컴 ETF (3-Sleeve 인컴 슬리브 전담: Total-Return + NAV 안정성 가드 필수)
 TACTICAL_HIGH_BETA_ETFS: Set[str] = {
     "TSLW", "PLTW", "TSLY", "NVDY", "CONY", "MSTY", "SPCX",
-    "AMZY", "CHPY", "QDTY", "SDTY", "YANT",
+    "AMZY", "CHPY", "QDTY", "SDTY", "XDTY", "RDTY", "YANT",
     "QDTE", "XDTE", "RDTE", "JEPI", "JEPQ", "ULTY", "YMAX", "YMAG",
     "AIPI", "FEPI", "NVYY", "TSYY", "APLY", "GOOY", "MSFO", "NFLY",
+    "FBY", "PLTY", "SMCY", "LFGY", "GPTY", "NVDW", "AMZW", "GOOW",
+    "MSFW", "METW", "AAPW", "HOOW", "COIW",
 }
 
 # 향후 신규 발굴/편입되는 커버드콜·옵션인컴 ETF를 자동 판별하기 위한 키워드

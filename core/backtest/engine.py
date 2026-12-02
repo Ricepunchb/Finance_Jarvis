@@ -278,9 +278,10 @@ class BacktestEngine:
             trail_pct, arm_pct = exit_guard.trailing_params(atr_pct, is_uptrend=is_uptrend)
             peak = max(pos.peak_price, pos.avg_price)
             if (peak - pos.avg_price) / pos.avg_price >= arm_pct:
-                # 고점 대비 하락 여부
-                if (low - peak) / peak <= -trail_pct:
-                    exec_price = peak * (1.0 - trail_pct)
+                stop_price = exit_guard.trailing_stop_price(pos.avg_price, peak, trail_pct)
+                # 고점 대비 하락 또는 비용 보전선 도달 여부
+                if low <= stop_price:
+                    exec_price = min(open_p, stop_price)
                     exec_price = max(exec_price, low)
                     # 익절(Take Profit)은 반드시 평단가 초과(수익 상태)에서만 실행 (손실 구간은 STOP_LOSS 전담)
                     if exec_price > pos.avg_price:
@@ -349,15 +350,16 @@ class BacktestEngine:
             if self.require_uptrend_for_onboarding and is_structural_downtrend:
                 allow_buy = False
 
-            # 1. 밴드 상한 강제 축소 (상승 추세 시 버퍼 여유 부여)
+            # 1. 밴드 상한 강제 축소 (상승 추세 시 버퍼 여유 부여 + 손실 보호 가드)
             buffer_pct = signal_engine.BAND_CEILING_BUFFER_PCT * (2.0 if is_uptrend else 1.0)
             band_ceiling = target_weight + settings.REBALANCE_BAND_PCT + buffer_pct
             if cur_weight > band_ceiling and cur_qty > 0:
-                excess_val = (cur_weight - (target_weight + settings.REBALANCE_BAND_PCT)) * cur_total_equity
-                trim_qty = min(cur_qty, float(int(excess_val / close_p)))
-                if trim_qty > 0:
-                    self._execute_sell(symbol, trim_qty, close_p, cur_date, "band_ceiling_forced_trim")
-                    continue
+                if not (pos and pos.avg_price > 0 and close_p < pos.avg_price * 0.99):
+                    excess_val = (cur_weight - (target_weight + settings.REBALANCE_BAND_PCT)) * cur_total_equity
+                    trim_qty = min(cur_qty, float(int(excess_val / close_p)))
+                    if trim_qty > 0:
+                        self._execute_sell(symbol, trim_qty, close_p, cur_date, "band_ceiling_forced_trim")
+                        continue
 
             # 2. 기술적 지표 + Layer A 수급(OHLCV) + 시장 레짐 결합
             tech_sig = indicators.compute_technical_signal(hist)

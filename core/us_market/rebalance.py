@@ -97,7 +97,7 @@ class USPositionStatus(BaseModel):
     current_weight: float = 0.0
     target_weight: float = 0.0
     drift_pct: float = 0.0  # current_weight - target_weight
-    status: str = "BALANCED"  # EXCESS | DEFICIT | BALANCED | EXCESS_LOCKED | EXCESS_LOSS_LOCKED | UNMANAGED
+    status: str = "BALANCED"  # EXCESS | DEFICIT | BALANCED | EXCESS_LOCKED | EXCESS_LOSS_LOCKED | UNMANAGED | STANDBY
 
 
 class USRebalanceItem(BaseModel):
@@ -545,12 +545,21 @@ async def analyze_us_portfolio_drift(
             except Exception:
                 pass
 
-    # 목표 비중에 포함된 종목 + 계좌에 실보유 중인 종목을 모두 합산 (누락 방지)
+    # 목표 비중에 포함된 종목 + 계좌에 실보유 중인 종목 + 3-Sleeve 일시 0% 대기 종목(enabled=1)을 모두 합산
     held_symbols = {
         sym for sym, h in holdings_dict.items()
         if float(h.get("cblc_qty13") or h.get("qty") or 0.0) > 0
     }
-    symbols = sorted(set(targets.keys()) | held_symbols)
+    enabled_universe: set[str] = set()
+    if target_weights is None:
+        try:
+            cur_en = await conn.execute(
+                "SELECT symbol FROM portfolio_symbols WHERE market = 'overseas' AND enabled = 1"
+            )
+            enabled_universe = {r["symbol"].upper() for r in await cur_en.fetchall()}
+        except Exception:
+            pass
+    symbols = sorted(set(targets.keys()) | held_symbols | enabled_universe)
 
     # 2. 실시간 시세 비동기 수집 (yfinance 또는 client)
     quote_tasks = [get_us_quote(sym) for sym in symbols]
@@ -627,7 +636,17 @@ async def analyze_us_portfolio_drift(
             income_drift_band if (use_3sleeve and (is_income_sym or is_cash_sym))
             else (max(band_pct, core_ceiling_band) if use_3sleeve else band_pct)
         )
-        excess_val = (cur_w - (tgt_w + eff_upper_band)) * total_equity_usd
+        # 백테스트(us_strategy.py:456-463)와 1:1 정합:
+        # - 3-Sleeve Core: +12%p 초과 시 target + 6%p(core_ceiling_band * 0.5)까지 축소, 평단 +1% 수익 보호
+        # - 3-Sleeve Income/SGOV: +4%p 초과 시 target까지 축소
+        # - 레거시: target + band_pct까지 축소
+        if use_3sleeve and (is_income_sym or is_cash_sym):
+            trim_target_w = tgt_w
+        elif use_3sleeve:
+            trim_target_w = tgt_w + core_ceiling_band * 0.5
+        else:
+            trim_target_w = tgt_w + band_pct
+        excess_val = (cur_w - trim_target_w) * total_equity_usd
 
         h_info = holdings_dict.get(sym, {})
         avg_entry = float(h_info.get("avg_entry_price") or h_info.get("avg_price") or 0.0)
@@ -639,12 +658,20 @@ async def analyze_us_portfolio_drift(
                 stat_label = "EXCESS"
             else:
                 stat_label = "UNMANAGED"
+        elif tgt_w == 0.0 and cur_qty <= 0:
+            # 포트폴리오 유니버스(enabled=1)에 등록돼 있으나 3-Sleeve 국면/NAV 필터로 일시 0% 대기 중인 종목
+            stat_label = "STANDBY"
         elif drift > eff_upper_band:
-            # 1. 고단가 1주 보호: 초과 금액이 1주 단가보다 작거나, 보유 수량이 1주 이하인 경우 슬림화 매도 불가
+            # 1. 고단가 1주 보호: 실제 축소 대상 금액이 1주 단가보다 작거나, 보유 수량이 1주 이하인 경우 슬림화 매도 불가
             if cur_qty <= 1.0 or (cur_price > 0 and excess_val < cur_price):
                 stat_label = "EXCESS_LOCKED"
-            # 2. 손실 보호 가드: 코어 종목이 평단가 대비 마이너스 손실(-1.0% 초과 손실)인 경우 바닥 강제 손실 확정 방지
-            elif (not (use_3sleeve and is_income_sym)) and avg_entry > 0 and cur_price < avg_entry * 0.99:
+            # 2. 손실/수익 보호 가드: 3-Sleeve 코어는 평단 대비 +1% 이상 수익(avg*1.01)일 때만 과비중 트림,
+            #    레거시 코어는 -1% 초과 손실(avg*0.99) 시 바닥 손실 확정 방지
+            elif (
+                (not (use_3sleeve and (is_income_sym or is_cash_sym)))
+                and avg_entry > 0
+                and cur_price < avg_entry * (1.01 if use_3sleeve else 0.99)
+            ):
                 stat_label = "EXCESS_LOSS_LOCKED"
             else:
                 stat_label = "EXCESS"
@@ -679,6 +706,7 @@ async def analyze_us_portfolio_drift(
         "available_usd": round(available_usd, 2),
         "inflow_detected_usd": round(inflow_detected_usd, 2),
         "band_pct": band_pct,
+        "use_3sleeve": use_3sleeve,
         "positions": statuses,
         "excess_positions": excess_list,
         "deficit_positions": deficit_list,
@@ -700,6 +728,10 @@ def build_us_rebalance_plan(
     excess_positions: List[USPositionStatus] = drift_data["excess_positions"]
     deficit_positions: List[USPositionStatus] = drift_data["deficit_positions"]
     band_pct = drift_data["band_pct"]
+    use_3sleeve_explicit = drift_data.get("use_3sleeve")
+    use_3sleeve_global = bool(getattr(settings, "US_THREE_SLEEVE_ENABLED", False))
+    core_ceiling_band = float(getattr(settings, "US_CORE_BAND_CEILING_PCT", 0.12))
+    income_drift_band = float(getattr(settings, "US_INCOME_DRIFT_BAND_PCT", 0.04))
 
     target_weight_warning = drift_data.get("target_weight_warning")
 
@@ -710,16 +742,28 @@ def build_us_rebalance_plan(
 
     # 1. 밴드 상한 초과 종목이 있는 경우 (BAND_DRIFT) -> 과비중 종목만 정밀 슬림화 매도
     if excess_positions and not force_inflow_rebalance:
+        from core.us_market.strategy import CASH_PARKING_ETFS, is_income_covered_call_etf
+
         trigger = "BAND_DRIFT"
-        rationale = f"일부 종목이 목표비중 대비 +{int(band_pct*100)}%p를 초과하여 초과분 매도 및 저비중 재배치"
+        rationale = f"일부 종목이 목표비중 대비 허용 오차를 초과하여 초과분 매도 및 저비중 재배치"
 
         for p in excess_positions:
+            is_income_or_cash = is_income_covered_call_etf(p.symbol) or (p.symbol.upper() in CASH_PARKING_ETFS)
             if p.target_weight <= 0.0 and p.qty > 0 and p.current_price > 0:
                 # 3-Sleeve Risk-Off 또는 NAV 이탈로 목표비중 0%가 된 인컴 ETF 전량 매도
                 sell_qty = int(math.floor(p.qty))
                 reason_label = f"3-Sleeve Risk-Off/NAV 이탈 전량 대피 ({p.current_weight*100:.1f}% -> 0.0%)"
             else:
-                excess_pct = p.current_weight - (p.target_weight + band_pct)
+                # 백테스트(us_strategy.py:456-463)와 동일하게 슬리브별 축소 목표 비중 적용
+                if (use_3sleeve_explicit is True or (use_3sleeve_explicit is None and use_3sleeve_global)) and is_income_or_cash:
+                    trim_target_w = p.target_weight
+                elif use_3sleeve_explicit is True or (
+                    use_3sleeve_explicit is None and use_3sleeve_global and p.drift_pct > core_ceiling_band
+                ):
+                    trim_target_w = p.target_weight + core_ceiling_band * 0.5
+                else:
+                    trim_target_w = p.target_weight + band_pct
+                excess_pct = p.current_weight - trim_target_w
                 sell_qty = int(math.floor((excess_pct * total_equity) / p.current_price)) if (excess_pct > 0 and p.current_price > 0) else 0
                 action_desc = "이익실현" if p.pnl_pct >= 0 else "비중 축소"
                 pnl_str = f"수익률 {p.pnl_pct:+.1f}%, " if p.avg_price > 0 else ""

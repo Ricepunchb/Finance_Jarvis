@@ -225,6 +225,22 @@ def test_live_pipeline_onboarding_preserve_universe_and_sgov_parking(monkeypatch
             anchor3 = await us_reb.get_us_core_anchor_weights(conn)
             assert anchor3 == anchor2
 
+            # 3B. 일시 0% 미보유 대기 종목(CHPY, NVDY)이 analyze_us_portfolio_drift에 STANDBY로 노출되고,
+            #     remove_us_portfolio_symbol로 수동 영구 삭제(enabled=0) 가능함을 검증
+            async def _fake_quote(sym):
+                return {"price": 50.0, "name": sym}
+            monkeypatch.setattr(us_reb, "get_us_quote", _fake_quote)
+            drift_live = await us_reb.analyze_us_portfolio_drift(conn, client=None)
+            by_sym = {p.symbol: p for p in drift_live["positions"]}
+            assert "CHPY" in by_sym and by_sym["CHPY"].status == "STANDBY" and by_sym["CHPY"].target_weight == 0.0
+            assert "NVDY" in by_sym and by_sym["NVDY"].status == "STANDBY" and by_sym["NVDY"].target_weight == 0.0
+            assert all(p.symbol not in ("CHPY", "NVDY") for p in drift_live["excess_positions"])
+            assert all(p.symbol not in ("CHPY", "NVDY") for p in drift_live["deficit_positions"])
+
+            await us_reb.remove_us_portfolio_symbol(conn, "NVDY", auto_normalize=True)
+            cur2 = await conn.execute("SELECT enabled FROM portfolio_symbols WHERE symbol = 'NVDY'")
+            assert (await cur2.fetchone())["enabled"] == 0
+
             # 4. 리밸런싱 계획 검증: 목표 0% 인컴(CHPY, 손실 중이어도!) 전량 매도 + 유휴 달러 SGOV 자동 파킹
             positions = [
                 us_reb.USPositionStatus(
@@ -281,3 +297,97 @@ def test_run_us_three_sleeve_backtest_smoke():
     assert res.final_equity > 50_000.0
     assert res.total_return_pct > 0.0
     assert len(res.daily_snapshots) > 50
+
+
+def test_us_3sleeve_sell_parity_core_scaleout_income_classification_and_band_trim(monkeypatch):
+    """메리츠 미국장 3-Sleeve 백테스트-실전 매도 정합성 검증:
+    1) FBY/XDTY 인컴 ETF 분류 누락 수정
+    2) 코어 슬리브 트레일링 익절은 비추세(is_uptrend=False)에서도 100% 전량이 아닌 15% 분할 + >+5% 수익 조건 준수
+    3) 리밸런싱 계획이 인컴(+4%p->target)과 코어(+12%p->target+6%p) 슬리브별 축소 기준을 정확히 집행
+    4) 30분 시그널 스캐너(evaluate_us_exit_guard)도 3-Sleeve 코어/SGOV 규칙을 동일하게 적용
+    """
+    from core.us_market import rebalance as us_reb
+    from core.us_market.signals import evaluate_us_exit_guard
+
+    # 1. FBY/XDTY 인컴 ETF 분류 검증
+    for sym in ("FBY", "XDTY", "RDTY", "PLTY"):
+        assert is_income_covered_call_etf(sym) is True
+        assert classify_us_symbol_role(sym) == "TACTICAL_HIGH_BETA"
+
+    # 2. 3-Sleeve 코어 트레일링: 비추세여도 15% Scale-Out + 현재 수익 > +5% 필수
+    ts_cfg = DEFAULT_US_THREE_SLEEVE_CONFIG
+    # 평단 100 -> 고점 140(+40% >= 25% 무장) -> 현재 115(+15% > +5%, 고점 대비 -17.9% <= -13.5% for ATR 3%)
+    dec_scale = exit_guard.evaluate_exit(
+        avg_price=100.0,
+        peak_price=140.0,
+        current_price=115.0,
+        atr_pct=0.03,
+        is_uptrend=False,
+        accumulation_mode=True,
+        has_target_weight=True,
+        min_current_gain_pct=0.05,
+        atr_mult=ts_cfg.core_trailing_atr_mult,
+        arm_atr_mult=ts_cfg.core_trailing_arm_atr_mult,
+        min_pct=ts_cfg.core_trailing_min_pct,
+        max_pct=ts_cfg.core_trailing_max_pct,
+        min_arm_pct=ts_cfg.core_trailing_min_arm_pct,
+        uptrend_mult=ts_cfg.core_trailing_uptrend_mult,
+        uptrend_sell_ratio=ts_cfg.core_trailing_sell_ratio_uptrend,
+    )
+    assert dec_scale is not None
+    assert dec_scale.reason == "TRAILING_TAKE_PROFIT"
+    assert dec_scale.sell_ratio == 0.15  # 100% 전량 매도가 아닌 15% 분할 익절!
+
+    # 현재 수익이 +3%(<= +5%)이면 코어 익절 보류 (백테스트 cur_g > 0.05와 일치)
+    dec_low_gain = exit_guard.evaluate_exit(
+        avg_price=100.0,
+        peak_price=130.0,
+        current_price=103.0,
+        atr_pct=0.03,
+        is_uptrend=False,
+        accumulation_mode=True,
+        has_target_weight=True,
+        min_current_gain_pct=0.05,
+        atr_mult=ts_cfg.core_trailing_atr_mult,
+        arm_atr_mult=ts_cfg.core_trailing_arm_atr_mult,
+        min_pct=ts_cfg.core_trailing_min_pct,
+        max_pct=ts_cfg.core_trailing_max_pct,
+        min_arm_pct=ts_cfg.core_trailing_min_arm_pct,
+        uptrend_mult=ts_cfg.core_trailing_uptrend_mult,
+        uptrend_sell_ratio=ts_cfg.core_trailing_sell_ratio_uptrend,
+    )
+    assert dec_low_gain is None
+
+    # 3. 3-Sleeve 리밸런싱 슬리브별 축소 수량 검증 (REBALANCE_BAND_PCT=0.07 환경에서도 인컴 +5%p 드리프트 정상 매도)
+    monkeypatch.setattr(settings, "US_THREE_SLEEVE_ENABLED", True)
+    monkeypatch.setattr(settings, "US_CORE_BAND_CEILING_PCT", 0.12)
+    monkeypatch.setattr(settings, "US_INCOME_DRIFT_BAND_PCT", 0.04)
+    monkeypatch.setattr(settings, "ACCUMULATION_MODE", True)
+
+    pos_inc = us_reb.USPositionStatus(
+        symbol="FBY", qty=100, avg_price=10.0, current_price=10.0, eval_value_usd=1000.0,
+        pnl_pct=0.0, current_weight=0.20, target_weight=0.15, drift_pct=0.05, status="EXCESS",
+    )
+    pos_core = us_reb.USPositionStatus(
+        symbol="WMT", qty=33, avg_price=40.0, current_price=50.0, eval_value_usd=1650.0,
+        pnl_pct=25.0, current_weight=0.33, target_weight=0.20, drift_pct=0.13, status="EXCESS",
+    )
+    plan = us_reb.build_us_rebalance_plan({
+        "total_equity_usd": 5000.0,
+        "available_usd": 0.0,
+        "inflow_detected_usd": 0.0,
+        "band_pct": 0.07,
+        "use_3sleeve": True,
+        "positions": [pos_inc, pos_core],
+        "excess_positions": [pos_inc, pos_core],
+        "deficit_positions": [],
+    })
+    sells_by_sym = {it.symbol: it for it in plan.items if it.action == "SELL"}
+    # FBY: 20% -> 15% (5% * 5000 / 10 = 25주 매도)
+    assert "FBY" in sells_by_sym and sells_by_sym["FBY"].qty == 25
+    # WMT: 33% -> 20%+6%=26% (7% * 5000 / 50 = 7주 매도)
+    assert "WMT" in sells_by_sym and sells_by_sym["WMT"].qty == 7
+
+    # 4. 30분 시그널 스캐너: SGOV 면제, 3-Sleeve 코어(WMT) -10% 하락 시 적립식 손절 면제
+    assert evaluate_us_exit_guard(current_price=90.0, avg_entry_price=100.0, peak_price=100.0, symbol="SGOV") is None
+    assert evaluate_us_exit_guard(current_price=90.0, avg_entry_price=100.0, peak_price=100.0, symbol="WMT") is None

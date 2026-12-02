@@ -286,28 +286,31 @@ class TradingEngine:
                     avg_price = float(holding.get("pchs_avg_pric") or 0)
                     pos = await db.get_position(self.conn, event.symbol)
                     peak_price = pos["peak_price_since_entry"] if pos else None
+                    active_weights = await db.get_active_target_weights(self.conn)
+                    target_weight = active_weights.get(event.symbol, 0.0)
                     is_accumulation = (
                         settings.PROFILE_NAME == "isa" or getattr(settings, "ACCUMULATION_MODE", False)
                     )
                     exit_decision = exit_guard.evaluate_exit(
                         avg_price, peak_price, event.price, atr_pct=None,
                         is_uptrend=False, accumulation_mode=is_accumulation,
+                        has_target_weight=(target_weight > 0),
                     )
                     if exit_decision is not None:
                         cycle_id = await db.new_cycle(self.conn)
-                        active_weights = await db.get_active_target_weights(self.conn)
-                        target_weight = active_weights.get(event.symbol, 0.0)
                         current_weight = (qty * event.price) / total_equity
                         sell_qty = (
                             qty
                             if exit_decision.sell_ratio >= 1.0
                             else max(1.0, float(int(qty * exit_decision.sell_ratio)))
                         )
-                        await self._submit_exit_order(
+                        submitted = await self._submit_exit_order(
                             cycle_id, event.symbol, target_weight, current_weight,
                             sell_qty, event.price, avg_price, exit_decision.reason,
                             {"fast_path_event": event.detail, "price": event.price},
                         )
+                        if submitted and sell_qty < qty:
+                            await db.reset_position_peak(self.conn, event.symbol, event.price)
                 elif event.kind == "SURGE":
                     active_weights = await db.get_active_target_weights(self.conn)
                     target_weight = active_weights.get(event.symbol, 0.0)
@@ -619,7 +622,7 @@ class TradingEngine:
     async def _submit_exit_order(
         self, cycle_id: int, symbol: str, target_weight: float, current_weight: float,
         qty: float, price: float, avg_price: float, exit_reason: str, context: dict,
-    ) -> None:
+    ) -> bool:
         """국내 손절/트레일링익절 강제매도. 체결 확실성이 우선이므로 시장가로 낸다
         (order_cash는 price=None이면 시장가 — 기존에 실사용 이력이 없던 경로라 모의투자로
         먼저 검증할 것). 쿨다운/일일손실한도를 의도적으로 우회하지만, (symbol, cycle_id)
@@ -631,7 +634,7 @@ class TradingEngine:
             )
         except aiosqlite.IntegrityError:
             logger.warning(f"'{symbol}' 이번 사이클에 이미 intent 존재 — 손절/익절 주문 스킵")
-            return
+            return False
 
         try:
             result = await kis_domestic.order_cash(self.client, symbol, "sell", int(qty), None)
@@ -645,13 +648,14 @@ class TradingEngine:
                 self.conn, cycle_id, symbol, current_weight, target_weight, current_weight - target_weight,
                 "N/A", "N/A", "SELL", qty, f"{exit_reason} 주문 거부: {e.msg1}", intent_id, context=context,
             )
-            return
+            return False
 
         await self.risk.add_daily_pnl((price - avg_price) * qty)
         await db.log_decision(
             self.conn, cycle_id, symbol, current_weight, target_weight, current_weight - target_weight,
             "N/A", "N/A", "SELL", qty, exit_reason, intent_id, context=context,
         )
+        return True
 
     async def _load_daily_df(self, symbol: str, today: datetime):
         start_date = (today - timedelta(days=CHART_LOOKBACK_DAYS)).strftime("%Y%m%d")
@@ -717,7 +721,9 @@ class TradingEngine:
             except Exception:
                 logger.exception(f"'{symbol}' 일봉 조회 실패 - ATR 없이 고정값으로 청산 평가")
             exit_decision = exit_guard.evaluate_exit(
-                avg_price, peak_price, price, atr_pct, is_uptrend=is_uptrend, accumulation_mode=is_accumulation
+                avg_price, peak_price, price, atr_pct,
+                is_uptrend=is_uptrend, accumulation_mode=is_accumulation,
+                has_target_weight=(target_weight > 0),
             )
             context["exit_check"] = {
                 "avg_price": avg_price, "peak_price": peak_price, "atr_pct": atr_pct,
@@ -727,11 +733,11 @@ class TradingEngine:
             }
             if exit_decision is not None:
                 sell_qty = qty if exit_decision.sell_ratio >= 1.0 else max(1.0, float(int(qty * exit_decision.sell_ratio)))
-                await self._submit_exit_order(
+                submitted = await self._submit_exit_order(
                     cycle_id, symbol, target_weight, current_weight, sell_qty, price, avg_price,
                     exit_decision.reason, context,
                 )
-                if sell_qty < qty:
+                if submitted and sell_qty < qty:
                     await db.reset_position_peak(self.conn, symbol, price)
                 return False
 
@@ -907,7 +913,7 @@ class TradingEngine:
         self, cycle_id: int, symbol: str, exchange: str, target_weight: float, current_weight: float,
         qty: float, price_foreign: float, price_krw: float, avg_price_krw: float,
         exit_reason: str, context: dict,
-    ) -> None:
+    ) -> bool:
         """해외 손절/트레일링익절 강제매도. 해외는 시장가를 지원하지 않으므로(FX 리스크로
         의도적 배제) 직전가 대비 2% 할인된 지정가로 체결확률을 확보한다."""
         qty = float(int(qty))
@@ -919,7 +925,7 @@ class TradingEngine:
             )
         except aiosqlite.IntegrityError:
             logger.warning(f"'{symbol}' 이번 사이클에 이미 intent 존재 — 손절/익절 주문 스킵")
-            return
+            return False
 
         try:
             shadow = getattr(settings, "SHADOW_MODE", False)
@@ -940,13 +946,14 @@ class TradingEngine:
                 self.conn, cycle_id, symbol, current_weight, target_weight, current_weight - target_weight,
                 "N/A", "N/A", "SELL", qty, f"{exit_reason} 주문 거부: {err_msg}", intent_id, context=context,
             )
-            return
+            return False
 
         await self.risk.add_daily_pnl((price_krw - avg_price_krw) * qty)
         await db.log_decision(
             self.conn, cycle_id, symbol, current_weight, target_weight, current_weight - target_weight,
             "N/A", "N/A", "SELL", qty, exit_reason, intent_id, context=context,
         )
+        return True
 
     async def _process_overseas_symbol(
         self, cycle_id: int, symbol: str, exchange: str, target_weight: float,
@@ -1071,7 +1078,7 @@ class TradingEngine:
                 if inc_dec is not None:
                     exit_decision = exit_guard.ExitDecision(reason=inc_dec.reason, sell_ratio=inc_dec.sell_ratio)
                     income_exit_cooldown = inc_dec.trigger_cooldown
-            # 3) 코어 슬리브: 완화된 ATR 트레일링 분할 익절 (User Core 15% Scale-Out, ACCUMULATION_MODE=True 시 기계적 손절 면제)
+            # 3) 코어 슬리브: 완화된 ATR 트레일링 분할 익절 (User Core 15% Scale-Out, 현재수익 > +5%, ACCUMULATION_MODE=True 시 기계적 손절 면제)
             elif use_3sleeve and ts_cfg is not None:
                 exit_decision = exit_guard.evaluate_exit(
                     eval_avg_price,
@@ -1080,6 +1087,8 @@ class TradingEngine:
                     atr_pct,
                     is_uptrend=is_uptrend,
                     accumulation_mode=is_accumulation,
+                    has_target_weight=(target_weight > 0),
+                    min_current_gain_pct=0.05,
                     atr_mult=ts_cfg.core_trailing_atr_mult,
                     arm_atr_mult=ts_cfg.core_trailing_arm_atr_mult,
                     min_pct=ts_cfg.core_trailing_min_pct,
@@ -1090,7 +1099,9 @@ class TradingEngine:
                 )
             else:
                 exit_decision = exit_guard.evaluate_exit(
-                    eval_avg_price, peak_price, eval_price, atr_pct, is_uptrend=is_uptrend, accumulation_mode=is_accumulation
+                    eval_avg_price, peak_price, eval_price, atr_pct,
+                    is_uptrend=is_uptrend, accumulation_mode=is_accumulation,
+                    has_target_weight=(target_weight > 0),
                 )
             context["exit_check"] = {
                 "role": sym_role,
@@ -1103,17 +1114,17 @@ class TradingEngine:
             }
             if exit_decision is not None:
                 sell_qty = qty if exit_decision.sell_ratio >= 1.0 else max(1.0, float(int(qty * exit_decision.sell_ratio)))
-                await self._submit_exit_order_overseas(
+                submitted = await self._submit_exit_order_overseas(
                     cycle_id, symbol, exchange, target_weight, current_weight, sell_qty,
                     price_foreign, price_krw, avg_price_krw, exit_decision.reason, context,
                 )
-                if income_exit_cooldown:
+                if submitted and income_exit_cooldown:
                     await db.set_state(
                         self.conn,
                         f"us_income_cooldown_until:{symbol.upper()}",
                         str(time.time() + (ts_cfg.income_sl_cooldown_days if ts_cfg else 10) * 86400),
                     )
-                if sell_qty < qty:
+                if submitted and sell_qty < qty:
                     await db.reset_position_peak(self.conn, symbol, eval_price)
                 return
 
@@ -1134,7 +1145,7 @@ class TradingEngine:
         if tech_signal is None:
             tech_signal = indicators.compute_technical_signal(df)
         if us_sortino_sig is None:
-            us_sortino_sig = evaluate_us_live_symbol_signal(symbol, df)
+            us_sortino_sig = evaluate_us_live_symbol_signal(symbol, df, three_sleeve_config=ts_cfg)
 
         # 백테스트에서 검증된 미국장 Dual-Sortino 시그널 및 자산 역할 규칙을 실시간 tech_signal에 결합
         if is_cash_parking_etf:
@@ -1191,11 +1202,26 @@ class TradingEngine:
         is_defensive = market_regime.is_defensive_asset(symbol)
 
         is_accumulation = (settings.PROFILE_NAME == "isa" or getattr(settings, "ACCUMULATION_MODE", False))
+        # 3-Sleeve 현금 파킹 ETF(SGOV)는 배당/부분익절 유휴 달러를 의도적으로 흡수하므로,
+        # 목표비중 > 0인 과비중 상태에서 30분 시그널 루프가 강제 축소 매도하지 않는다 (매수 자금 재배치는 리밸런싱 전담).
+        if use_3sleeve and is_cash_parking_etf and target_weight > 0 and current_weight > target_weight:
+            await self._log_no_op(
+                cycle_id, symbol, target_weight,
+                "3-Sleeve 현금 파킹 ETF 과비중 유지 (유휴 달러 파킹 보존)",
+                context,
+            )
+            return
+
+        effective_band = (
+            ts_cfg.income_drift_band_pct
+            if (use_3sleeve and ts_cfg is not None and sym_role == "TACTICAL_HIGH_BETA")
+            else settings.REBALANCE_BAND_PCT
+        )
         action = await signal_engine.decide(
             symbol=symbol,
             current_weight=current_weight,
             target_weight=target_weight,
-            band=settings.REBALANCE_BAND_PCT,
+            band=effective_band,
             tech_signal=tech_signal,
             intraday_signal=intraday_signal,
             sentiment_signal=sentiment_signal,

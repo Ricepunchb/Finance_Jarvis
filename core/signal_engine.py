@@ -247,7 +247,11 @@ async def decide(
         tech_signal, intraday_signal, sentiment_signal, valuation_signal, flow=flow_signal
     )
     drift = compute_drift(current_weight, target_weight, band)
-    ceiling_weight = target_weight + band + BAND_CEILING_BUFFER_PCT
+    is_uptrend = bool(tech_signal.get("is_uptrend", False))
+    # 백테스트(core/backtest/engine.py)와 동일하게 상승 추세 종목은 강제 축소 버퍼를 2배 허용해
+    # 주도주의 잦은 소익절(band_ceiling_forced_trim)을 방지한다.
+    buffer_pct = BAND_CEILING_BUFFER_PCT * (2.0 if is_uptrend else 1.0)
+    ceiling_weight = target_weight + band + buffer_pct
     news_veto = is_bad_news_veto(sentiment_signal)
     is_accumulation = bool(accumulation_mode)
     risk_off_block = (
@@ -293,7 +297,11 @@ async def decide(
                 return None
         trade_value = combined["strength"] * SWING_TRADE_MAX_EQUITY_FRACTION * total_equity
         if side == "buy":
-            room_value = max(0.0, ceiling_weight * total_equity - current_position_value)
+            # 백테스트(core/backtest/engine.py)와 동일하게 스윙 매수 상한은 target_weight + band까지만 허용.
+            # 강제 축소선(ceiling_weight = target + band + buffer)까지 매수하면 직후 소폭 상승 시
+            # band_ceiling_forced_trim -> 30분 뒤 swing_signal 재매수 핑퐁이 반복되는 결함을 원천 차단한다.
+            buy_ceiling_weight = target_weight + band
+            room_value = max(0.0, buy_ceiling_weight * total_equity - current_position_value)
             trade_value = min(trade_value, room_value)
         else:
             trade_value = min(trade_value, current_position_value)

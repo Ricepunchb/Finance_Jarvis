@@ -133,3 +133,71 @@ def test_risk_off_blocks_equity_buy_but_allows_defensive_etf():
     assert equity_buy is None
     assert bond_buy is not None
     assert bond_buy.side == "buy"
+
+
+def test_uptrend_band_ceiling_buffer_and_no_swing_buy_pingpong():
+    """백테스트-실전 동기화: 상승추세 강제축소 버퍼 2배 + 스윙매수 상한(target+band)으로 핑퐁 차단."""
+    risk = _mock_risk()
+    strong_buy = {"direction": "BUY", "strength": 0.9, "is_uptrend": True, "is_downtrend": False}
+    hold_up = {"direction": "HOLD", "strength": 0.0, "is_uptrend": True, "is_downtrend": False}
+    hold_flat = {"direction": "HOLD", "strength": 0.0, "is_uptrend": False, "is_downtrend": False}
+
+    async def run():
+        # target=0.10, band=0.05 -> buy_ceiling=0.15, flat_trim=0.20, uptrend_trim=0.25
+        # 1) 현재 비중 0.16 (target+band=0.15 초과, 버퍼 구간): 강한 BUY 시그널이어도 스윙 매수 금지 (핑퐁 차단)
+        pingpong_buy = await signal_engine.decide(
+            symbol="034230",
+            current_weight=0.16,
+            target_weight=0.10,
+            band=0.05,
+            tech_signal=strong_buy,
+            intraday_signal=strong_buy,
+            sentiment_signal=None,
+            flow_signal=strong_buy,
+            price=11_000.0,
+            current_position_qty=30.0,
+            current_position_value=320_000.0,
+            total_equity=2_000_000.0,
+            risk=risk,
+            accumulation_mode=False,
+            avg_price=10_000.0,
+        )
+        # 2) 현재 비중 0.22: 상승추세면 버퍼 2배(0.25) 이하라 강제축소 안 함, 비추세면 0.20 초과로 강제축소
+        uptrend_hold = await signal_engine.decide(
+            symbol="034230",
+            current_weight=0.22,
+            target_weight=0.10,
+            band=0.05,
+            tech_signal=hold_up,
+            intraday_signal=None,
+            sentiment_signal=None,
+            price=11_000.0,
+            current_position_qty=40.0,
+            current_position_value=440_000.0,
+            total_equity=2_000_000.0,
+            risk=risk,
+            accumulation_mode=False,
+            avg_price=10_000.0,
+        )
+        flat_trim = await signal_engine.decide(
+            symbol="034230",
+            current_weight=0.22,
+            target_weight=0.10,
+            band=0.05,
+            tech_signal=hold_flat,
+            intraday_signal=None,
+            sentiment_signal=None,
+            price=11_000.0,
+            current_position_qty=40.0,
+            current_position_value=440_000.0,
+            total_equity=2_000_000.0,
+            risk=risk,
+            accumulation_mode=False,
+            avg_price=10_000.0,
+        )
+        return pingpong_buy, uptrend_hold, flat_trim
+
+    pingpong_buy, uptrend_hold, flat_trim = asyncio.run(run())
+    assert pingpong_buy is None
+    assert uptrend_hold is None
+    assert flat_trim is not None and flat_trim.side == "sell" and flat_trim.reason == "band_ceiling_forced_trim"

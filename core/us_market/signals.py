@@ -100,13 +100,17 @@ def evaluate_us_exit_guard(
     effective_peak = max(peak_price or avg_entry_price, avg_entry_price, current_price)
 
     if symbol and getattr(settings, "US_THREE_SLEEVE_ENABLED", False):
+        from core import exit_guard
         from core.us_market.strategy import (
             classify_us_symbol_role,
             evaluate_us_income_guard,
             get_active_us_three_sleeve_config,
         )
-        if classify_us_symbol_role(symbol) == "TACTICAL_HIGH_BETA":
-            ts_cfg = get_active_us_three_sleeve_config()
+        sym_role = classify_us_symbol_role(symbol)
+        if sym_role == "CASH_PARKING":
+            return None
+        ts_cfg = get_active_us_three_sleeve_config()
+        if sym_role == "TACTICAL_HIGH_BETA":
             inc_dec = evaluate_us_income_guard(
                 current_price=current_price,
                 nav_sma20=nav_sma20,
@@ -123,6 +127,38 @@ def evaluate_us_exit_guard(
                     "reason": f"🛡️ [{inc_dec.reason}] {inc_dec.detail}",
                 }
             return None
+        # 3-Sleeve 코어 슬리브: 실전 엔진(core/engine.py)과 동일하게 완화된 ATR 트레일링(+5% 이상 수익 시 15% 분할) 적용
+        is_accum = bool(getattr(settings, "ACCUMULATION_MODE", False))
+        core_dec = exit_guard.evaluate_exit(
+            avg_entry_price,
+            effective_peak,
+            current_price,
+            atr_pct,
+            is_uptrend=False,
+            accumulation_mode=is_accum,
+            has_target_weight=True,
+            min_current_gain_pct=0.05,
+            atr_mult=ts_cfg.core_trailing_atr_mult,
+            arm_atr_mult=ts_cfg.core_trailing_arm_atr_mult,
+            min_pct=ts_cfg.core_trailing_min_pct,
+            max_pct=ts_cfg.core_trailing_max_pct,
+            min_arm_pct=ts_cfg.core_trailing_min_arm_pct,
+            uptrend_mult=ts_cfg.core_trailing_uptrend_mult,
+            uptrend_sell_ratio=ts_cfg.core_trailing_sell_ratio_uptrend,
+        )
+        if core_dec is not None:
+            drop_from_peak = (current_price - effective_peak) / effective_peak
+            return {
+                "trigger": core_dec.reason,
+                "pnl_pct": round(pnl_pct * 100, 2),
+                "drop_from_peak": round(drop_from_peak * 100, 2),
+                "peak_price": effective_peak,
+                "reason": (
+                    f"🎯 [3-Sleeve 코어 분할익절] 최고가(${effective_peak:.2f}) 대비 "
+                    f"{drop_from_peak * 100:.1f}% 하락 (15% 분할 익절, 평단 대비 {pnl_pct * 100:+.1f}%)"
+                ),
+            }
+        return None
 
     # 1. ATR 변동성 기반 동적 손절 검사 (3번 안: 노이즈에 robust하게 대응)
     base_stop = abs(settings.STOP_LOSS_PCT)
@@ -145,16 +181,13 @@ def evaluate_us_exit_guard(
             ),
         }
 
-    # 2. 트레일링 익절 검사
-    arm_pct = max(settings.TRAILING_ARM_FALLBACK_PCT, (atr_pct * settings.TRAILING_ARM_ATR_MULT) if atr_pct else 0.0)
+    # 2. 트레일링 익절 검사 (exit_guard와 동일하게 수익 상태 + 비용 보전선 유지)
+    from core import exit_guard
+    trail_pct, arm_pct = exit_guard.trailing_params(atr_pct, is_uptrend=False)
     if effective_peak >= avg_entry_price * (1.0 + arm_pct):
-        trail_pct = settings.TRAILING_TAKE_PROFIT_PCT
-        if atr_pct:
-            dynamic_trail = min(max(atr_pct * settings.TRAILING_ATR_MULT, settings.TRAILING_MIN_PCT), settings.TRAILING_MAX_PCT)
-            trail_pct = dynamic_trail
-
+        stop_price = exit_guard.trailing_stop_price(avg_entry_price, effective_peak, trail_pct)
         drop_from_peak = (current_price - effective_peak) / effective_peak
-        if drop_from_peak <= -trail_pct:
+        if current_price > avg_entry_price and current_price <= stop_price:
             return {
                 "trigger": "TRAILING_TAKE_PROFIT",
                 "pnl_pct": round(pnl_pct * 100, 2),
