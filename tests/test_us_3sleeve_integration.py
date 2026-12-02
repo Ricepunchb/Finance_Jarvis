@@ -391,3 +391,220 @@ def test_us_3sleeve_sell_parity_core_scaleout_income_classification_and_band_tri
     # 4. 30분 시그널 스캐너: SGOV 면제, 3-Sleeve 코어(WMT) -10% 하락 시 적립식 손절 면제
     assert evaluate_us_exit_guard(current_price=90.0, avg_entry_price=100.0, peak_price=100.0, symbol="SGOV") is None
     assert evaluate_us_exit_guard(current_price=90.0, avg_entry_price=100.0, peak_price=100.0, symbol="WMT") is None
+
+
+def test_income_tr_ex_dividend_guard_and_merge(monkeypatch):
+    """배당락 당일 원시 주가 -7% 하락 시 TR 보정으로 오손절이 차단되고, NAV 붕괴는 정상 작동하는지 검증."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from core.config import settings
+    from core.us_market.signals import evaluate_us_exit_guard
+    from core.us_market.strategy import (
+        compute_income_tr_prices,
+        evaluate_us_income_guard,
+        merge_total_return_columns,
+    )
+
+    monkeypatch.setattr(settings, "US_THREE_SLEEVE_ENABLED", True)
+
+    # 1. merge_total_return_columns: 브로커 최신 당일 캔들까지 배당보정비율 정상 병합
+    broker_df = pd.DataFrame({
+        "date": pd.to_datetime(["2026-01-05", "2026-01-06", "2026-01-07"]),
+        "open": [20.0, 18.6, 18.7],
+        "high": [20.1, 18.8, 18.9],
+        "low": [19.9, 18.5, 18.6],
+        "close": [20.0, 18.6, 18.7],
+        "volume": [1000, 1200, 1100],
+    })
+    yf_df = pd.DataFrame({
+        "date": pd.to_datetime(["2026-01-05", "2026-01-06"]),
+        "close": [20.0, 18.6],
+        "adj_close": [18.6, 18.6],  # 1/6 배당락 $1.40 (-7%) 반영 -> 1/5 ratio=0.93, 1/6 ratio=1.0
+        "dividends": [0.0, 1.40],
+    })
+    merged = merge_total_return_columns(broker_df, yf_df)
+    assert "adj_close" in merged.columns and "dividends" in merged.columns
+    assert abs(float(merged.loc[0, "adj_close"]) - 18.6) < 1e-6
+    assert abs(float(merged.loc[2, "adj_close"]) - 18.7) < 1e-6  # 당일 캔들 ffill ratio=1.0
+
+    # 2. 1/5 $20.00 진입 -> 1/6 배당락으로 원시 주가 $18.60(-7%) 하락, 총수익(TR)은 본전(0%)
+    entry_ts = datetime(2026, 1, 5, 11, 0, tzinfo=ZoneInfo("America/New_York")).timestamp()
+    tr_snap = compute_income_tr_prices(
+        entry_price=20.0,
+        current_price=18.6,
+        raw_peak_price=20.0,
+        df=merged.iloc[:2],
+        entry_opened_at=entry_ts,
+    )
+    assert abs(tr_snap["current_tr_price"] - 20.0) < 1e-4
+    # NAV가 SMA20(19.0) 대비 -2.1%로 정상 범위면 TR 손절(-6%) 오발동 금지
+    dec_ok = evaluate_us_income_guard(
+        current_price=18.6,
+        nav_sma20=19.0,
+        entry_tr_price=tr_snap["entry_tr_price"],
+        peak_tr_price=tr_snap["peak_tr_price"],
+        current_tr_price=tr_snap["current_tr_price"],
+    )
+    assert dec_ok is None
+
+    # 30분 시그널 스캐너도 동일하게 TR 보정으로 오손절 차단
+    sig_ok = evaluate_us_exit_guard(
+        current_price=18.6,
+        avg_entry_price=20.0,
+        peak_price=20.0,
+        symbol="AMZY",
+        nav_sma20=19.0,
+        df_daily=merged.iloc[:2],
+        entry_opened_at=entry_ts,
+    )
+    assert sig_ok is None
+
+    # 반면 NAV가 SMA20(20.0) * 0.96(=19.2)을 하회하면 원금잠식 방어(INCOME_NAV_BREAK)는 정상 발동
+    dec_nav = evaluate_us_income_guard(
+        current_price=18.6,
+        nav_sma20=20.0,
+        entry_tr_price=tr_snap["entry_tr_price"],
+        peak_tr_price=tr_snap["peak_tr_price"],
+        current_tr_price=tr_snap["current_tr_price"],
+    )
+    assert dec_nav is not None and dec_nav.reason == "INCOME_NAV_BREAK"
+
+
+def test_rebalance_plan_blocks_income_cooldown_buy(monkeypatch):
+    """10일 쿨다운 활성 인컴 ETF는 현금 유입/리밸런싱 계획에서 매수 제외되는지 검증."""
+    from core.config import settings
+    from core.us_market import rebalance as us_reb
+
+    monkeypatch.setattr(settings, "US_THREE_SLEEVE_ENABLED", True)
+    pos_inc = us_reb.USPositionStatus(
+        symbol="AMZY", qty=0, avg_price=0.0, current_price=10.0, eval_value_usd=0.0,
+        pnl_pct=0.0, current_weight=0.0, target_weight=0.15, drift_pct=-0.15, status="DEFICIT",
+    )
+    pos_core = us_reb.USPositionStatus(
+        symbol="WMT", qty=10, avg_price=100.0, current_price=100.0, eval_value_usd=1000.0,
+        pnl_pct=0.0, current_weight=0.40, target_weight=0.50, drift_pct=-0.10, status="DEFICIT",
+    )
+    plan = us_reb.build_us_rebalance_plan({
+        "total_equity_usd": 2500.0,
+        "available_usd": 1000.0,
+        "inflow_detected_usd": 1000.0,
+        "band_pct": 0.05,
+        "use_3sleeve": True,
+        "income_cooldown_symbols": ["AMZY"],
+        "positions": [pos_inc, pos_core],
+        "excess_positions": [],
+        "deficit_positions": [pos_inc, pos_core],
+    })
+    buy_syms = {it.symbol for it in plan.items if it.action == "BUY"}
+    assert "AMZY" not in buy_syms
+    assert "WMT" in buy_syms
+
+
+def test_engine_blocks_income_cooldown_and_nav_fail_and_resolves_exchange(tmp_path, monkeypatch):
+    """실전 엔진 30분 루프에서 (1) 인컴 10일 쿨다운 재매수 차단, (2) NAV 미달 매수 차단,
+    (3) 메리츠 거래소 오기 자동 보정(NYSE->NASD) 및 DB 영속화를 통합 검증."""
+    import asyncio
+    import time
+    from unittest.mock import AsyncMock, MagicMock, patch
+    from core import db, signal_engine
+    from core.config import settings
+    from core.engine import TradingEngine
+    from core.risk import RiskManager
+
+    db_file = tmp_path / "meritz_3s_live_guard.db"
+    monkeypatch.setattr(settings, "DB_PATH", str(db_file))
+    monkeypatch.setattr(settings, "BROKER", "meritz")
+    monkeypatch.setattr(settings, "US_THREE_SLEEVE_ENABLED", True)
+    monkeypatch.setattr(settings, "SHADOW_MODE", True)
+
+    async def _run():
+        await db.init_db()
+        conn = await db.get_connection()
+        try:
+            await conn.execute(
+                "INSERT INTO portfolio_symbols (symbol, market, exchange, added_at, enabled) VALUES ('WMT', 'overseas', 'NYSE', ?, 1)",
+                (time.time(),),
+            )
+            await conn.execute(
+                "INSERT INTO portfolio_symbols (symbol, market, exchange, added_at, enabled) VALUES ('AMZY', 'overseas', 'AMEX', ?, 1)",
+                (time.time(),),
+            )
+            await conn.commit()
+
+            eng = TradingEngine()
+            eng.client = MagicMock()
+            eng.conn = conn
+            eng.risk = RiskManager(conn)
+            eng.llm_provider = None
+
+            # 1. 거래소 자동 보정: WMT가 NYSE에서 0 반환 시 NASD로 자동 보정 및 DB 갱신
+            async def _fake_get_price(_client, exch, sym):
+                if sym == "WMT" and exch == "NASD":
+                    return {"last": "127.35"}
+                if sym == "AMZY" and exch == "AMEX":
+                    return {"last": "10.30"}
+                return {"last": "0"}
+
+            with patch("core.meritz_overseas.get_price", side_effect=_fake_get_price):
+                res_exch, _, res_price = await eng._resolve_overseas_price_and_exchange("WMT", "NYSE", None)
+            assert res_exch == "NASD"
+            assert abs(res_price - 127.35) < 1e-6
+            cur = await conn.execute("SELECT exchange FROM portfolio_symbols WHERE symbol='WMT' AND market='overseas'")
+            row = await cur.fetchone()
+            assert row["exchange"] == "NASD"
+
+            # 2. 인컴 10일 쿨다운 활성 시 30분 매매 루프의 신규 BUY 차단 검증
+            await db.set_state(conn, "us_income_cooldown_until:AMZY", str(time.time() + 86400 * 5))
+            cycle_id = await db.new_cycle(conn)
+            dummy_rows = [
+                {"date": f"202601{d:02d}", "open": "10.5", "high": "10.6", "low": "10.2", "clos": "10.3", "tvol": "1000"}
+                for d in range(1, 26)
+            ]
+            buy_action = signal_engine.Action(side="buy", qty=10.0, order_type="limit", price=10.30, reason="rebalance_underweight")
+
+            with patch("core.meritz_overseas.get_price", side_effect=_fake_get_price), \
+                 patch("core.meritz_overseas.get_daily_chart", new=AsyncMock(return_value=dummy_rows)), \
+                 patch("core.us_market.client.get_us_daily_bars", new=AsyncMock(return_value=pd.DataFrame())), \
+                 patch("core.intraday.get_intraday_signal_overseas", new=AsyncMock(return_value={"direction": "BUY", "strength": 0.5})), \
+                 patch("core.fundamentals.valuation.get_valuation_signal_overseas", new=AsyncMock(return_value=None)), \
+                 patch("core.signal_engine.decide", new=AsyncMock(return_value=buy_action)), \
+                 patch("core.meritz_overseas.order", new=AsyncMock()) as mock_order:
+                await eng._process_overseas_symbol(
+                    cycle_id=cycle_id, symbol="AMZY", exchange="AMEX",
+                    target_weight=0.15, holding=None, total_equity=5000.0, ws_ok=True,
+                )
+                mock_order.assert_not_called()
+
+            cur = await conn.execute("SELECT action, reason FROM decision_log WHERE symbol='AMZY' ORDER BY id DESC LIMIT 1")
+            log_cd = await cur.fetchone()
+            assert log_cd["action"] == "NO_OP"
+            assert "10일 손절/NAV 쿨다운" in log_cd["reason"]
+
+            # 3. 쿨다운 해제 후에도 NAV 미달(현재가 < SMA20)이면 신규 BUY 차단 검증
+            await db.set_state(conn, "us_income_cooldown_until:AMZY", "0")
+            declining_rows = [
+                {"date": f"202601{d:02d}", "open": str(12.0 - d * 0.08), "high": str(12.1 - d * 0.08),
+                 "low": str(11.9 - d * 0.08), "clos": str(12.0 - d * 0.08), "tvol": "1000"}
+                for d in range(1, 26)
+            ]
+            with patch("core.meritz_overseas.get_price", side_effect=_fake_get_price), \
+                 patch("core.meritz_overseas.get_daily_chart", new=AsyncMock(return_value=declining_rows)), \
+                 patch("core.us_market.client.get_us_daily_bars", new=AsyncMock(return_value=pd.DataFrame())), \
+                 patch("core.intraday.get_intraday_signal_overseas", new=AsyncMock(return_value={"direction": "BUY", "strength": 0.5})), \
+                 patch("core.fundamentals.valuation.get_valuation_signal_overseas", new=AsyncMock(return_value=None)), \
+                 patch("core.signal_engine.decide", new=AsyncMock(return_value=buy_action)), \
+                 patch("core.meritz_overseas.order", new=AsyncMock()) as mock_order2:
+                await eng._process_overseas_symbol(
+                    cycle_id=cycle_id, symbol="AMZY", exchange="AMEX",
+                    target_weight=0.15, holding=None, total_equity=5000.0, ws_ok=True,
+                )
+                mock_order2.assert_not_called()
+
+            cur = await conn.execute("SELECT action, reason FROM decision_log WHERE symbol='AMZY' ORDER BY id DESC LIMIT 1")
+            log_nav = await cur.fetchone()
+            assert log_nav["action"] == "NO_OP"
+            assert "NAV 미달" in log_nav["reason"]
+        finally:
+            await conn.close()
+
+    asyncio.run(_run())

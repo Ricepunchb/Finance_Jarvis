@@ -59,13 +59,22 @@ def _load_symbol_exchange_map() -> Dict[str, str]:
         "NVDA": "NASD",
         "PLTR": "NASD",
         "SPCX": "NASD",
+        "WMT": "NASD",
         "VOO": "AMEX",
         "SCHD": "AMEX",
         "TSLW": "AMEX",
-        "SGOV": "AMEX",
+        "SGOV": "NYSE",
         "GLD": "AMEX",
         "SPY": "AMEX",
         "QQQ": "NASD",
+        "AMZY": "AMEX",
+        "FBY": "AMEX",
+        "XDTE": "AMEX",
+        "QDTE": "AMEX",
+        "SDTY": "NASD",
+        "QDTY": "NASD",
+        "JEPI": "AMEX",
+        "JEPQ": "NASD",
     }
     seed_path = Path("data/us_candidate_universe_seed.json")
     if seed_path.exists():
@@ -505,7 +514,7 @@ async def analyze_us_portfolio_drift(
                     live_cash_fetched = True
                     break
             for h in bal.get("holdings", []):
-                sym = str(h.get("symbol") or h.get("ovrs_pdno") or "").upper().strip()
+                sym = str(h.get("symbol") or h.get("ovrs_pdno") or h.get("pdno") or "").upper().strip()
                 if sym:
                     holdings_dict[sym] = h
         except Exception as e:
@@ -534,7 +543,6 @@ async def analyze_us_portfolio_drift(
                     "symbol": sym,
                     "qty": qty,
                     "avg_entry_price": avg_p,
-                    "exchange": SYMBOL_EXCHANGE_MAP.get(sym, "NASD"),
                 }
 
     if available_usd <= 0:
@@ -622,6 +630,20 @@ async def analyze_us_portfolio_drift(
     core_ceiling_band = float(getattr(settings, "US_CORE_BAND_CEILING_PCT", 0.12))
     income_drift_band = float(getattr(settings, "US_INCOME_DRIFT_BAND_PCT", 0.04))
 
+    # 3-Sleeve 인컴 ETF 10일 손절/NAV 쿨다운 활성 심볼 조회 (리밸런싱 매수 재진입 방지)
+    income_cooldown_symbols: set[str] = set()
+    if use_3sleeve:
+        now_ts = time.time()
+        for sym in symbols:
+            if not is_income_covered_call_etf(sym):
+                continue
+            try:
+                cd_str = await db.get_state(conn, f"us_income_cooldown_until:{sym}")
+                if cd_str and float(cd_str) > now_ts:
+                    income_cooldown_symbols.add(sym)
+            except Exception:
+                pass
+
     for sym in symbols:
         cur_val = pos_evals.get(sym, 0.0)
         cur_w = (cur_val / total_equity_usd) if total_equity_usd > 0 else 0.0
@@ -680,10 +702,15 @@ async def analyze_us_portfolio_drift(
         else:
             stat_label = "BALANCED"
 
+        broker_exch = str(h_info.get("ovrs_excg_cd") or h_info.get("exchange") or "").strip().upper()
+        resolved_exch = (
+            broker_exch if broker_exch in ("NASD", "NYSE", "AMEX")
+            else (db_exchanges.get(sym) or SYMBOL_EXCHANGE_MAP.get(sym, "NASD"))
+        )
         status_obj = USPositionStatus(
             symbol=sym,
             name=names.get(sym, sym),
-            exchange=db_exchanges.get(sym) or SYMBOL_EXCHANGE_MAP.get(sym, "NASD"),
+            exchange=resolved_exch,
             qty=pos_qtys.get(sym, 0.0),
             avg_price=round(avg_entry, 2),
             current_price=round(quotes.get(sym, 0.0), 2),
@@ -707,6 +734,7 @@ async def analyze_us_portfolio_drift(
         "inflow_detected_usd": round(inflow_detected_usd, 2),
         "band_pct": band_pct,
         "use_3sleeve": use_3sleeve,
+        "income_cooldown_symbols": sorted(income_cooldown_symbols),
         "positions": statuses,
         "excess_positions": excess_list,
         "deficit_positions": deficit_list,
@@ -813,8 +841,10 @@ def build_us_rebalance_plan(
     # 매수 예산 계산 = 현재 가용 달러 + 매도 예상 회수 달러
     buy_budget = available_usd + total_sell_usd
 
-    # 저비중 종목들에게 결손액(gap) 비율로 매수 예산 배분
-    candidates = deficit_positions if deficit_positions else [p for p in positions if p.drift_pct < 0]
+    # 저비중 종목들에게 결손액(gap) 비율로 매수 예산 배분 (10일 쿨다운 중인 인컴 ETF는 매수 제외)
+    cooldown_set = {str(s).strip().upper() for s in drift_data.get("income_cooldown_symbols", [])}
+    raw_candidates = deficit_positions if deficit_positions else [p for p in positions if p.drift_pct < 0]
+    candidates = [p for p in raw_candidates if p.symbol.strip().upper() not in cooldown_set]
     total_deficit_usd = sum(abs(p.drift_pct) * total_equity for p in candidates)
 
     if buy_budget >= 15.0 and total_deficit_usd > 0:

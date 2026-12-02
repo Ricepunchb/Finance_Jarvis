@@ -9,6 +9,7 @@ Phase 3: 해외주식(미국 NASD/NYSE/AMEX만 실증됨) 추가. 국내/해외�
 시장이 열려있을 때만 실제로 처리된다. 휴장일 캘린더는 아직 없음(국내/미국 모두).
 """
 import asyncio
+import json
 import logging
 import os
 import time
@@ -94,6 +95,7 @@ class TradingEngine:
         self._current_domestic_regime: Optional[market_regime.MarketRegime] = None
         self._current_domestic_bench_df = None
         self._symbol_names_cache: dict = {}
+        self._overseas_tr_cache: dict = {}  # symbol -> (fetched_ts, yf_df)
 
     @property
     def is_running(self) -> bool:
@@ -955,6 +957,78 @@ class TradingEngine:
         )
         return True
 
+    async def _fetch_overseas_daily_df(
+        self, exchange: str, symbol: str, *, include_tr: bool = False
+    ):
+        """해외 일봉 조회 + 3-Sleeve 활성 시 배당보정(adj_close/dividends) 캐시 병합."""
+        chart_rows = await meritz_overseas.get_daily_chart(self.client, exchange, symbol)
+        df = indicators.chart_rows_to_dataframe_overseas(chart_rows)
+        if not include_tr or not self.is_meritz or df is None or df.empty or "adj_close" in df.columns:
+            return df
+
+        clean_sym = symbol.strip().upper()
+        now_ts = time.time()
+        yf_df = None
+        cached = self._overseas_tr_cache.get(clean_sym)
+        if cached is not None and (now_ts - cached[0]) < 1800:
+            yf_df = cached[1]
+        else:
+            try:
+                from core.us_market.client import get_us_daily_bars
+                fetched = await get_us_daily_bars(clean_sym, period="6mo")
+                if fetched is not None and not fetched.empty:
+                    yf_df = fetched
+                    self._overseas_tr_cache[clean_sym] = (now_ts, fetched)
+            except Exception as e:
+                logger.debug(f"'{clean_sym}' Total-Return 배당보정 일봉 조회 스킵(브로커 일봉 유지): {e}")
+
+        if yf_df is not None and not yf_df.empty:
+            from core.us_market.strategy import merge_total_return_columns
+            return merge_total_return_columns(df, yf_df)
+        return df
+
+    async def _resolve_overseas_price_and_exchange(
+        self, symbol: str, exchange: str, holding: Optional[dict]
+    ) -> tuple[str, dict, float]:
+        """해외주식 현재가 조회 및 거래소 불일치(예: 상장이전/ETF 거래소 오기) 자동 보정."""
+        clean_sym = symbol.strip().upper()
+        held_excg = str((holding or {}).get("ovrs_excg_cd") or "").strip().upper()
+        initial_exch = held_excg if held_excg in ("NASD", "NYSE", "AMEX") else (exchange or "NASD").strip().upper()
+
+        price_info = await meritz_overseas.get_price(self.client, initial_exch, clean_sym)
+        price_foreign = float(price_info.get("last") or 0)
+        resolved_exch = initial_exch
+
+        if price_foreign <= 0 and self.is_meritz:
+            for alt_exch in ("NASD", "NYSE", "AMEX"):
+                if alt_exch == initial_exch:
+                    continue
+                try:
+                    alt_info = await meritz_overseas.get_price(self.client, alt_exch, clean_sym)
+                    alt_price = float(alt_info.get("last") or 0)
+                    if alt_price > 0:
+                        logger.info(
+                            f"'{clean_sym}' 메리츠 거래소 자동 보정: {initial_exch} -> {alt_exch} (${alt_price:.2f})"
+                        )
+                        resolved_exch = alt_exch
+                        price_info = alt_info
+                        price_foreign = alt_price
+                        break
+                except Exception:
+                    continue
+
+        if price_foreign > 0 and resolved_exch != (exchange or "").strip().upper() and self.conn is not None:
+            try:
+                await self.conn.execute(
+                    "UPDATE portfolio_symbols SET exchange = ? WHERE symbol = ? AND market = 'overseas'",
+                    (resolved_exch, clean_sym),
+                )
+                await self.conn.commit()
+            except Exception as e:
+                logger.debug(f"'{clean_sym}' 보정 거래소 DB 반영 스킵: {e}")
+
+        return resolved_exch, price_info, price_foreign
+
     async def _process_overseas_symbol(
         self, cycle_id: int, symbol: str, exchange: str, target_weight: float,
         holding: Optional[dict], total_equity: float, ws_ok: bool,
@@ -972,8 +1046,10 @@ class TradingEngine:
             await self._log_no_op(cycle_id, symbol, target_weight, "체결통보 웹소켓 비정상 - 신규주문 차단", context)
             return
 
-        price_info = await meritz_overseas.get_price(self.client, exchange, symbol)
-        price_foreign = float(price_info.get("last") or 0)
+        exchange, price_info, price_foreign = await self._resolve_overseas_price_and_exchange(
+            symbol, exchange, holding
+        )
+        context["exchange"] = exchange
         context["price_foreign"] = price_foreign
         if price_foreign <= 0:
             await self._log_no_op(cycle_id, symbol, target_weight, "현재가 조회 실패", context)
@@ -1031,6 +1107,7 @@ class TradingEngine:
         from core.us_market.strategy import (
             CASH_PARKING_ETFS,
             classify_us_symbol_role,
+            compute_income_tr_prices,
             evaluate_us_income_guard,
             evaluate_us_live_symbol_signal,
             get_active_us_three_sleeve_config,
@@ -1047,11 +1124,11 @@ class TradingEngine:
             await db.update_position_peak(self.conn, symbol, eval_price)
             position_row = await db.get_position(self.conn, symbol)
             peak_price = position_row["peak_price_since_entry"] if position_row else None
+            entry_opened_at = position_row["entry_opened_at"] if position_row else None
             atr_pct = None
             is_uptrend = False
             try:  # 일봉은 아래 시그널 계산에서도 재사용. 실패해도 폴백값으로 청산 평가는 계속한다.
-                chart_rows = await meritz_overseas.get_daily_chart(self.client, exchange, symbol)
-                df = indicators.chart_rows_to_dataframe_overseas(chart_rows)
+                df = await self._fetch_overseas_daily_df(exchange, symbol, include_tr=use_3sleeve)
                 atr_pct = indicators.compute_atr_pct(df, settings.ATR_LENGTH)
                 tech_signal = indicators.compute_technical_signal(df)
                 us_sortino_sig = evaluate_us_live_symbol_signal(symbol, df, three_sleeve_config=ts_cfg)
@@ -1061,18 +1138,53 @@ class TradingEngine:
             is_accumulation = (settings.PROFILE_NAME == "isa" or getattr(settings, "ACCUMULATION_MODE", False))
             exit_decision = None
             income_exit_cooldown = False
+            income_tr_snap = None
             # 1) 초단기 국채 파킹 ETF(SGOV 등)는 기계적 손절/트레일링 익절에서 면제
             if is_cash_parking_etf:
                 exit_decision = None
             # 2) 3-Sleeve 인컴 슬리브(고배당 커버드콜 ETF): NAV 붕괴(SMA20 -4% 이탈) / TR 손절(-6%) / TR 트레일링 익절
             elif use_3sleeve and sym_role == "TACTICAL_HIGH_BETA" and ts_cfg is not None:
                 nav_sma20 = us_sortino_sig.get("nav_sma20") if us_sortino_sig else None
+                peak_tr_state_key = f"us_income_peak_tr:{symbol.upper()}"
+                persisted_peak_tr = None
+                try:
+                    raw_peak_tr = await db.get_state(self.conn, peak_tr_state_key)
+                    if raw_peak_tr:
+                        parsed_pt = json.loads(raw_peak_tr)
+                        if (
+                            entry_opened_at is not None
+                            and parsed_pt.get("entry_opened_at") is not None
+                            and abs(float(parsed_pt["entry_opened_at"]) - float(entry_opened_at)) < 1.0
+                        ):
+                            persisted_peak_tr = float(parsed_pt.get("peak_tr") or 0.0) or None
+                except Exception:
+                    persisted_peak_tr = None
+                income_tr_snap = compute_income_tr_prices(
+                    entry_price=eval_avg_price,
+                    current_price=eval_price,
+                    raw_peak_price=peak_price,
+                    df=df,
+                    entry_opened_at=entry_opened_at,
+                    persisted_peak_tr=persisted_peak_tr,
+                )
+                if entry_opened_at is not None and income_tr_snap["peak_tr_price"] > 0:
+                    try:
+                        await db.set_state(
+                            self.conn,
+                            peak_tr_state_key,
+                            json.dumps({
+                                "entry_opened_at": float(entry_opened_at),
+                                "peak_tr": round(income_tr_snap["peak_tr_price"], 6),
+                            }),
+                        )
+                    except Exception:
+                        pass
                 inc_dec = evaluate_us_income_guard(
                     current_price=price_foreign,
                     nav_sma20=nav_sma20,
-                    entry_tr_price=eval_avg_price,
-                    peak_tr_price=peak_price,
-                    current_tr_price=eval_price,
+                    entry_tr_price=income_tr_snap["entry_tr_price"],
+                    peak_tr_price=income_tr_snap["peak_tr_price"],
+                    current_tr_price=income_tr_snap["current_tr_price"],
                     config=ts_cfg,
                 )
                 if inc_dec is not None:
@@ -1109,6 +1221,7 @@ class TradingEngine:
                 "is_uptrend": is_uptrend,
                 "is_cash_parking_etf": is_cash_parking_etf,
                 "nav_sma20": us_sortino_sig.get("nav_sma20") if us_sortino_sig else None,
+                "income_tr": income_tr_snap,
                 "fired": exit_decision.reason if exit_decision else None,
                 "sell_ratio": exit_decision.sell_ratio if exit_decision else None,
             }
@@ -1124,6 +1237,8 @@ class TradingEngine:
                         f"us_income_cooldown_until:{symbol.upper()}",
                         str(time.time() + (ts_cfg.income_sl_cooldown_days if ts_cfg else 10) * 86400),
                     )
+                if submitted and sym_role == "TACTICAL_HIGH_BETA" and sell_qty >= qty:
+                    await db.set_state(self.conn, f"us_income_peak_tr:{symbol.upper()}", "")
                 if submitted and sell_qty < qty:
                     await db.reset_position_peak(self.conn, symbol, eval_price)
                 return
@@ -1140,8 +1255,7 @@ class TradingEngine:
             return
 
         if df is None:
-            chart_rows = await meritz_overseas.get_daily_chart(self.client, exchange, symbol)
-            df = indicators.chart_rows_to_dataframe_overseas(chart_rows)
+            df = await self._fetch_overseas_daily_df(exchange, symbol, include_tr=use_3sleeve)
         if tech_signal is None:
             tech_signal = indicators.compute_technical_signal(df)
         if us_sortino_sig is None:
@@ -1248,6 +1362,34 @@ class TradingEngine:
                 context,
             )
             return
+
+        # 3-Sleeve 인컴 ETF 실전 재매수 가드:
+        # 1) TR 손절/NAV 붕괴 후 10일 쿨다운(`us_income_cooldown_until:{symbol}`) 만료 전 신규 매수 차단
+        # 2) NAV 안정성 미달(`현재가 < SMA20`) 구간에서의 추격/물타기 신규 매수 차단 (매도는 허용)
+        if action.side == "buy" and use_3sleeve and sym_role == "TACTICAL_HIGH_BETA":
+            cd_str = await db.get_state(self.conn, f"us_income_cooldown_until:{symbol.upper()}")
+            if cd_str:
+                try:
+                    if float(cd_str) > time.time():
+                        await self._log_no_op(
+                            cycle_id, symbol, target_weight,
+                            "3-Sleeve 인컴 ETF 10일 손절/NAV 쿨다운 중 - 신규 매수 차단",
+                            context,
+                        )
+                        return
+                except ValueError:
+                    pass
+            if (
+                us_sortino_sig is not None
+                and us_sortino_sig.get("nav_sma20") is not None
+                and not us_sortino_sig.get("nav_ok", True)
+            ):
+                await self._log_no_op(
+                    cycle_id, symbol, target_weight,
+                    f"3-Sleeve 인컴 ETF NAV 미달(SMA20=${us_sortino_sig.get('nav_sma20'):.2f} 하회) - 신규 매수 차단",
+                    context,
+                )
+                return
 
         context["action_before_recheck"] = {"side": action.side, "qty": action.qty, "reason": action.reason}
 

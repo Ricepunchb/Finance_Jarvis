@@ -85,6 +85,9 @@ def evaluate_us_exit_guard(
     *,
     symbol: Optional[str] = None,
     nav_sma20: Optional[float] = None,
+    is_uptrend: bool = False,
+    df_daily: Optional[pd.DataFrame] = None,
+    entry_opened_at: Optional[float] = None,
 ) -> Optional[Dict[str, Any]]:
     """보유자의 손절 및 트레일링 익절 조건을 평가한다.
 
@@ -103,6 +106,7 @@ def evaluate_us_exit_guard(
         from core import exit_guard
         from core.us_market.strategy import (
             classify_us_symbol_role,
+            compute_income_tr_prices,
             evaluate_us_income_guard,
             get_active_us_three_sleeve_config,
         )
@@ -111,12 +115,19 @@ def evaluate_us_exit_guard(
             return None
         ts_cfg = get_active_us_three_sleeve_config()
         if sym_role == "TACTICAL_HIGH_BETA":
+            tr_snap = compute_income_tr_prices(
+                entry_price=avg_entry_price,
+                current_price=current_price,
+                raw_peak_price=effective_peak,
+                df=df_daily,
+                entry_opened_at=entry_opened_at,
+            )
             inc_dec = evaluate_us_income_guard(
                 current_price=current_price,
                 nav_sma20=nav_sma20,
-                entry_tr_price=avg_entry_price,
-                peak_tr_price=effective_peak,
-                current_tr_price=current_price,
+                entry_tr_price=tr_snap["entry_tr_price"],
+                peak_tr_price=tr_snap["peak_tr_price"],
+                current_tr_price=tr_snap["current_tr_price"],
                 config=ts_cfg,
             )
             if inc_dec is not None:
@@ -134,7 +145,7 @@ def evaluate_us_exit_guard(
             effective_peak,
             current_price,
             atr_pct,
-            is_uptrend=False,
+            is_uptrend=is_uptrend,
             accumulation_mode=is_accum,
             has_target_weight=True,
             min_current_gain_pct=0.05,
@@ -262,11 +273,16 @@ def compute_us_signals(
 ) -> Dict[str, Any]:
     """미국 종목의 30분봉 및 일봉 지표, 월가 컨센서스, 보유자 손절/익절을 종합 평가한다."""
     clean_sym = symbol.strip().upper()
-    from core.us_market.strategy import CASH_PARKING_ETFS, evaluate_us_live_symbol_signal
+    from core.us_market.strategy import (
+        CASH_PARKING_ETFS,
+        evaluate_us_live_symbol_signal,
+        get_active_us_three_sleeve_config,
+    )
 
     # 1. 일봉 기술적 지표 계산 + 백테스트 검증 롤링 소티노(Dual-Sortino) 시그널 결합
+    ts_cfg = get_active_us_three_sleeve_config() if getattr(settings, "US_THREE_SLEEVE_ENABLED", False) else None
     daily_signal = compute_technical_signal(df_daily)
-    us_sortino_sig = evaluate_us_live_symbol_signal(clean_sym, df_daily)
+    us_sortino_sig = evaluate_us_live_symbol_signal(clean_sym, df_daily, three_sleeve_config=ts_cfg)
     if clean_sym in CASH_PARKING_ETFS:
         daily_signal = {"direction": "HOLD", "strength": 0.0, "is_uptrend": True, "is_downtrend": False}
     elif not df_daily.empty and len(df_daily) >= 15 and us_sortino_sig.get("direction") in ("BUY", "SELL"):
@@ -332,6 +348,9 @@ def compute_us_signals(
             atr_pct,
             symbol=clean_sym,
             nav_sma20=us_sortino_sig.get("nav_sma20") if us_sortino_sig else None,
+            is_uptrend=bool(us_sortino_sig.get("is_uptrend") or daily_signal.get("is_uptrend", False)),
+            df_daily=df_daily,
+            entry_opened_at=(holding.get("entry_opened_at") if holding else None),
         )
 
     # 6. 매수 확증 캔들 필터 검사 (4번 안: 노이즈 휩소 및 조기 매수 차단)

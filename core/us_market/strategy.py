@@ -16,8 +16,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 import math
 from typing import Any, Dict, List, Optional, Set
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
@@ -497,6 +499,151 @@ def evaluate_us_income_guard(
         )
 
     return None
+
+
+def merge_total_return_columns(
+    broker_df: Optional[pd.DataFrame],
+    yf_df: Optional[pd.DataFrame],
+) -> Optional[pd.DataFrame]:
+    """브로커 일봉(OHLCV)에 yfinance의 배당보정 비율(adj_close/close)과 dividends를 날짜 정렬 병합.
+
+    - 브로커의 실시간 당일 캔들(OHLCV)을 보존하면서도 고배당 커버드콜 ETF의 배당락 왜곡을
+      제거한 Total-Return(`adj_close`) 컬럼을 제공한다.
+    - yf_df가 비어 있거나 adj_close가 없으면 원본 broker_df를 그대로 반환한다.
+    """
+    if broker_df is None or broker_df.empty:
+        return yf_df if (yf_df is not None and not yf_df.empty) else broker_df
+    if yf_df is None or yf_df.empty or "adj_close" not in yf_df.columns or "close" not in yf_df.columns:
+        return broker_df
+
+    try:
+        out = broker_df.copy()
+        yf_work = yf_df.copy()
+        if "date" not in out.columns:
+            out = out.reset_index().rename(columns={"Date": "date", "Datetime": "date", "index": "date"})
+        if "date" not in yf_work.columns:
+            yf_work = yf_work.reset_index().rename(columns={"Date": "date", "Datetime": "date", "index": "date"})
+
+        out["_dt_key"] = _to_naive_date(out["date"])
+        yf_work["_dt_key"] = _to_naive_date(yf_work["date"])
+        yf_work = yf_work.dropna(subset=["_dt_key"]).drop_duplicates("_dt_key", keep="last").sort_values("_dt_key")
+
+        yf_close = pd.to_numeric(yf_work["close"], errors="coerce")
+        yf_adj = pd.to_numeric(yf_work["adj_close"], errors="coerce")
+        valid_mask = (yf_close > 0) & (yf_adj > 0)
+        if not valid_mask.any():
+            return broker_df
+
+        yf_work = yf_work.loc[valid_mask].copy()
+        yf_work["_tr_ratio"] = yf_adj.loc[valid_mask] / yf_close.loc[valid_mask]
+        if "dividends" in yf_work.columns:
+            yf_work["_div"] = pd.to_numeric(yf_work["dividends"], errors="coerce").fillna(0.0)
+        else:
+            yf_work["_div"] = 0.0
+
+        ratio_series = yf_work.set_index("_dt_key")["_tr_ratio"]
+        div_series = yf_work.set_index("_dt_key")["_div"]
+
+        # 날짜 union 기준으로 ffill/bfill하여 당일 실시간 브로커 캔들에도 최신 배당보정비율 적용
+        all_idx = ratio_series.index.union(pd.DatetimeIndex(out["_dt_key"].dropna().unique())).sort_values()
+        aligned_ratio = ratio_series.reindex(all_idx).ffill().bfill().fillna(1.0)
+        aligned_div = div_series.reindex(all_idx).fillna(0.0)
+
+        out_ratio = out["_dt_key"].map(aligned_ratio).fillna(1.0)
+        out_close = pd.to_numeric(out["close"], errors="coerce")
+        out["adj_close"] = out_close * out_ratio
+        out["dividends"] = out["_dt_key"].map(aligned_div).fillna(0.0)
+        out = out.drop(columns=["_dt_key"])
+        return out
+    except Exception:
+        return broker_df
+
+
+def compute_income_tr_prices(
+    entry_price: float,
+    current_price: float,
+    raw_peak_price: Optional[float],
+    df: Optional[pd.DataFrame],
+    *,
+    entry_opened_at: Optional[float] = None,
+    persisted_peak_tr: Optional[float] = None,
+) -> Dict[str, float]:
+    """보유 진입 시점 이후 누적 배당을 반영한 인컴 ETF Total-Return(TR) 가격 스냅샷 산출.
+
+    - 백테스트(`core/backtest/us_strategy.py`)가 `adj_close`로 TR 손절(-6%) 및 TR 트레일링(+6%/-5%)을
+      평가하는 것과 동일하게, 실전에서도 배당락으로 인한 원시 주가 하락이 총수익 손절로 오발동하지
+      않도록 `r_now / r0` 배당보정 승수를 적용한다.
+    - `entry_opened_at`이 없거나 `df`에 `adj_close`가 없으면 안전하게 `tr_factor=1.0`(원시 가격) 폴백.
+    """
+    base_peak = max(
+        float(entry_price or 0.0),
+        float(raw_peak_price or 0.0),
+        float(persisted_peak_tr or 0.0),
+        float(current_price or 0.0),
+    )
+    fallback = {
+        "entry_tr_price": float(entry_price or 0.0),
+        "peak_tr_price": base_peak,
+        "current_tr_price": float(current_price or 0.0),
+        "tr_factor": 1.0,
+    }
+    if (
+        entry_price <= 0
+        or current_price <= 0
+        or entry_opened_at is None
+        or df is None
+        or df.empty
+        or "adj_close" not in df.columns
+        or "close" not in df.columns
+    ):
+        return fallback
+
+    try:
+        work = df.copy()
+        if "date" not in work.columns:
+            work = work.reset_index().rename(columns={"Date": "date", "Datetime": "date", "index": "date"})
+        work["_dt"] = _to_naive_date(work["date"])
+        work["_c"] = pd.to_numeric(work["close"], errors="coerce")
+        work["_ac"] = pd.to_numeric(work["adj_close"], errors="coerce")
+        work = work.dropna(subset=["_dt", "_c", "_ac"])
+        work = work[(work["_c"] > 0) & (work["_ac"] > 0)].drop_duplicates("_dt", keep="last").sort_values("_dt")
+        if work.empty:
+            return fallback
+
+        work["_ratio"] = work["_ac"] / work["_c"]
+        entry_dt = pd.Timestamp(
+            datetime.fromtimestamp(float(entry_opened_at), tz=ZoneInfo("America/New_York")).date()
+        )
+        before = work[work["_dt"] <= entry_dt]
+        r0 = float(before["_ratio"].iloc[-1]) if not before.empty else float(work["_ratio"].iloc[0])
+        r_now = float(work["_ratio"].iloc[-1])
+        if r0 <= 0 or r_now <= 0:
+            return fallback
+
+        tr_factor = max(1.0, r_now / r0)
+        current_tr = float(current_price) * tr_factor
+
+        after = work[work["_dt"] > entry_dt]
+        hist_peak_tr = 0.0
+        if not after.empty:
+            bar_factors = (after["_ratio"] / r0).clip(lower=1.0)
+            hist_peak_tr = float((after["_c"] * bar_factors).max())
+
+        peak_tr = max(
+            float(entry_price),
+            float(raw_peak_price or entry_price),
+            float(persisted_peak_tr or entry_price),
+            hist_peak_tr,
+            current_tr,
+        )
+        return {
+            "entry_tr_price": float(entry_price),
+            "peak_tr_price": float(peak_tr),
+            "current_tr_price": float(current_tr),
+            "tr_factor": float(tr_factor),
+        }
+    except Exception:
+        return fallback
 
 
 def evaluate_us_live_symbol_signal(
