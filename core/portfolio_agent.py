@@ -303,7 +303,15 @@ async def propose_rebalance(
     from core import market_regime
     from core.war_room.policy import load_active_war_room_policy, log_war_room_shadow_event
 
-    prof_type = "isa_accumulation" if (settings.PROFILE_NAME == "isa" or getattr(settings, "ACCUMULATION_MODE", False)) else ("us_3sleeve" if is_meritz else "kr_swing")
+    prof_type = (
+        "us_3sleeve"
+        if is_meritz
+        else (
+            "isa_accumulation"
+            if (settings.PROFILE_NAME == "isa" or getattr(settings, "ACCUMULATION_MODE", False))
+            else "kr_swing"
+        )
+    )
     wr_policy = await load_active_war_room_policy(profile_type=prof_type)
     if not wr_policy.is_stale and wr_policy.macro_context_text:
         if wr_policy.is_active_mode2:
@@ -465,7 +473,7 @@ async def propose_rebalance(
     # Shadow 모드: 실제로는 차단하지 않고, 모드 2 총량 상한이 켜져 있었다면 차단됐을 제안을 감사 원장에 기록
     if validation.ok and wr_policy.is_shadow and not wr_policy.is_stale and wr_policy.gross_equity_cap < 0.999:
         shadow_check = validate_proposal(
-            proposed_weights,
+            dict(proposed_weights),
             active_weights,
             adds=valid_add_symbols,
             removes=remove_symbols,

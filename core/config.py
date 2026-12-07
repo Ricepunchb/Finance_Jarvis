@@ -352,7 +352,12 @@ class Settings(BaseSettings):
     WAR_ROOM_FALSE_PANIC_ONBOARDING_MULT: float = 1.4 # 가짜 패닉 구간 적립식(ISA) 분할 온보딩 일일 예산 배수
     WAR_ROOM_HYPE_ONBOARDING_DAYS_MULT: float = 2.0   # 과열 경보 구간 온보딩 기간 연장 배수
     WAR_ROOM_US_MACRO_VIX_DEFENSIVE: float = 28.0     # 미국장 3-Sleeve 인컴 선제 SGOV 대피 VIX 기준 (3Y 검증)
+    WAR_ROOM_KR_MACRO_VIX_STRESS: float = 28.0        # 국내장 스윙 경계/방어 전환 VIX 기준 (3Y KR 최적화 검증)
+    WAR_ROOM_VIX_PANIC_FREEZE: float = 35.0           # 극단 공포 VIX>=35 신규 공격 스윙 매수 일시 동결 (3Y KR 최적화 검증)
     WAR_ROOM_US_MACRO_HY_OAS_DEFENSIVE: float = 4.5   # 미국장 3-Sleeve 인컴 선제 SGOV 대피 HY OAS 기준 (%p)
+    WAR_ROOM_US_MACRO_HY_Z_DEFENSIVE: float = -2.2    # 미국장 HYG/IEF 60일 Z-Score 신용경색 폴백 기준 (3Y 검증)
+    WAR_ROOM_KR_MACRO_HY_Z_STRESS: float = -2.0       # 국내장 HYG/IEF 60일 Z-Score 신용 스트레스 기준 (3Y 검증)
+    WAR_ROOM_KR_MACRO_USDKRW_5D_STRESS: float = 2.5   # 국내장 원/달러 5거래일 급등(+2.5% 이상) 외환 스트레스 기준 (3Y 검증)
     WAR_ROOM_US_STRESS_INCOME_SCALE: float = 0.50     # 경계(DEFCON 3/VIX>=28) 미국장 인컴 축소 배수 (DEFCON<=2는 0.0 전량 대피)
     WAR_ROOM_US_STRESS_CORE_SELL_RATIO: float = 0.20  # 경계/과열 구간 미국장 코어 분할 익절 비율 (평시 0.15 -> 0.20)
     WAR_ROOM_GROSS_CAP_DEFCON3: float = 0.85          # DEFCON 3 공격형 주식 총량 상한 (15% 현금/방어 버퍼)

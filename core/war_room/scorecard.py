@@ -198,6 +198,7 @@ def summarize_scorecard(forecasts: List[Dict[str, Any]]) -> Dict[str, Any]:
 def _fetch_latest_price_for_shadow_sync(symbol: str, market: str) -> Optional[float]:
     if not symbol or symbol in ("PORTFOLIO", "SGOV"):
         return None
+    import math
     import yfinance as yf
 
     candidates = [f"{symbol}.KS", f"{symbol}.KQ"] if market == "KR" and symbol.isdigit() else [symbol]
@@ -205,8 +206,11 @@ def _fetch_latest_price_for_shadow_sync(symbol: str, market: str) -> Optional[fl
         try:
             hist = yf.Ticker(tk).history(period="5d")
             if hist is not None and not hist.empty:
-                val = float(hist["Close"].dropna().iloc[-1])
-                if val > 0:
+                closes = hist["Close"].dropna()
+                if closes.empty:
+                    continue
+                val = float(closes.iloc[-1])
+                if math.isfinite(val) and val > 0:
                     return val
         except Exception:
             continue
@@ -218,6 +222,7 @@ async def evaluate_due_shadow_events(
 ) -> int:
     """평가 기한(7일)이 도래한 Shadow 가상 개입 이벤트의 실제 사후 수익률을 자동 채점한다."""
     import asyncio
+    import math
     import time as _time
 
     ts_now = now_ts if now_ts is not None else _time.time()
@@ -243,16 +248,20 @@ async def evaluate_due_shadow_events(
         if key not in price_cache:
             price_cache[key] = await asyncio.to_thread(_fetch_latest_price_for_shadow_sync, sym, mkt)
         cur_p = price_cache[key]
-        ref_p = float(r["ref_price"])
-        if not cur_p or ref_p <= 0:
+        try:
+            ref_p = float(r["ref_price"])
+        except (TypeError, ValueError):
+            continue
+        if not cur_p or not math.isfinite(cur_p) or not math.isfinite(ref_p) or ref_p <= 0:
             continue
 
         fwd_ret = ((cur_p / ref_p) - 1.0) * 100.0
         rule = str(r.get("rule_name") or "")
-        if "FALSE_PANIC" in rule:
+        if "FALSE_PANIC" in rule or "HOLD" in rule:
+            # 역발상 매집 가속 또는 강세장 분할익절 완화(50%->40%) -> 주가 상승 시 적중
             label = "ACCEL_HIT" if fwd_ret >= 1.0 else ("OPPORTUNITY_MISS" if fwd_ret <= -2.0 else "NEUTRAL")
         elif any(k in rule for k in ("VETO", "STANDDOWN", "FREEZE", "THRESHOLD", "EXIT")):
-            # 매수를 막았거나 익절 비율을 높였는데 실제로 주가가 하락 -> 방어 적중!
+            # 매수를 막았거나 익절 비율을 높였는데 실제로 주가가 하락 -> 방어 적중
             label = "DEFENSE_HIT" if fwd_ret <= -0.5 else ("OPPORTUNITY_MISS" if fwd_ret >= 2.5 else "NEUTRAL")
         else:
             label = "NEUTRAL"

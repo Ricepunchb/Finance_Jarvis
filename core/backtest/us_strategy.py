@@ -403,7 +403,8 @@ def run_us_three_sleeve_backtest(
             drop = (s_p - st["peak_sig"]) / st["peak_sig"]
             cur_g = (s_p - st["entry_sig"]) / st["entry_sig"]
             if gain >= arm_pct and drop <= -trail_pct and cur_g > 0.05:
-                s_qty = max(1.0, float(int(positions[s].qty * config.core_trailing_sell_ratio_uptrend)))
+                eff_core_sell_r = float(macro_row.get("core_trailing_sell_ratio_us", config.core_trailing_sell_ratio_uptrend))
+                s_qty = max(1.0, float(int(positions[s].qty * eff_core_sell_r)))
                 _sell(s, s_qty, c_p, cur_date_str, "TRAILING_TAKE_PROFIT")
                 if s in positions:
                     tr_state[s] = {"entry_sig": s_p, "peak_sig": s_p}

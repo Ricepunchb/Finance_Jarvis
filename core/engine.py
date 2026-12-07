@@ -744,11 +744,12 @@ class TradingEngine:
                 and not wr_policy_exit.is_stale
                 and abs(wr_policy_exit.uptrend_sell_ratio_kr - exit_decision.sell_ratio) >= 0.05
             ):
+                is_boost = wr_policy_exit.uptrend_sell_ratio_kr > exit_decision.sell_ratio
                 await log_war_room_shadow_event(
                     profile=settings.PROFILE_NAME,
                     integration_mode="shadow",
                     stage="MODE3_EXIT",
-                    rule_name="HYPE_EXIT_RATIO_BOOST",
+                    rule_name="STRESS_EXIT_RATIO_BOOST" if is_boost else "BULL_EXIT_RATIO_HOLD",
                     symbol=symbol,
                     market="KR",
                     baseline_action=f"분할익절 {exit_decision.sell_ratio:.0%}",
@@ -756,7 +757,11 @@ class TradingEngine:
                     ref_price=price,
                     defcon_level=wr_policy_exit.defcon_level,
                     regime=wr_policy_exit.current_regime,
-                    reason=f"여론/국면({wr_policy_exit.hype_divergence_label}, DEFCON {wr_policy_exit.defcon_level}) 익절 비율 상향",
+                    reason=(
+                        f"여론/국면({wr_policy_exit.hype_divergence_label}, DEFCON {wr_policy_exit.defcon_level}) 익절 비율 상향"
+                        if is_boost
+                        else f"평시 강세 국면(DEFCON {wr_policy_exit.defcon_level}) 랠리 완주용 분할익절 완화"
+                    ),
                 )
             context["exit_check"] = {
                 "avg_price": avg_price, "peak_price": peak_price, "atr_pct": atr_pct,
@@ -1290,8 +1295,16 @@ class TradingEngine:
                 if inc_dec is not None:
                     exit_decision = exit_guard.ExitDecision(reason=inc_dec.reason, sell_ratio=inc_dec.sell_ratio)
                     income_exit_cooldown = inc_dec.trigger_cooldown
-            # 3) 코어 슬리브: 완화된 ATR 트레일링 분할 익절 (User Core 15% Scale-Out, 현재수익 > +5%, ACCUMULATION_MODE=True 시 기계적 손절 면제)
+            # 3) 코어 슬리브: 완화된 ATR 트레일링 분할 익절 (평시 15%, 미래전략실 경계/과열 시 20% Scale-Out)
             elif use_3sleeve and ts_cfg is not None:
+                from core.war_room.policy import load_active_war_room_policy, log_war_room_shadow_event
+
+                wr_us_exit_pol = await load_active_war_room_policy(profile_type="us_3sleeve")
+                eff_us_core_sell = (
+                    wr_us_exit_pol.core_trailing_sell_ratio_us
+                    if (wr_us_exit_pol.is_active_mode3 and not wr_us_exit_pol.is_stale)
+                    else ts_cfg.core_trailing_sell_ratio_uptrend
+                )
                 exit_decision = exit_guard.evaluate_exit(
                     eval_avg_price,
                     peak_price,
@@ -1307,8 +1320,29 @@ class TradingEngine:
                     max_pct=ts_cfg.core_trailing_max_pct,
                     min_arm_pct=ts_cfg.core_trailing_min_arm_pct,
                     uptrend_mult=ts_cfg.core_trailing_uptrend_mult,
-                    uptrend_sell_ratio=ts_cfg.core_trailing_sell_ratio_uptrend,
+                    uptrend_sell_ratio=eff_us_core_sell,
                 )
+                if (
+                    exit_decision is not None
+                    and exit_decision.reason == "TRAILING_TAKE_PROFIT"
+                    and wr_us_exit_pol.is_shadow
+                    and not wr_us_exit_pol.is_stale
+                    and abs(wr_us_exit_pol.core_trailing_sell_ratio_us - exit_decision.sell_ratio) >= 0.04
+                ):
+                    await log_war_room_shadow_event(
+                        profile=settings.PROFILE_NAME,
+                        integration_mode="shadow",
+                        stage="MODE3_EXIT",
+                        rule_name="US_CORE_EXIT_RATIO_BOOST",
+                        symbol=symbol,
+                        market="US",
+                        baseline_action=f"코어 분할익절 {exit_decision.sell_ratio:.0%}",
+                        war_room_action=f"코어 분할익절 {wr_us_exit_pol.core_trailing_sell_ratio_us:.0%}",
+                        ref_price=eval_price,
+                        defcon_level=wr_us_exit_pol.defcon_level,
+                        regime=wr_us_exit_pol.current_regime,
+                        reason=f"미국장 경계/과열(DEFCON {wr_us_exit_pol.defcon_level}) 코어 익절 비율 상향",
+                    )
             else:
                 exit_decision = exit_guard.evaluate_exit(
                     eval_avg_price, peak_price, eval_price, atr_pct,

@@ -439,7 +439,17 @@ class PortfolioScheduler:
         try:
             from core.war_room.policy import load_active_war_room_policy, log_war_room_shadow_event
 
-            wr_policy = await load_active_war_room_policy(profile_type="kr_swing")
+            is_meritz = getattr(settings, "BROKER", "kis").lower() == "meritz"
+            prof_type = (
+                "us_3sleeve"
+                if is_meritz
+                else (
+                    "isa_accumulation"
+                    if (settings.PROFILE_NAME == "isa" or getattr(settings, "ACCUMULATION_MODE", False))
+                    else "kr_swing"
+                )
+            )
+            wr_policy = await load_active_war_room_policy(profile_type=prof_type)
             if wr_policy.is_stale or not wr_policy.rebalance_shift_recommended or not wr_policy.briefing_id:
                 return None
 

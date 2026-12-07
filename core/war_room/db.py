@@ -902,14 +902,26 @@ async def record_shadow_event(
     if await cur.fetchone():
         return None
 
-    eval_after = float(entry.get("eval_after_ts") or (now + 7 * 86400))
+    raw_ref = entry.get("ref_price")
+    ref_price: Optional[float] = None
+    if raw_ref is not None:
+        try:
+            rf = float(raw_ref)
+            if rf > 0 and rf == rf and rf != float("inf"):
+                ref_price = rf
+        except (TypeError, ValueError):
+            ref_price = None
+
+    has_price_target = ref_price is not None and symbol not in ("", "PORTFOLIO")
+    eval_status = "PENDING" if has_price_target else "INFO_ONLY"
+    eval_after = float(entry.get("eval_after_ts") or (now + 7 * 86400)) if has_price_target else None
     cur = await conn.execute(
         """
         INSERT INTO war_room_shadow_log (
             created_at, profile, integration_mode, stage, rule_name, symbol, market,
             baseline_action, war_room_action, ref_price, defcon_level, regime, reason,
             eval_status, eval_after_ts
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             now,
@@ -921,10 +933,11 @@ async def record_shadow_event(
             str(entry.get("market") or "KR"),
             str(entry.get("baseline_action") or ""),
             str(entry.get("war_room_action") or ""),
-            entry.get("ref_price"),
+            ref_price,
             entry.get("defcon_level"),
             str(entry.get("regime") or ""),
             str(entry.get("reason") or ""),
+            eval_status,
             eval_after,
         ),
     )
