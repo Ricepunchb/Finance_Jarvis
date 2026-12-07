@@ -101,3 +101,15 @@ class LLMProvider(ABC):
     @abstractmethod
     async def summarize_insight_batch(self, context: Dict[str, Any]) -> Dict[str, Any]:
         """발굴 갱신 1회의 종합 데이터를 바탕으로 일일 AI 다이제스트를 생성한다."""
+
+    async def generate_structured(
+        self,
+        prompt: str,
+        response_schema: Any,
+        *,
+        temperature: float = 0.2,
+        tier: ModelTier = ModelTier.FAST,
+        task_type: str = "generic",
+    ) -> Any:
+        """구조화된 Pydantic 스키마 응답을 생성하는 선택적 공개 인터페이스 (구현체별 오버라이드)."""
+        raise NotImplementedError(f"{type(self).__name__} does not implement generate_structured")

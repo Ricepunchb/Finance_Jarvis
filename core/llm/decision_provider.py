@@ -318,3 +318,20 @@ class ShadowDecisionRouter(LLMProvider):
 
     async def summarize_insight_batch(self, context: Dict[str, Any]) -> Dict[str, Any]:
         return await self._llm.summarize_insight_batch(context)
+
+    async def generate_structured(
+        self,
+        prompt: str,
+        response_schema: Any,
+        *,
+        temperature: float = 0.2,
+        tier: ModelTier = ModelTier.FAST,
+        task_type: str = "generic",
+    ) -> Any:
+        return await self._llm.generate_structured(
+            prompt,
+            response_schema,
+            temperature=temperature,
+            tier=tier,
+            task_type=task_type,
+        )

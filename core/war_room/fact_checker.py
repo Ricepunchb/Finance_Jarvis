@@ -1,0 +1,182 @@
+# core/war_room/fact_checker.py
+"""출처 신뢰도 4계층 & 선동 판독기 (Anti-Hype Fact Checker).
+
+절대 원칙:
+- Tier 3(유튜브·여론) 또는 자극적 헤드라인은 절대 Tier 0(공식 통계·시장 가격 반응)을 덮어쓸 수 없다.
+- 정치인 발언·지정학 속보는 관련 자산(유가·국채·환율·신용·VIX)의 실제 변동성(Z-Score)이 동반될 때만
+  실질적 구조 쇼크로 격상하고, 시장이 무반응이면 '수사적 블러핑'으로 감점 처리한다.
+"""
+from __future__ import annotations
+
+from typing import Any, Dict, List, Tuple
+
+from core.war_room.models import RegimeAssessment, ShockEventItem
+
+# 7대 쇼크 도메인별 교차검증 대상 Tier 0 시장 자산 및 위험(Risk-Off) 방향 (+1: 상승이 위험, -1: 하락이 위험)
+DOMAIN_VERIFY_SERIES: Dict[str, Tuple[Tuple[str, int], ...]] = {
+    "GEOPOLITICS": (("YF_WTI", +1), ("YF_GOLD", +1), ("YF_VIX", +1), ("YF_USDKRW", +1)),
+    "SANCTIONS_TRADE": (("YF_SOX", -1), ("YF_USDKRW", +1), ("YF_DXY", +1), ("YF_COPPER", -1)),
+    "POLITICS_POLICY": (("YF_US10Y", +1), ("YF_DXY", +1), ("YF_VIX", +1), ("YF_USDKRW", +1)),
+    "CYBER_OUTAGE": (("YF_QQQ", -1), ("YF_VIX", +1), ("YF_SPY", -1)),
+    "CORPORATE_SCANDAL": (("YF_SPY", -1), ("YF_KOSPI", -1), ("YF_VIX", +1)),
+    "SYSTEMIC_CREDIT": (("YF_HYG_IEF_RATIO", -1), ("YF_VIX", +1), ("YF_MOVE", +1), ("YF_USDJPY", -1)),
+    "FORCE_MAJEURE": (("YF_WTI", +1), ("YF_SOX", -1), ("YF_COPPER", -1), ("YF_VIX", +1)),
+}
+
+
+def _metrics_lookup(metrics: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    return {str(m["series_id"]): m for m in metrics if m.get("series_id")}
+
+
+def _max_stress_z_for_series(
+    m_map: Dict[str, Dict[str, Any]], specs: Tuple[Tuple[str, int], ...]
+) -> Tuple[float, List[str]]:
+    """각 자산의 '위험(Risk-Off) 방향' 스트레스 Z-Score 최대값만 산출한다.
+
+    예: 원/달러 환율 하락(원화 강세, z=-1.8)은 위험이 아니므로 0으로 처리하고,
+    환율 급등(z=+1.8) 또는 엔/달러 급락(엔캐리 청산, z=-1.8)만 스트레스 반응으로 인정한다.
+    """
+    max_stress_z = 0.0
+    notes: List[str] = []
+    for k, risk_dir in specs:
+        item = m_map.get(k)
+        if not item:
+            continue
+        z = item.get("z_score")
+        val = item.get("value")
+        unit = item.get("unit", "")
+        if z is not None:
+            zf = float(z)
+            stress_z = zf * risk_dir  # 위험 방향과 일치할 때만 양수
+            if stress_z > max_stress_z:
+                max_stress_z = stress_z
+            if stress_z >= 1.0:
+                notes.append(f"{item['name']} {val}{unit} (Z={zf:+.2f})")
+    return round(max_stress_z, 2), notes
+
+
+def verify_shock_events(
+    events: List[ShockEventItem],
+    metrics: List[Dict[str, Any]],
+    regime: RegimeAssessment,
+) -> List[ShockEventItem]:
+    """글로벌 7대 쇼크 이벤트를 Tier 0 시장 가격 반응(위험 방향 Z-Score)과 교차 검증해 판정을 부여한다."""
+    m_map = _metrics_lookup(metrics)
+    verified: List[ShockEventItem] = []
+
+    for ev in events:
+        watch_specs = DOMAIN_VERIFY_SERIES.get(ev.domain, (("YF_VIX", +1), ("YF_SPY", -1)))
+        market_z, z_notes = _max_stress_z_for_series(m_map, watch_specs)
+        ev.market_z_score = market_z
+
+        if ev.source_tier == 0 and ev.severity_score >= 70:
+            ev.verdict = "STRUCTURAL_SHOCK" if market_z >= 1.8 else "FACT_ALIGNED"
+            ev.verdict_reason = (
+                f"Tier 0 공식 출처 확인 ({', '.join(z_notes) or '시장 스트레스 반응 미미'})"
+            )
+        elif market_z >= 2.0 and ev.severity_score >= 65:
+            ev.verdict = "STRUCTURAL_SHOCK"
+            ev.verdict_reason = f"실제 시장 위험 방향 이상 반응 동반 (스트레스 Z={market_z:.2f}: {', '.join(z_notes[:2])})"
+            ev.severity_score = min(98, ev.severity_score + 12)
+        elif ev.domain in ("POLITICS_POLICY", "SANCTIONS_TRADE") and market_z < 1.2:
+            ev.verdict = "RHETORIC_NOISE"
+            ev.verdict_reason = (
+                f"관련 자산 위험 방향 반응 미미(스트레스 Z={market_z:.2f} < 1.2) — 협상용 수사/구두 엄포 가능성 높음"
+            )
+            ev.severity_score = max(20, ev.severity_score - 15)
+        elif ev.source_tier >= 2 and market_z < 1.2 and regime.hard_data_health >= 55.0:
+            ev.verdict = "FALSE_PANIC"
+            ev.verdict_reason = (
+                f"하드 데이터 건전({regime.hard_data_health:.0f}/100) 및 시장 스트레스 미미(Z={market_z:.2f}) — 단기 소음 판정"
+            )
+            ev.severity_score = max(20, ev.severity_score - 12)
+        else:
+            ev.verdict = "FACT_ALIGNED" if ev.source_tier <= 1 else "UNVERIFIED"
+            ev.verdict_reason = (
+                f"Tier {ev.source_tier} 보도 관측 (연관 자산 스트레스 Z={market_z:.2f})"
+            )
+
+        verified.append(ev)
+
+    verified.sort(
+        key=lambda e: (e.verdict == "STRUCTURAL_SHOCK", e.severity_score, e.published_at),
+        reverse=True,
+    )
+    return verified
+
+
+def verify_youtube_claims(
+    claims: List[Dict[str, Any]],
+    metrics: List[Dict[str, Any]],
+    regime: RegimeAssessment,
+) -> Tuple[List[Dict[str, Any]], float, str]:
+    """유튜브 화이트리스트 주장을 하드 데이터와 교차 검증하고 여론 온도계·괴리 판정을 산출한다."""
+    m_map = _metrics_lookup(metrics)
+    counter_snapshot: Dict[str, Any] = {}
+    for k in ("YF_VIX", "FRED_HY_OAS", "YF_HYG_IEF_RATIO", "FRED_US_CPI_YOY", "FRED_US_ICSA", "YF_USDKRW"):
+        if k in m_map:
+            counter_snapshot[m_map[k]["name"]] = f"{m_map[k]['value']}{m_map[k].get('unit', '')}"
+
+    checked: List[Dict[str, Any]] = []
+    stance_temps: List[float] = []
+
+    for c in claims:
+        stance = str(c.get("crowd_stance") or "NEUTRAL").upper()
+        hype = int(c.get("hype_score") or 50)
+        role = str(c.get("channel_role") or "narrative")
+        cited = c.get("cited_metrics") or []
+
+        # 여론 온도 환산 (0=극단 공포, 50=중립, 100=극단 탐욕)
+        if stance == "FEAR":
+            stance_temps.append(max(5.0, 45.0 - hype * 0.42))
+        elif stance == "GREED":
+            stance_temps.append(min(95.0, 55.0 + hype * 0.42))
+        else:
+            stance_temps.append(50.0)
+
+        if stance == "FEAR" and regime.hard_data_health >= 56.0 and regime.credit_stress_score < 48.0:
+            verdict = "FALSE_PANIC"
+            reason = (
+                f"공포 조장 성향(Hype {hype})이나 하드 데이터 건전성 {regime.hard_data_health:.0f}/100, "
+                f"신용 스트레스 {regime.credit_stress_score:.0f}/100로 실물·신용 이상 징후 미확인"
+            )
+        elif stance == "GREED" and (regime.hard_data_health < 45.0 or regime.leading_score < -15.0):
+            verdict = "HYPE_WARNING"
+            reason = (
+                f"낙관 과열(Hype {hype})이나 선행지표({regime.leading_score:+.0f}) 및 "
+                f"하드 데이터 건전성({regime.hard_data_health:.0f}/100)은 둔화 경고 중"
+            )
+        elif role != "primary" and hype >= 72 and not cited:
+            verdict = "HYPE_WARNING"
+            reason = f"구체적 거시 지표 인용 없이 자극적 표현 집중(Hype {hype}) — 여론 선동 주의"
+        elif (
+            (stance == "FEAR" and regime.credit_stress_score >= 52.0)
+            or (stance == "GREED" and regime.hard_data_health >= 60.0 and regime.leading_score >= 0)
+            or (role == "primary" and cited)
+        ):
+            verdict = "FACT_ALIGNED"
+            reason = f"언급된 논지({', '.join(cited[:3]) or '거시 브리핑'})가 현재 Tier 0 지표 흐름과 부합"
+        else:
+            verdict = "UNVERIFIED"
+            reason = "중립 시황 또는 단기 의견 — 하드 데이터 추가 확인 필요"
+
+        checked.append(
+            {
+                **c,
+                "verdict": verdict,
+                "verdict_reason": reason,
+                "counter_data": counter_snapshot,
+            }
+        )
+
+    crowd_temp = round(sum(stance_temps) / len(stance_temps), 1) if stance_temps else 50.0
+
+    # 종합 선동 판독기 상태 (여론 온도 vs 하드 데이터 건전성 괴리)
+    if crowd_temp <= 35.0 and regime.hard_data_health >= 56.0:
+        div_label = "FALSE_PANIC"
+    elif crowd_temp >= 68.0 and (regime.hard_data_health <= 46.0 or regime.leading_score <= -15.0):
+        div_label = "HYPE_WARNING"
+    else:
+        div_label = "FACT_ALIGNED"
+
+    return checked, crowd_temp, div_label

@@ -268,6 +268,24 @@ class GeminiProvider(LLMProvider):
         except Exception as rec_err:
             logger.debug(f"LLM 사용량 원장 기록 실패(무시): {rec_err}")
 
+    async def generate_structured(
+        self,
+        prompt: str,
+        response_schema: Type[_SchemaT],
+        *,
+        temperature: float = 0.2,
+        tier: ModelTier = ModelTier.FAST,
+        task_type: str = "generic",
+    ) -> _SchemaT:
+        """공개 구조화 출력 진입점 (예산 서킷브레이커·티어 라우팅·사용량 원장 자동 적용)."""
+        return await self._generate(
+            prompt,
+            response_schema,
+            temperature=temperature,
+            tier=tier,
+            task_type=task_type,
+        )
+
     async def _generate(
         self,
         prompt: str,

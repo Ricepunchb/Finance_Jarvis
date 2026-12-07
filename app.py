@@ -18,5 +18,6 @@ pages = [
     st.Page("pages/1_KIS_자동매매.py", title=auto_trading_title, icon=auto_trading_icon),
     st.Page("pages/2_인사이트.py", title="AI 인사이트", icon="💡"),
     st.Page("pages/3_미국장_모니터링.py", title="미국장 시그널 룸", icon="📡"),
+    st.Page("pages/4_미래전략실.py", title="미래전략실", icon="🏛️"),
 ]
 st.navigation(pages).run()

@@ -370,6 +370,63 @@ class IntelMasterDaemon:
         logger.info(f"[intel-master] KR 뉴스 사이클 완료: {summary}")
         return summary
 
+    async def run_war_room_tick(self) -> Dict[str, Any]:
+        """미래전략실(War Room) 정기 스캔 틱 — 거시(6h)/이벤트·유튜브(1h) 주기에 도달했을 때만 실행."""
+        if not getattr(settings, "WAR_ROOM_ENABLED", True):
+            return {"status": "disabled"}
+
+        from core.war_room import db as wr_db
+        from core.war_room.service import (
+            run_event_and_youtube_cycle,
+            run_full_war_room_scan,
+            run_macro_cycle,
+        )
+
+        await wr_db.init_war_room_db(self.intel_db_path)
+        now = time.time()
+        macro_interval = int(getattr(settings, "WAR_ROOM_MACRO_INTERVAL_SEC", 21600))
+        event_interval = int(getattr(settings, "WAR_ROOM_EVENT_INTERVAL_SEC", 3600))
+
+        conn = await intel_db.get_intel_connection(self.intel_db_path)
+        try:
+            last_macro = float((await intel_db.get_daemon_state(conn, "war_room_last_macro_at")) or 0.0)
+            last_event = float((await intel_db.get_daemon_state(conn, "war_room_last_event_at")) or 0.0)
+            last_briefing = float((await intel_db.get_daemon_state(conn, "war_room_last_briefing_at")) or 0.0)
+        finally:
+            await conn.close()
+
+        macro_due = (now - last_macro) >= macro_interval
+        event_due = (now - last_event) >= event_interval
+        briefing_due = (now - last_briefing) >= macro_interval
+
+        if briefing_due or (macro_due and event_due):
+            res = await run_full_war_room_scan(
+                db_path=self.intel_db_path,
+                trigger_type="SCHEDULED",
+                use_llm=True,
+                send_telegram=False,
+            )
+            logger.info(
+                f"[intel-master] 미래전략실 전체 브리핑 갱신 완료: "
+                f"DEFCON {res['defcon_level']}, {res['current_regime']} -> {res['predicted_regime']}"
+            )
+            return {"status": "full_scan", **res}
+
+        if macro_due:
+            res = await run_macro_cycle(db_path=self.intel_db_path)
+            logger.info(f"[intel-master] 미래전략실 거시 사이클 완료: metrics={res['metrics_saved']}")
+            return {"status": "macro_only", **res}
+
+        if event_due:
+            res = await run_event_and_youtube_cycle(db_path=self.intel_db_path)
+            logger.info(
+                f"[intel-master] 미래전략실 이벤트·유튜브 사이클 완료: "
+                f"shocks={res['shocks_saved']}, yt={res['youtube_claims_saved']}"
+            )
+            return {"status": "events_only", **res}
+
+        return {"status": "skipped_cooldown"}
+
     async def run_forever(self) -> None:
         """단일 락을 획득하고 US/KR 인텔리전스 수집 루프를 상시 실행한다."""
         self.lock.acquire()
@@ -389,6 +446,10 @@ class IntelMasterDaemon:
                     us_syms, kr_syms = discover_union_symbols()
                     await self.run_us_news_cycle(symbols=us_syms, send_notifications=True)
                     await self.run_kr_news_cycle(symbols=kr_syms)
+                    try:
+                        await self.run_war_room_tick()
+                    except Exception:
+                        logger.exception("[intel-master] 미래전략실 틱 예외 (뉴스 루프 영향 없음)")
                     conn = await intel_db.get_intel_connection(self.intel_db_path)
                     try:
                         await intel_db.set_daemon_state(conn, "heartbeat_at", str(time.time()))

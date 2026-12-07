@@ -329,6 +329,21 @@ class Settings(BaseSettings):
     TELEGRAM_CHAT_ID: str = ""
     TELEGRAM_MIN_ALERT_STRENGTH: float = 0.60  # 60% 이상 강한 시그널일 때만 알림 발송 (손절/익절은 예외로 즉시 발송)
 
+    # --- 미래전략실 (Strategic War Room) ---
+    # 기본은 모드 1("advisory"): 순수 시황 브리핑·자문 전용 (매매 파라미터 미개입)
+    # 추후 확장 가능 모드: "context"(모드 2: AI 리밸런싱 주입) | "guarded"(모드 3: DEFCON 자동 방어)
+    WAR_ROOM_ENABLED: bool = True
+    WAR_ROOM_INTEGRATION_MODE: str = "advisory"
+    WAR_ROOM_MACRO_INTERVAL_SEC: int = 21600       # 6시간 주기 거시·시장 스트레스 갱신
+    WAR_ROOM_EVENT_INTERVAL_SEC: int = 3600        # 1시간 주기 글로벌 7대 쇼크·유튜브 스캔
+    WAR_ROOM_LLM_MIN_INTERVAL_SEC: int = 43200     # 국면/DEFCON 변동 없을 때 LLM 브리핑 최소 재호출 간격 (12시간)
+    WAR_ROOM_TELEGRAM_ENABLED: bool = True         # DEFCON 격상 및 정례 브리핑 텔레그램 발송
+    # 외부 공식 거시/공시 API 키 (모두 무료 발급 가능; 비어 있으면 yfinance + 무인증 공개 피드로 우선 동작)
+    BOK_ECOS_API_KEY: str = ""                     # 한국은행 ECOS OpenAPI (https://ecos.bok.or.kr)
+    CUSTOMS_API_KEY: str = ""                      # 공공데이터포털 관세청 수출입무역통계 API (https://www.data.go.kr)
+    FINNHUB_API_KEY: str = ""                      # Finnhub 거시 캘린더·컨센서스 API (https://finnhub.io, 선택)
+    FRED_API_KEY: str = ""                         # 미국 FRED Official API (https://fred.stlouisfed.org, 선택 — 미입력 시 무인증 CSV 사용)
+
     @model_validator(mode="after")
     def _sync_profile_paths(self):
         if self.PROFILE_NAME and self.PROFILE_NAME != "default":
