@@ -88,6 +88,9 @@ class BacktestEngine:
         flow_divergence_veto: float = settings.FLOW_DIVERGENCE_VETO_STRENGTH,
         use_market_regime: bool = settings.MARKET_REGIME_ENABLED,
         benchmark_df: Optional[pd.DataFrame] = None,
+        macro_signals_by_date: Optional[Dict[str, Dict[str, Any]]] = None,
+        base_uptrend_sell_ratio: float = 0.5,
+        base_swing_threshold: float = signal_engine.SWING_SIGNAL_THRESHOLD,
     ):
         self.symbols = symbols
         self.data = data_by_symbol
@@ -110,6 +113,9 @@ class BacktestEngine:
         self.flow_divergence_veto = flow_divergence_veto
         self.use_market_regime = use_market_regime
         self.benchmark_df = benchmark_df
+        self.macro_signals_by_date = macro_signals_by_date or {}
+        self.base_uptrend_sell_ratio = float(base_uptrend_sell_ratio)
+        self.base_swing_threshold = float(base_swing_threshold)
         self.strategy_mode = (strategy_mode or "auto").strip().lower()
 
         # 균등 비중 기본값
@@ -286,8 +292,9 @@ class BacktestEngine:
                     # 익절(Take Profit)은 반드시 평단가 초과(수익 상태)에서만 실행 (손실 구간은 STOP_LOSS 전담)
                     if exec_price > pos.avg_price:
                         target_w = self.target_weights.get(symbol, 0.0)
-                        # 상승 추세이거나 코어 타겟 종목이면 50% 분할 익절, 그 외에는 전량 익절
-                        sell_ratio = 0.5 if (is_uptrend or target_w > 0) else 1.0
+                        macro_row = self.macro_signals_by_date.get(cur_date) or {}
+                        up_ratio = float(macro_row.get("uptrend_sell_ratio", self.base_uptrend_sell_ratio))
+                        sell_ratio = up_ratio if (is_uptrend or target_w > 0) else 1.0
                         sell_qty = max(1.0, float(int(pos.qty * sell_ratio)))
                         self._execute_sell(symbol, sell_qty, exec_price, cur_date, "TRAILING_TAKE_PROFIT")
                         if symbol in self.positions:
@@ -390,11 +397,18 @@ class BacktestEngine:
                 if regime.regime == "RISK_OFF" and not market_regime.is_defensive_asset(symbol):
                     allow_buy = False
 
+            macro_row = self.macro_signals_by_date.get(cur_date) or {}
+            if macro_row.get("buy_freeze") and not market_regime.is_defensive_asset(symbol):
+                allow_buy = False
+            eff_buy_th = float(macro_row.get("swing_buy_threshold", self.base_swing_threshold))
+            eff_buy_size_mult = float(macro_row.get("buy_size_mult", 1.0))
+
             # 3. 분할 온보딩 매수 (하락 추세 종목은 물타기 방지를 위해 유예)
             if settings.ONBOARDING_ENABLED and target_weight > 0 and cur_weight < (target_weight - settings.REBALANCE_BAND_PCT):
                 if direction != "SELL" and not is_downtrend and allow_buy:
                     gap_val = (target_weight - cur_weight) * cur_total_equity
-                    daily_budget = (target_weight * cur_total_equity) / max(1, self.onboarding_days)
+                    eff_ob_mult = float(macro_row.get("onboarding_budget_mult", 1.0))
+                    daily_budget = ((target_weight * cur_total_equity) / max(1, self.onboarding_days)) * eff_ob_mult
                     buy_val = min(gap_val, daily_budget, self.max_order_notional)
                     # 종목당 최대 비중 캡
                     max_allowed_val = (self.max_position_pct * cur_total_equity) - cur_pos_val
@@ -412,15 +426,15 @@ class BacktestEngine:
                         continue
 
             # 4. 스윙 시그널 매수/매도
-            if strength >= signal_engine.SWING_SIGNAL_THRESHOLD:
+            if (direction == "BUY" and strength >= eff_buy_th) or (direction == "SELL" and strength >= signal_engine.SWING_SIGNAL_THRESHOLD):
                 if direction == "BUY" and allow_buy and target_weight > 0:
                     # 목표 비중 상한(target_weight + band)까지만 매수 허용
                     ceiling_weight = min(self.max_position_pct, target_weight + settings.REBALANCE_BAND_PCT)
                     max_allowed_val = max(0.0, (ceiling_weight * cur_total_equity) - cur_pos_val)
                     if max_allowed_val <= 0:
                         continue
-                    # 신호 강도에 비례한 매수 금액 (최대 자산의 15%)
-                    swing_budget = cur_total_equity * signal_engine.SWING_TRADE_MAX_EQUITY_FRACTION * strength
+                    # 신호 강도에 비례한 매수 금액 (최대 자산의 15%) * 미래전략실 크기 배수
+                    swing_budget = cur_total_equity * signal_engine.SWING_TRADE_MAX_EQUITY_FRACTION * strength * max(0.0, eff_buy_size_mult)
                     swing_budget = min(swing_budget, self.max_order_notional)
                     buy_val = min(swing_budget, max_allowed_val, self.cash)
 

@@ -369,6 +369,37 @@ async def screen_candidates(
             if not e.get("last_close") or float(e["last_close"]) <= max_affordable_price
         ]
 
+    # [모드 2] 미래전략실 탑다운 국면 섹터 순풍/역풍 가중치 반영 (shadow 모드에서는 로그만 기록)
+    try:
+        from core.war_room.policy import (
+            apply_war_room_discovery_tilt,
+            load_active_war_room_policy,
+            log_war_room_shadow_event,
+        )
+
+        wr_policy = await load_active_war_room_policy(profile_type="kr_swing")
+        if not wr_policy.is_stale and (wr_policy.is_active_mode2 or wr_policy.is_shadow):
+            tilted_entries, tilt_changes = apply_war_room_discovery_tilt(entries, wr_policy)
+            if wr_policy.is_active_mode2:
+                entries = tilted_entries
+            elif wr_policy.is_shadow and tilt_changes:
+                top_chg = max(tilt_changes, key=lambda c: abs(c["tilt"]))
+                await log_war_room_shadow_event(
+                    profile=settings.PROFILE_NAME,
+                    integration_mode="shadow",
+                    stage="MODE2_DISCOVERY",
+                    rule_name="DISCOVERY_SECTOR_TILT",
+                    symbol=top_chg["symbol"],
+                    market="KR",
+                    baseline_action=f"점수 {top_chg['old_score']:.2f}",
+                    war_room_action=f"보정 {top_chg['new_score']:.2f} ({top_chg['tilt']:+.2f})",
+                    defcon_level=wr_policy.defcon_level,
+                    regime=wr_policy.current_regime,
+                    reason=f"총 {len(tilt_changes)}종목 국면 섹터 보정 ({', '.join(top_chg['matched'])})",
+                )
+    except Exception:
+        logger.debug("미래전략실 발굴 섹터 보정 생략(폴백)", exc_info=True)
+
     exclude_set = set(exclude_symbols)
     chosen = discovery_signals.select_with_quota(
         entries, settings.DISCOVERY_TOP_N, settings.DISCOVERY_ANGLE_QUOTA, exclude=exclude_set,

@@ -1,0 +1,287 @@
+# tests/test_war_room_mode23.py
+"""미래전략실 모드 2(AI 리밸런싱·발굴·국면전환) · 모드 3(4대 실시간 밸브) · Shadow 원장 통합 테스트."""
+from __future__ import annotations
+
+import asyncio
+import time
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+import pandas as pd
+
+from core import ai_rebalance_guard, signal_engine
+from core.intel import db as intel_db
+from core.risk import RiskManager
+from core.us_market.strategy import USThreeSleeveConfig, compute_us_live_optimal_weights
+from core.war_room import db as wr_db
+from core.war_room.policy import (
+    apply_war_room_discovery_tilt,
+    compute_war_room_policy,
+    log_war_room_shadow_event,
+    summarize_shadow_audit,
+)
+
+KST = ZoneInfo("Asia/Seoul")
+
+
+def _sample_briefing(**overrides):
+    base = {
+        "id": 10,
+        "created_at": time.time() - 600,
+        "defcon_level": 4,
+        "current_regime": "GOLDILOCKS",
+        "predicted_regime": "GOLDILOCKS",
+        "transition_probability": 0.75,
+        "hype_divergence_label": "FACT_ALIGNED",
+        "hard_data_health": 72.0,
+        "credit_stress_score": 25.0,
+        "executive_summary": "지표 견조",
+        "butterfly_impacts": ["반도체 호조"],
+        "blocked_sectors": [],
+        "regime_detail": {"metrics_snapshot": {"vix": 16.0, "hy_oas": 3.1}},
+    }
+    base.update(overrides)
+    return base
+
+
+def test_mode2_gross_equity_cap_and_discovery_tilt_and_shift():
+    # DEFCON 2 스태그플레이션 -> 공격형 주식 상한 65% + 국면전환 트리거 + 섹터 틸트
+    pol = compute_war_room_policy(
+        _sample_briefing(defcon_level=2, current_regime="STAGFLATION", predicted_regime="STAGFLATION"),
+        integration_mode="context",
+    )
+    assert pol.is_active_mode2 is True
+    assert pol.is_active_mode3 is False
+    assert pol.gross_equity_cap == 0.65
+    assert pol.rebalance_shift_recommended is True
+    assert "미래전략실 공식 거시 진단" in pol.macro_context_text
+
+    # ai_rebalance_guard: 비방어 주식 합 80% 제안 -> DEFCON 2 상한 65% 위반으로 차단
+    res_block = ai_rebalance_guard.validate_proposal(
+        {"005930": 0.40, "000660": 0.40, "SGOV": 0.20},
+        {"005930": 0.30, "000660": 0.30, "SGOV": 0.40},
+        adds=[],
+        removes=[],
+        max_turnover_pct=0.25,
+        max_weight_delta_pct=0.15,
+        max_symbols_added=2,
+        max_symbols_removed=2,
+        min_symbol_weight_pct=0.03,
+        max_symbol_weight_pct=0.45,
+        max_portfolio_symbols=10,
+        max_non_defensive_equity_pct=pol.gross_equity_cap,
+        defensive_symbols={"SGOV"},
+    )
+    assert res_block.ok is False
+    assert "총량 상한 초과" in res_block.reason
+
+    # 비방어 60% + 방어(SGOV) 40% 제안 -> 정상 통과
+    res_ok = ai_rebalance_guard.validate_proposal(
+        {"005930": 0.30, "000660": 0.30, "SGOV": 0.40},
+        {"005930": 0.30, "000660": 0.30, "SGOV": 0.40},
+        adds=[],
+        removes=[],
+        max_turnover_pct=0.25,
+        max_weight_delta_pct=0.15,
+        max_symbols_added=2,
+        max_symbols_removed=2,
+        min_symbol_weight_pct=0.03,
+        max_symbol_weight_pct=0.45,
+        max_portfolio_symbols=10,
+        max_non_defensive_equity_pct=pol.gross_equity_cap,
+        defensive_symbols={"SGOV"},
+    )
+    assert res_ok.ok is True
+
+    # Discovery 섹터 틸트: 스태그플레이션에서 방산·금 가산, 바이오 감산
+    entries = [
+        {"symbol": "A", "name": "바이오신약", "theme": "바이오", "score": 0.55},
+        {"symbol": "B", "name": "한화에어로방산", "theme": "방산", "score": 0.52},
+    ]
+    tilted, changes = apply_war_room_discovery_tilt(entries, pol)
+    assert len(changes) == 2
+    assert tilted[0]["symbol"] == "B"  # 방산이 바이오 역전
+
+
+def test_mode3_four_guardrails_and_staleness_protection():
+    now = time.time()
+
+    # 3-1a. FALSE_PANIC -> ISA 적립식 온보딩 예산 가속 (1.4x)
+    pol_fp = compute_war_room_policy(
+        _sample_briefing(defcon_level=4, hype_divergence_label="FALSE_PANIC"),
+        integration_mode="guarded",
+        profile_type="isa_accumulation",
+        now_ts=now,
+    )
+    assert pol_fp.onboarding_budget_mult == 1.4
+    assert pol_fp.uptrend_sell_ratio_kr == 0.40
+
+    # 3-1b. HYPE_WARNING -> 스윙 매수 문턱 0.62, 상승 익절 0.70, 온보딩 기간 2.0x
+    pol_hype = compute_war_room_policy(
+        _sample_briefing(defcon_level=4, hype_divergence_label="HYPE_WARNING"),
+        integration_mode="guarded",
+        profile_type="kr_swing",
+        now_ts=now,
+    )
+    assert pol_hype.swing_buy_threshold == 0.62
+    assert pol_hype.uptrend_sell_ratio_kr == 0.70
+    assert pol_hype.onboarding_days_mult == 2.0
+
+    # 3-2. VIX>=28 -> 미국 3-Sleeve 인컴 50% 축소 / DEFCON<=2 -> 전량 SGOV 대피
+    pol_vix = compute_war_room_policy(
+        _sample_briefing(defcon_level=3, regime_detail={"metrics_snapshot": {"vix": 29.5}}),
+        integration_mode="guarded",
+        profile_type="us_3sleeve",
+        now_ts=now,
+    )
+    assert pol_vix.us_income_budget_scale == 0.50
+    assert pol_vix.us_force_defensive_income is False
+
+    pol_d2 = compute_war_room_policy(
+        _sample_briefing(defcon_level=2),
+        integration_mode="guarded",
+        profile_type="us_3sleeve",
+        now_ts=now,
+    )
+    assert pol_d2.us_income_budget_scale == 0.0
+    assert pol_d2.us_force_defensive_income is True
+
+    # 3-3. STRUCTURAL_SHOCK 피해 종목 매수 Veto (방어 자산은 면제)
+    shocks = [
+        {
+            "event_id": "sh1",
+            "domain": "SANCTIONS_TRADE",
+            "title": "Semiconductor export ban",
+            "verdict": "STRUCTURAL_SHOCK",
+            "published_at": now - 3600,
+            "affected_symbols": ["NVDA", "005930"],
+        }
+    ]
+    pol_sh = compute_war_room_policy(
+        _sample_briefing(), recent_shocks=shocks, integration_mode="guarded", now_ts=now
+    )
+    vetoed, rule, _ = pol_sh.is_symbol_buy_vetoed("NVDA", "엔비디아", is_defensive=False)
+    assert vetoed is True and rule == "SHOCK_VETO"
+    vetoed_def, _, _ = pol_sh.is_symbol_buy_vetoed("SGOV", "초단기국채", is_defensive=True)
+    assert vetoed_def is False
+
+    # 3-4. 이벤트 캘린더 D-Day 폭풍 전야 스탠드다운
+    dt_fomc_day = datetime(2026, 12, 9, 15, 0, tzinfo=KST)
+    cal = [
+        {
+            "event_key": "fomc:2026-12-09",
+            "event_date": "2026-12-09",
+            "region": "US",
+            "category": "CENTRAL_BANK",
+            "title": "미국 연준 FOMC",
+            "importance": "HIGH",
+        }
+    ]
+    pol_cal = compute_war_room_policy(
+        _sample_briefing(), calendar_events=cal, integration_mode="guarded", now_ts=now, now_dt=dt_fomc_day
+    )
+    assert pol_cal.pre_event_standdown is True
+    v_sd, r_sd, _ = pol_cal.is_symbol_buy_vetoed("005930", "삼성전자", is_defensive=False, is_accumulation=False)
+    assert v_sd is True and r_sd == "PRE_EVENT_STANDDOWN"
+    # ISA 적립식은 스탠드다운으로 장기 적립 막지 않음
+    v_isa, _, _ = pol_cal.is_symbol_buy_vetoed("005930", "삼성전자", is_defensive=False, is_accumulation=True)
+    assert v_isa is False
+
+    # Stale Guard: 72시간 지난 브리핑은 자동 중립 폴백
+    pol_stale = compute_war_room_policy(
+        _sample_briefing(created_at=now - 72 * 3600, defcon_level=1),
+        integration_mode="guarded",
+        now_ts=now,
+    )
+    assert pol_stale.is_stale is True
+    assert pol_stale.is_symbol_buy_vetoed("005930")[0] is False
+
+
+def test_mode3_us_3sleeve_preemptive_sgov_evacuation():
+    # 정상 상승장에서 war_room_force_defensive_income=True 시 인컴 전량 SGOV 대피, 코어 65% 유지 확인
+    dates = pd.date_range("2026-08-01", periods=70, freq="B")
+    mk_df = lambda start, step: pd.DataFrame(
+        {
+            "date": dates,
+            "close": [start + i * step for i in range(len(dates))],
+            "adj_close": [start + i * step for i in range(len(dates))],
+        }
+    )
+    data = {
+        "NVDA": mk_df(100.0, 0.8),
+        "WMT": mk_df(80.0, 0.3),
+        "NVDY": mk_df(20.0, 0.15),
+        "CHPY": mk_df(30.0, 0.2),
+        "SGOV": mk_df(100.0, 0.01),
+    }
+    cfg = USThreeSleeveConfig(core_budget=0.65, income_budget=0.30, sgov_floor=0.05)
+
+    base = compute_us_live_optimal_weights(
+        list(data.keys()), data, user_core_weights={"NVDA": 0.5, "WMT": 0.5}, three_sleeve_config=cfg
+    )
+    assert base["sleeve_breakdown"]["income_weight"] > 0.20
+
+    evac = compute_us_live_optimal_weights(
+        list(data.keys()),
+        data,
+        user_core_weights={"NVDA": 0.5, "WMT": 0.5},
+        three_sleeve_config=cfg,
+        war_room_income_scale=0.0,
+        war_room_force_defensive_income=True,
+    )
+    assert evac["sleeve_breakdown"]["income_weight"] == 0.0
+    assert evac["sleeve_breakdown"]["core_weight"] >= 0.64
+    assert evac["sleeve_breakdown"]["sgov_weight"] >= 0.34
+
+
+def test_shadow_audit_ledger_dedupe_and_summary(tmp_path):
+    db_file = str(tmp_path / "shadow_test.db")
+
+    async def _run():
+        id1 = await log_war_room_shadow_event(
+            profile="real",
+            integration_mode="shadow",
+            stage="MODE3_SIGNAL",
+            rule_name="SHOCK_VETO",
+            symbol="005930",
+            market="KR",
+            baseline_action="BUY 5주",
+            war_room_action="NO_OP(차단)",
+            ref_price=70000.0,
+            defcon_level=2,
+            regime="STAGFLATION",
+            reason="반도체 수출통제 쇼크",
+            db_path=db_file,
+        )
+        assert id1 is not None
+        # 30분 내 동일 프로필·룰·종목 중복 억제
+        id2 = await log_war_room_shadow_event(
+            profile="real",
+            integration_mode="shadow",
+            stage="MODE3_SIGNAL",
+            rule_name="SHOCK_VETO",
+            symbol="005930",
+            market="KR",
+            baseline_action="BUY 5주",
+            war_room_action="NO_OP(차단)",
+            ref_price=70000.0,
+            defcon_level=2,
+            regime="STAGFLATION",
+            reason="중복 스킵 테스트",
+            db_path=db_file,
+        )
+        assert id2 is None
+
+        conn = await intel_db.get_intel_connection(db_file)
+        try:
+            await wr_db.update_shadow_evaluation(conn, id1, forward_return_pct=-4.5, value_add_label="DEFENSE_HIT")
+            events = await wr_db.list_shadow_events(conn)
+            assert len(events) == 1
+            s = summarize_shadow_audit(events)
+            assert s["total_events"] == 1
+            assert s["hit_rate_pct"] == 100.0
+            assert s["avg_blocked_forward_ret_pct"] == -4.5
+        finally:
+            await conn.close()
+
+    asyncio.run(_run())

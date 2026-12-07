@@ -797,6 +797,8 @@ def compute_us_live_optimal_weights(
     user_core_weights: Optional[Dict[str, float]] = None,
     three_sleeve_config: Optional[USThreeSleeveConfig] = None,
     sl_cooldown_symbols: Optional[Set[str]] = None,
+    war_room_income_scale: float = 1.0,
+    war_room_force_defensive_income: bool = False,
 ) -> Dict[str, Any]:
     """실제 미국장 리밸런싱 엔진에서 단일 `compute_dual_sortino_matrices` 파이프라인을 사용해
     현재 시장 브레드스 국면을 진단하고 최적 목표 비중을 산출한다.
@@ -842,13 +844,27 @@ def compute_us_live_optimal_weights(
     )
 
     if use_3sleeve:
-        is_defensive_regime = breadth_ma15 <= ts_cfg.breadth_defensive_threshold
+        eff_inc_scale = max(0.0, min(1.0, float(war_room_income_scale)))
+        breadth_defensive = breadth_ma15 <= ts_cfg.breadth_defensive_threshold
+        macro_defensive = bool(war_room_force_defensive_income or eff_inc_scale <= 0.0)
+        is_defensive_regime = breadth_defensive or macro_defensive
         regime_code = "THREE_SLEEVE_RISK_OFF" if is_defensive_regime else "THREE_SLEEVE_EXPANSION"
-        regime_label = (
-            f"🛡️ 3-Sleeve Risk-Off 방어 국면 (Breadth={breadth_ma15:.2f} <= {ts_cfg.breadth_defensive_threshold:.2f} ➔ 인컴 30% 전량 SGOV 대피)"
-            if is_defensive_regime
-            else f"🚀 3-Sleeve 확장 국면 (Breadth={breadth_ma15:.2f} > {ts_cfg.breadth_defensive_threshold:.2f} ➔ User Core 65% + NAV-가드 인컴 30% + SGOV 5%)"
-        )
+        if breadth_defensive:
+            regime_label = (
+                f"🛡️ 3-Sleeve Risk-Off 방어 국면 (Breadth={breadth_ma15:.2f} <= {ts_cfg.breadth_defensive_threshold:.2f} ➔ 인컴 전량 SGOV 대피)"
+            )
+        elif macro_defensive:
+            regime_label = (
+                f"🏛️ 미래전략실 선제 Risk-Off 대피 (Breadth={breadth_ma15:.2f}, 거시/신용 경보 ➔ 인컴 30% 선제 SGOV 파킹, 코어 65% 유지)"
+            )
+        elif eff_inc_scale < 0.999:
+            regime_label = (
+                f"⚖️ 3-Sleeve 경계 확장 국면 (미래전략실 인컴 축소 {eff_inc_scale:.0%} ➔ 잔여 비중 SGOV 파킹)"
+            )
+        else:
+            regime_label = (
+                f"🚀 3-Sleeve 확장 국면 (Breadth={breadth_ma15:.2f} > {ts_cfg.breadth_defensive_threshold:.2f} ➔ User Core {ts_cfg.core_budget:.0%} + NAV-가드 인컴 {ts_cfg.income_budget:.0%} + SGOV {ts_cfg.sgov_floor:.0%})"
+            )
 
         rec_weights: Dict[str, float] = {s: 0.0 for s in clean_syms}
         core_syms = [s for s in clean_syms if s not in CASH_PARKING_ETFS and not is_income_covered_call_etf(s)]
@@ -894,7 +910,7 @@ def compute_us_live_optimal_weights(
             k_inc = max(1, ts_cfg.top_k_income)
             selected_income = [s for s, _ in icands[:k_inc]]
             if selected_income:
-                per_slot = round(ts_cfg.income_budget / k_inc, 4)
+                per_slot = round((ts_cfg.income_budget * eff_inc_scale) / k_inc, 4)
                 for s in selected_income:
                     rec_weights[s] = per_slot
 

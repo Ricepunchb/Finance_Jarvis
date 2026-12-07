@@ -1228,6 +1228,12 @@ async def propose_us_sortino_optimal_weights(
                         cooldown_syms.add(sym)
                 except ValueError:
                     pass
+        # [모드 3-2] 미래전략실 미국장 3-Sleeve 인컴 선제 SGOV 대피 정책 조회
+        from core.war_room.policy import load_active_war_room_policy, log_war_room_shadow_event
+
+        wr_policy = await load_active_war_room_policy(profile_type="us_3sleeve")
+        use_wr_us = bool(wr_policy.is_active_mode3 and not wr_policy.is_stale)
+
         diag = compute_us_live_optimal_weights(
             symbols,
             data_by_symbol,
@@ -1235,7 +1241,39 @@ async def propose_us_sortino_optimal_weights(
             user_core_weights=core_anchor,
             three_sleeve_config=ts_cfg,
             sl_cooldown_symbols=cooldown_syms,
+            war_room_income_scale=wr_policy.us_income_budget_scale if use_wr_us else 1.0,
+            war_room_force_defensive_income=wr_policy.us_force_defensive_income if use_wr_us else False,
         )
+        # Shadow 모드: 실비중은 기존 3-Sleeve 그대로 두고, 미래전략실 선제 SGOV 대피 시뮬레이션만 원장에 기록
+        if wr_policy.is_shadow and not wr_policy.is_stale and (
+            wr_policy.us_force_defensive_income or wr_policy.us_income_budget_scale < 0.999
+        ):
+            shadow_diag = compute_us_live_optimal_weights(
+                symbols,
+                data_by_symbol,
+                top_k=top_k,
+                user_core_weights=core_anchor,
+                three_sleeve_config=ts_cfg,
+                sl_cooldown_symbols=cooldown_syms,
+                war_room_income_scale=wr_policy.us_income_budget_scale,
+                war_room_force_defensive_income=wr_policy.us_force_defensive_income,
+            )
+            base_sgov = float((diag.get("sleeve_breakdown") or {}).get("sgov_weight", 0.0))
+            sh_sgov = float((shadow_diag.get("sleeve_breakdown") or {}).get("sgov_weight", 0.0))
+            if abs(sh_sgov - base_sgov) >= 0.04:
+                await log_war_room_shadow_event(
+                    profile=settings.PROFILE_NAME,
+                    integration_mode="shadow",
+                    stage="MODE3_US_3SLEEVE",
+                    rule_name="US_INCOME_SGOV_EVAC",
+                    symbol="SGOV",
+                    market="US",
+                    baseline_action=f"SGOV {base_sgov:.0%} (인컴 {float((diag.get('sleeve_breakdown') or {}).get('income_weight', 0)):.0%})",
+                    war_room_action=f"SGOV {sh_sgov:.0%} (인컴 {float((shadow_diag.get('sleeve_breakdown') or {}).get('income_weight', 0)):.0%})",
+                    defcon_level=wr_policy.defcon_level,
+                    regime=wr_policy.current_regime,
+                    reason=wr_policy.us_evac_reason,
+                )
         full_weights_to_apply = diag.get("full_weights") or diag.get("recommended_weights", {})
     else:
         diag = compute_us_live_optimal_weights(symbols, data_by_symbol, top_k=top_k)

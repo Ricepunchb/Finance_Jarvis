@@ -299,6 +299,34 @@ async def propose_rebalance(
     macro_context = await macro.get_fear_greed_context(conn)
     latest_digest = await db.get_latest_insight_digest(conn)
 
+    # [모드 2] 미래전략실 거시 브리핑·총노출 상한 정책 로드
+    from core import market_regime
+    from core.war_room.policy import load_active_war_room_policy, log_war_room_shadow_event
+
+    prof_type = "isa_accumulation" if (settings.PROFILE_NAME == "isa" or getattr(settings, "ACCUMULATION_MODE", False)) else ("us_3sleeve" if is_meritz else "kr_swing")
+    wr_policy = await load_active_war_room_policy(profile_type=prof_type)
+    if not wr_policy.is_stale and wr_policy.macro_context_text:
+        if wr_policy.is_active_mode2:
+            macro_context = (
+                f"{wr_policy.macro_context_text}\n\n[참고: CNN 심리 지표]\n{macro_context}"
+                if macro_context
+                else wr_policy.macro_context_text
+            )
+        elif wr_policy.is_shadow:
+            await log_war_room_shadow_event(
+                profile=settings.PROFILE_NAME,
+                integration_mode="shadow",
+                stage="MODE2_REBALANCE",
+                rule_name="MACRO_CONTEXT_INJECT",
+                symbol="PORTFOLIO",
+                market="US" if is_meritz else "KR",
+                baseline_action="CNN Fear&Greed 단일 컨텍스트",
+                war_room_action=f"미래전략실 컨텍스트 주입 (DEFCON {wr_policy.defcon_level}, 상한 {wr_policy.gross_equity_cap:.0%})",
+                defcon_level=wr_policy.defcon_level,
+                regime=wr_policy.current_regime,
+                reason=f"trigger={trigger_type}",
+            )
+
     provider = get_llm_provider()
     result = await provider.propose_portfolio_changes(
         current_positions=current_positions,
@@ -405,6 +433,16 @@ async def propose_rebalance(
         ensure_ascii=False, default=str,
     )
 
+    defensive_syms = {
+        s for s in (set(proposed_weights) | set(active_weights))
+        if market_regime.is_defensive_asset(s, name_map.get(s, ""))
+    }
+    enforce_gross_cap = (
+        wr_policy.gross_equity_cap
+        if (wr_policy.is_active_mode2 and not wr_policy.is_stale and wr_policy.gross_equity_cap < 0.999)
+        else None
+    )
+
     validation = validate_proposal(
         proposed_weights,
         active_weights,
@@ -421,7 +459,44 @@ async def propose_rebalance(
         symbol_prices=symbol_prices,
         held_quantities=held_quantities,
         max_add_weight_pct=max_add_weight,
+        max_non_defensive_equity_pct=enforce_gross_cap,
+        defensive_symbols=defensive_syms,
     )
+    # Shadow 모드: 실제로는 차단하지 않고, 모드 2 총량 상한이 켜져 있었다면 차단됐을 제안을 감사 원장에 기록
+    if validation.ok and wr_policy.is_shadow and not wr_policy.is_stale and wr_policy.gross_equity_cap < 0.999:
+        shadow_check = validate_proposal(
+            proposed_weights,
+            active_weights,
+            adds=valid_add_symbols,
+            removes=remove_symbols,
+            max_turnover_pct=effective_max_turnover_pct,
+            max_weight_delta_pct=settings.AI_REBALANCE_MAX_WEIGHT_DELTA_PCT,
+            max_symbols_added=effective_max_added,
+            max_symbols_removed=effective_max_removed,
+            min_symbol_weight_pct=settings.AI_REBALANCE_MIN_SYMBOL_WEIGHT_PCT,
+            max_symbol_weight_pct=settings.MAX_POSITION_PCT,
+            max_portfolio_symbols=effective_max_symbols,
+            total_equity=total_equity,
+            symbol_prices=symbol_prices,
+            held_quantities=held_quantities,
+            max_add_weight_pct=max_add_weight,
+            max_non_defensive_equity_pct=wr_policy.gross_equity_cap,
+            defensive_symbols=defensive_syms,
+        )
+        if not shadow_check.ok:
+            await log_war_room_shadow_event(
+                profile=settings.PROFILE_NAME,
+                integration_mode="shadow",
+                stage="MODE2_REBALANCE",
+                rule_name="GROSS_EQUITY_CAP",
+                symbol="PORTFOLIO",
+                market="US" if is_meritz else "KR",
+                baseline_action=f"PROPOSED (비중합 {sum(proposed_weights.values()):.0%})",
+                war_room_action=f"BLOCKED (공격형 상한 {wr_policy.gross_equity_cap:.0%})",
+                defcon_level=wr_policy.defcon_level,
+                regime=wr_policy.current_regime,
+                reason=shadow_check.reason,
+            )
     if not validation.ok:
         await db.finish_rebalance_event(
             conn, event_id, status="BLOCKED", error=validation.reason, context_json=context_json,

@@ -232,6 +232,7 @@ def run_us_three_sleeve_backtest(
     slippage_pct: float = 0.0005,
     div_tax_rate: float = 0.0,
     config: USThreeSleeveConfig = DEFAULT_US_THREE_SLEEVE_CONFIG,
+    macro_signals_by_date: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> BacktestResult:
     """User Core 3-Sleeve (코어 65% + NAV-가드 인컴 30% + SGOV 쉴드 5%~35%) 순수 USD 백테스트 실행기.
 
@@ -371,7 +372,10 @@ def run_us_three_sleeve_backtest(
                 cash += pos.qty * d_val * (1.0 - div_tax_rate)
 
         b_val = float(mats.breadth_ma15.reindex(full_dt).ffill().loc[dt]) if dt in full_dt else 0.5
-        is_def = b_val <= config.breadth_defensive_threshold
+        macro_row = (macro_signals_by_date or {}).get(cur_date_str) or {}
+        macro_inc_scale = float(macro_row.get("us_income_scale", 1.0))
+        macro_def = bool(macro_row.get("us_force_defensive_income", False) or macro_inc_scale <= 0.0)
+        is_def = (b_val <= config.breadth_defensive_threshold) or macro_def
         regime_flipped = prev_is_def is not None and is_def != prev_is_def
         prev_is_def = is_def
 
@@ -442,8 +446,9 @@ def run_us_three_sleeve_backtest(
                 sc_row = mats.score_income.loc[dt]
                 icands = [(s, float(sc_row.get(s, -999.0))) for s in inc_syms if float(sc_row.get(s, -999.0)) > 0 and sl_cooldown[s] == 0]
                 icands.sort(key=lambda x: -x[1])
+                eff_inc_budget = config.income_budget * max(0.0, min(1.0, macro_inc_scale))
                 for s, _ in icands[: max(1, config.top_k_income)]:
-                    tgt_w[s] = config.income_budget / max(1, config.top_k_income)
+                    tgt_w[s] = eff_inc_budget / max(1, config.top_k_income)
 
             if cash_sym:
                 tgt_w[cash_sym] = max(0.0, 1.0 - sum(tgt_w.values()))

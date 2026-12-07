@@ -33,12 +33,13 @@ from core.war_room.models import (
     SHOCK_DOMAINS,
     VERDICT_LABELS_KO,
 )
+from core.war_room.policy import summarize_shadow_audit
 from core.war_room.scorecard import summarize_scorecard
 from core.war_room.service import run_full_war_room_scan, send_war_room_telegram_briefing
 
 KST = ZoneInfo("Asia/Seoul")
 
-st.set_page_config(layout="wide", page_title="미래전략실 · War Room", page_icon="🏛️")
+st.set_page_config(layout="wide", page_title="미래전략실 · War Room")
 
 st.html(
     """
@@ -99,6 +100,7 @@ async def _load_war_room_snapshot() -> Dict[str, Any]:
         cal_start = date.today().isoformat()
         calendar_events = await wr_db.list_calendar_events(conn, start_date=cal_start, limit=60)
         forecasts = await wr_db.list_forecasts(conn, limit=60)
+        shadow_events = await wr_db.list_shadow_events(conn, limit=100, lookback_days=14)
     finally:
         await conn.close()
     return {
@@ -110,6 +112,7 @@ async def _load_war_room_snapshot() -> Dict[str, Any]:
         "yt_claims": yt_claims,
         "calendar_events": calendar_events,
         "forecasts": forecasts,
+        "shadow_events": shadow_events,
     }
 
 
@@ -228,13 +231,20 @@ def _build_regime_compass_figure(briefing: Dict[str, Any], history: List[Dict[st
 # --- 상단 헤더 & 수동 스캔 제어 ---
 h_col1, h_col2, h_col3 = st.columns([3.2, 1.1, 1.1])
 with h_col1:
-    mode_tag = "모드 1 · 순수 브리핑/자문 전용" if getattr(settings, "WAR_ROOM_INTEGRATION_MODE", "advisory") == "advisory" else getattr(settings, "WAR_ROOM_INTEGRATION_MODE", "advisory")
-    st.title("🏛️ 미래전략실 (Strategic War Room)")
+    _mode_raw = str(getattr(settings, "WAR_ROOM_INTEGRATION_MODE", "shadow")).strip().lower()
+    _mode_labels = {
+        "advisory": "모드 1 · 순수 브리핑/자문 전용",
+        "shadow": "Shadow 검증 모드 (모드 2·3 가상 개입 로깅 중 · 실주문 미개입)",
+        "context": "모드 2 활성 (AI 리밸런싱·발굴 연동)",
+        "guarded": "모드 2+3 전면 활성 (실시간 방어 가드레일 가동)",
+    }
+    mode_tag = _mode_labels.get(_mode_raw, _mode_raw)
+    st.title("미래전략실 (Strategic War Room)")
     st.caption(f"지표·데이터 기반 시황 진단 · 선동 필터링 · 거시 국면 예측 참모본부 | 현재 운영: `{mode_tag}`")
 
 with h_col2:
     st.write("")
-    if st.button("🔄 전체 전략 스캔 실행", width="stretch", type="primary"):
+    if st.button("전체 전략 스캔 실행", width="stretch", type="primary"):
         with st.spinner("yfinance·FRED 거시 데이터, 7대 쇼크, 유튜브 화이트리스트를 수집·검증 중입니다..."):
             res = _run_async(
                 run_full_war_room_scan(trigger_type="MANUAL", use_llm=True, send_telegram=False)
@@ -250,7 +260,7 @@ with h_col2:
 
 with h_col3:
     st.write("")
-    send_tg_clicked = st.button("📨 텔레그램 브리핑 발송", width="stretch", type="secondary")
+    send_tg_clicked = st.button("텔레그램 브리핑 발송", width="stretch", type="secondary")
 
 data = _run_async(_load_war_room_snapshot())
 briefing = data["briefing"]
@@ -268,7 +278,7 @@ if send_tg_clicked:
 # --- 데이터 없을 때 온보딩 안내 ---
 if not briefing:
     st.info(
-        "아직 미래전략실 스캔 기록이 없습니다. 우측 상단의 **[🔄 전체 전략 스캔 실행]** 버튼을 누르면 "
+        "아직 미래전략실 스캔 기록이 없습니다. 우측 상단의 **[전체 전략 스캔 실행]** 버튼을 누르면 "
         "API 키 없이도 `yfinance` + FRED 무인증 공개 CSV + 공식 RSS + 유튜브 프리셋(Bloomberg/CNBC/한경/매경)으로 즉시 첫 전략 브리핑을 생성합니다."
     )
 else:
@@ -319,14 +329,14 @@ else:
     # --- 중단: 좌측 4계절 나침반 + 우측 브리핑 & 선동 판독기 ---
     mid_left, mid_right = st.columns([1.15, 1.0])
     with mid_left:
-        st.subheader("🧭 4계절 거시 국면 나침반 (현재 → 예상)")
+        st.subheader("4계절 거시 국면 나침반 (현재 → 예상)")
         st.plotly_chart(
             _build_regime_compass_figure(briefing, data["briefings_hist"]),
             width="stretch",
         )
 
     with mid_right:
-        st.subheader("📋 전략실 핵심 브리핑 & 선동 판독")
+        st.subheader("전략실 핵심 브리핑 · 선동 판독")
         st.markdown(f"**[현 시황 객관 진단]**\n\n{briefing.get('executive_summary', '')}")
         st.markdown(f"**[향후 1~2분기 전망]**\n\n{briefing.get('outlook_summary', '')}")
 
@@ -349,7 +359,7 @@ else:
             st.progress(_safe_pct_int(hard_h, 50))
 
 # --- 외부 공식 API 연동 상태 & 출처 우선순위 계보 패널 ---
-with st.expander("🔌 데이터 수집 소스 & 전문 API 우선순위 / 폴백 계보 (.env 연동 현황)", expanded=False):
+with st.expander("데이터 수집 소스 · 전문 API 우선순위 / 폴백 계보 (.env 연동 현황)", expanded=False):
     st.caption(
         "모든 거시 지표는 **관세청·FRED·한국은행 ECOS 전문 API(3회 지수 백오프 재시도)**를 1순위로 사용하며, "
         "API 오류·미설정 시에만 최후 수단으로 `yfinance` 시장 프록시로 자동 폴백합니다."
@@ -364,7 +374,7 @@ with st.expander("🔌 데이터 수집 소스 & 전문 API 우선순위 / 폴�
                         {
                             "거시 축": k,
                             "채택된 출처": v,
-                            "등급": "🟡 Fallback" if "Fallback" in str(v) else "🟢 공식 전문 API",
+                            "등급": "Fallback" if "Fallback" in str(v) else "공식 전문 API",
                         }
                         for k, v in lineage.items()
                     ]
@@ -380,7 +390,7 @@ with st.expander("🔌 데이터 수집 소스 & 전문 API 우선순위 / 폴�
                     "우선순위": r["priority"],
                     "API 명칭": r["name"],
                     "환경변수 (.env)": r["env_key"],
-                    "상태": "✅ " + str(r["status_label"]) if r["configured"] else "⏳ " + str(r["status_label"]),
+                    "상태": str(r["status_label"]),
                     "제공 데이터": r["coverage"],
                     "발급처": r["signup_url"],
                 }
@@ -392,17 +402,17 @@ with st.expander("🔌 데이터 수집 소스 & 전문 API 우선순위 / 폴�
     )
 
 # --- 한·미 거시 & 유동성 신호등 보드 (선행 / 동행 / 후행 3열 분리) ---
-st.subheader("📊 한·미 핵심 거시·유동성 신호등 보드 (선행 / 동행 / 후행 분리)")
+st.subheader("한·미 핵심 거시·유동성 신호등 보드 (선행 / 동행 / 후행 분리)")
 metrics = data["metrics"]
 if not metrics:
     st.caption("수집된 거시 지표가 아직 없습니다.")
 else:
-    sig_icon = {"POSITIVE": "🟢", "NEUTRAL": "⚪", "WARNING": "🟠", "DANGER": "🔴"}
+    sig_icon = {"POSITIVE": "양호", "NEUTRAL": "중립", "WARNING": "주의", "DANGER": "경고"}
     hc1, hc2, hc3 = st.columns(3)
     for col, horizon_code, title in (
-        (hc1, "LEADING", "🔮 선행 지표 (Leading · +3~6개월)"),
-        (hc2, "COINCIDENT", "⏱️ 동행 지표 (Coincident · 현재)"),
-        (hc3, "LAGGING", "📌 후행 지표 (Lagging · 확인용)"),
+        (hc1, "LEADING", "선행 지표 (Leading · +3~6개월)"),
+        (hc2, "COINCIDENT", "동행 지표 (Coincident · 현재)"),
+        (hc3, "LAGGING", "후행 지표 (Lagging · 확인용)"),
     ):
         with col:
             st.markdown(f"**{title}**")
@@ -413,7 +423,7 @@ else:
             df_h = pd.DataFrame(
                 [
                     {
-                        "상태": sig_icon.get(str(m.get("signal")), "⚪"),
+                        "상태": sig_icon.get(str(m.get("signal")), "중립"),
                         "지표": m["name"],
                         "수치": f"{m['value']}{m.get('unit', '')}",
                         "변화/Z": (
@@ -433,10 +443,10 @@ st.divider()
 # --- 하단 4개 확정 탭 ---
 tab1, tab2, tab3, tab4 = st.tabs(
     [
-        "⚡ 글로벌 7대 쇼크 타임라인 // 예상 나비효과",
-        "📅 이벤트 캘린더",
-        "📺 유튜브 모니터링 채널 관리",
-        "🏆 미래전략실 예측 성적표",
+        "글로벌 7대 쇼크 타임라인",
+        "이벤트 캘린더",
+        "유튜브 모니터링 채널 관리",
+        "예측 성적표",
     ]
 )
 
@@ -476,7 +486,7 @@ with tab1:
             v_code = str(ev.get("verdict") or "UNVERIFIED")
             v_ko = VERDICT_LABELS_KO.get(v_code, v_code)
             syms = ev.get("affected_symbols") or []
-            sym_badge = f" · 🎯 보유종목 영향: `{', '.join(syms)}`" if syms else ""
+            sym_badge = f" · 보유종목 영향: `{', '.join(syms)}`" if syms else ""
 
             with st.container(border=True):
                 st.html(
@@ -496,12 +506,12 @@ with tab1:
                 title_md = _safe_markdown_link(str(ev.get("title") or ""), str(ev.get("url") or ""))
                 st.markdown(f"{title_md}{sym_badge}")
                 if ev.get("verdict_reason"):
-                    st.caption(f"🔍 검증 근거: {ev['verdict_reason']}")
+                    st.caption(f"검증 근거: {ev['verdict_reason']}")
 
                 chain = ev.get("butterfly_chain") or []
                 sectors = ev.get("affected_sectors") or []
                 if chain or sectors:
-                    with st.expander("🦋 예상 나비효과 (2차·3차 연쇄 파급 경로)", expanded=(v_code == "STRUCTURAL_SHOCK")):
+                    with st.expander("예상 나비효과 (2차·3차 연쇄 파급 경로)", expanded=(v_code == "STRUCTURAL_SHOCK")):
                         for step in chain:
                             st.markdown(f"- {step}")
                         if sectors:
@@ -567,17 +577,17 @@ with tab2:
 
                 sc = ev.get("scenarios") or {}
                 if sc:
-                    with st.expander("🎯 D-Day 3대 시나리오 대응표 (상회 / 부합 / 하회)"):
-                        st.markdown(f"- **🔴 예상 상회 (Hot/매파)**: {sc.get('hot', '-')}")
-                        st.markdown(f"- **⚪ 예상 부합 (In-line)**: {sc.get('inline', '-')}")
-                        st.markdown(f"- **🟢 예상 하회 (Cool/비둘기)**: {sc.get('cool', '-')}")
+                    with st.expander("D-Day 3대 시나리오 대응표 (상회 / 부합 / 하회)"):
+                        st.markdown(f"- **예상 상회 (Hot/매파)**: {sc.get('hot', '-')}")
+                        st.markdown(f"- **예상 부합 (In-line)**: {sc.get('inline', '-')}")
+                        st.markdown(f"- **예상 하회 (Cool/비둘기)**: {sc.get('cool', '-')}")
 
 
 # ==============================================================================
 # 탭 3: 유튜브 모니터링 채널 관리
 # ==============================================================================
 with tab3:
-    st.markdown("#### ➕ 화이트리스트 고정 유튜브 채널 추가")
+    st.markdown("#### 화이트리스트 고정 유튜브 채널 추가")
     st.caption(
         "기본 프리셋(Bloomberg, CNBC, 한국경제TV, 매일경제TV, 연준 공식) 외에 "
         "팩트체크하고 싶은 경제/시황 유튜브 채널 URL, `@핸들`, 또는 `UC...` 채널 ID를 직접 등록할 수 있습니다."
@@ -623,11 +633,11 @@ with tab3:
                 st.success(f"'{new_name.strip()}' 채널을 화이트리스트에 등록했습니다. 다음 스캔부터 자동 수집·팩트체크됩니다.")
                 st.rerun()
 
-    st.markdown("#### 📡 등록된 유튜브 모니터링 채널 목록")
+    st.markdown("#### 등록된 유튜브 모니터링 채널 목록")
     channels = data["channels"]
     for ch in channels:
         c1, c2, c3, c4, c5 = st.columns([2.0, 1.4, 1.2, 1.1, 0.8])
-        preset_badge = "⭐ 프리셋" if ch.get("is_preset") else "👤 사용자 등록"
+        preset_badge = "프리셋" if ch.get("is_preset") else "사용자 등록"
         role_txt = "1차 원문" if ch.get("role") == "primary" else "내러티브 검증"
         c1.markdown(f"**{ch['name']}** `{preset_badge}`")
         c2.caption(f"{ch.get('handle') or ch.get('channel_key')} (ID: {ch.get('channel_id') or '스캔 시 자동해석'})")
@@ -658,7 +668,7 @@ with tab3:
             c5.caption("고정")
 
     st.divider()
-    st.markdown("#### 🔎 최근 유튜브 영상 주장 vs Tier 0 데이터 팩트체크 결과")
+    st.markdown("#### 최근 유튜브 영상 주장 vs Tier 0 데이터 팩트체크 결과")
     yt_claims = data["yt_claims"]
     if not yt_claims:
         st.info("수집된 유튜브 영상 팩트체크 기록이 아직 없습니다. 상단의 '전체 전략 스캔 실행'을 눌러주세요.")
@@ -683,7 +693,7 @@ with tab3:
                     """
                 )
                 st.markdown(_safe_markdown_link(str(cl.get("title") or ""), str(cl.get("url") or "")))
-                st.caption(f"📌 팩트체크 판정: {cl.get('verdict_reason', '')}")
+                st.caption(f"팩트체크 판정: {cl.get('verdict_reason', '')}")
 
 
 # ==============================================================================
@@ -718,7 +728,7 @@ with tab4:
                     "예측 스탠스": f["predicted_direction"],
                     "DEFCON": f"DEFCON {f['predicted_defcon']}",
                     "신뢰도": f"{float(f.get('confidence', 0.5)):.0%}",
-                    "상태": "✅ 채점완료" if f["status"] == "EVALUATED" else "⏳ 평가대기",
+                    "상태": "채점완료" if f["status"] == "EVALUATED" else "평가대기",
                     "실제 SPY": f"{f['actual_spy_return_pct']:+.1f}%" if f.get("actual_spy_return_pct") is not None else "-",
                     "실제 KOSPI": f"{f['actual_kospi_return_pct']:+.1f}%" if f.get("actual_kospi_return_pct") is not None else "-",
                     "적중점수": f"{float(f['hit_score']):.1f}" if f.get("hit_score") is not None else "-",
@@ -728,3 +738,47 @@ with tab4:
             ]
         )
         st.dataframe(df_fc, width="stretch", hide_index=True)
+
+    st.divider()
+    st.markdown("#### 모드 2·3 Shadow 검증 감사 원장 (1주일 검증 후 실서비스 승격 판단)")
+    shadow_events = data.get("shadow_events") or []
+    sh_sum = summarize_shadow_audit(shadow_events)
+    sh1, sh2, sh3, sh4 = st.columns(4)
+    sh1.metric("최근 14일 가상 개입", f"{sh_sum['total_events']}건", f"채점 대기 {sh_sum['pending']}건")
+    sh2.metric(
+        "사후 방어/가속 적중률",
+        f"{sh_sum['hit_rate_pct']:.1f}%" if sh_sum["hit_rate_pct"] is not None else "7일 경과 대기",
+        f"적중 {sh_sum['hits']} / 기회비용 {sh_sum['misses']}",
+    )
+    sh3.metric(
+        "차단 매수 사후 평균 수익률",
+        f"{sh_sum['avg_blocked_forward_ret_pct']:+.2f}%" if sh_sum["avg_blocked_forward_ret_pct"] is not None else "-",
+        "음수(-)일수록 손실 회피 성공",
+    )
+    top_rule = max(sh_sum["by_rule"].items(), key=lambda kv: kv[1])[0] if sh_sum["by_rule"] else "-"
+    sh4.metric("최다 발동 룰", top_rule, f"총 {len(sh_sum['by_rule'])}종 룰 관측")
+
+    if not shadow_events:
+        st.info(
+            "현재 Shadow 모드가 가동 중이며, 실제 매매 사이클에서 미래전략실 모드 2·3 정책이 기존 엔진과 "
+            "다른 판단(쇼크 Veto, 이벤트 스탠드다운, 과열 문턱 상향, 3-Sleeve 선제 SGOV 대피)을 내릴 때마다 이곳에 자동 기록됩니다."
+        )
+    else:
+        df_sh = pd.DataFrame(
+            [
+                {
+                    "시각": _fmt_ts(e.get("created_at")),
+                    "계좌": e.get("profile", ""),
+                    "단계": e.get("stage", ""),
+                    "발동 룰": e.get("rule_name", ""),
+                    "종목": e.get("symbol", ""),
+                    "기존 결정 (실제)": e.get("baseline_action", ""),
+                    "미래전략실 (가상)": e.get("war_room_action", ""),
+                    "사후 수익률": f"{e['forward_return_pct']:+.2f}%" if e.get("forward_return_pct") is not None else "대기",
+                    "판정": e.get("value_add_label") or "7일 대기",
+                    "사유": e.get("reason", ""),
+                }
+                for e in shadow_events
+            ]
+        )
+        st.dataframe(df_sh, width="stretch", hide_index=True)

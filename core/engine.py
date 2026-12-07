@@ -722,11 +722,42 @@ class TradingEngine:
                 is_uptrend = bool(tech_signal.get("is_uptrend", False))
             except Exception:
                 logger.exception(f"'{symbol}' 일봉 조회 실패 - ATR 없이 고정값으로 청산 평가")
+            from core.war_room.policy import load_active_war_room_policy, log_war_room_shadow_event
+
+            prof_type = "isa_accumulation" if is_accumulation else "kr_swing"
+            wr_policy_exit = await load_active_war_room_policy(profile_type=prof_type)
+            eff_uptrend_sell_ratio = (
+                wr_policy_exit.uptrend_sell_ratio_kr
+                if (wr_policy_exit.is_active_mode3 and not wr_policy_exit.is_stale)
+                else 0.5
+            )
             exit_decision = exit_guard.evaluate_exit(
                 avg_price, peak_price, price, atr_pct,
                 is_uptrend=is_uptrend, accumulation_mode=is_accumulation,
                 has_target_weight=(target_weight > 0),
+                uptrend_sell_ratio=eff_uptrend_sell_ratio,
             )
+            if (
+                exit_decision is not None
+                and exit_decision.reason == "TRAILING_TAKE_PROFIT"
+                and wr_policy_exit.is_shadow
+                and not wr_policy_exit.is_stale
+                and abs(wr_policy_exit.uptrend_sell_ratio_kr - exit_decision.sell_ratio) >= 0.05
+            ):
+                await log_war_room_shadow_event(
+                    profile=settings.PROFILE_NAME,
+                    integration_mode="shadow",
+                    stage="MODE3_EXIT",
+                    rule_name="HYPE_EXIT_RATIO_BOOST",
+                    symbol=symbol,
+                    market="KR",
+                    baseline_action=f"분할익절 {exit_decision.sell_ratio:.0%}",
+                    war_room_action=f"분할익절 {wr_policy_exit.uptrend_sell_ratio_kr:.0%}",
+                    ref_price=price,
+                    defcon_level=wr_policy_exit.defcon_level,
+                    regime=wr_policy_exit.current_regime,
+                    reason=f"여론/국면({wr_policy_exit.hype_divergence_label}, DEFCON {wr_policy_exit.defcon_level}) 익절 비율 상향",
+                )
             context["exit_check"] = {
                 "avg_price": avg_price, "peak_price": peak_price, "atr_pct": atr_pct,
                 "is_uptrend": is_uptrend,
@@ -807,7 +838,31 @@ class TradingEngine:
         is_defensive = market_regime.is_defensive_asset(symbol, sym_name)
 
         is_accumulation = (settings.PROFILE_NAME == "isa" or getattr(settings, "ACCUMULATION_MODE", False))
-        action = await signal_engine.decide(
+
+        # [모드 3] 미래전략실 실시간 밸브 (선동 역발상 · 쇼크 Veto · 폭풍 전야 스탠드다운 · 섀도 감사)
+        from core.war_room.policy import load_active_war_room_policy, log_war_room_shadow_event
+
+        prof_type = "isa_accumulation" if is_accumulation else "kr_swing"
+        wr_policy = await load_active_war_room_policy(profile_type=prof_type)
+        wr_vetoed, wr_veto_rule, wr_veto_reason = wr_policy.is_symbol_buy_vetoed(
+            symbol, sym_name, is_defensive=is_defensive, is_accumulation=is_accumulation
+        )
+        wr_days_override = (
+            max(1, int(round(settings.ONBOARDING_DAYS * wr_policy.onboarding_days_mult)))
+            if (not wr_policy.is_stale and wr_policy.onboarding_days_mult != 1.0)
+            else None
+        )
+        context["war_room_policy"] = {
+            "mode": wr_policy.integration_mode,
+            "stale": wr_policy.is_stale,
+            "defcon": wr_policy.defcon_level,
+            "regime": wr_policy.current_regime,
+            "hype_div": wr_policy.hype_divergence_label,
+            "buy_veto": wr_vetoed,
+            "veto_rule": wr_veto_rule,
+        }
+
+        common_decide_kwargs = dict(
             symbol=symbol,
             current_weight=current_weight,
             target_weight=target_weight,
@@ -829,6 +884,51 @@ class TradingEngine:
             accumulation_mode=is_accumulation,
             avg_price=avg_price,
         )
+
+        if wr_policy.is_active_mode3 and not wr_policy.is_stale:
+            action = await signal_engine.decide(
+                **common_decide_kwargs,
+                swing_signal_threshold=wr_policy.swing_buy_threshold,
+                buy_size_mult=wr_policy.buy_size_mult,
+                onboarding_budget_mult=wr_policy.onboarding_budget_mult,
+                onboarding_days_override=wr_days_override,
+                war_room_buy_veto=wr_vetoed,
+            )
+        else:
+            action = await signal_engine.decide(**common_decide_kwargs)
+            # Shadow 모드: 실주문은 baseline 그대로 유지하고, 모드 3 적용 시 달라졌을 가상 결정만 원장에 기록
+            if wr_policy.is_shadow and not wr_policy.is_stale:
+                shadow_action = await signal_engine.decide(
+                    **common_decide_kwargs,
+                    swing_signal_threshold=wr_policy.swing_buy_threshold,
+                    buy_size_mult=wr_policy.buy_size_mult,
+                    onboarding_budget_mult=wr_policy.onboarding_budget_mult,
+                    onboarding_days_override=wr_days_override,
+                    war_room_buy_veto=wr_vetoed,
+                )
+                base_desc = f"{action.side.upper()} {int(action.qty)}주 ({action.reason})" if action else "NO_OP"
+                sh_desc = f"{shadow_action.side.upper()} {int(shadow_action.qty)}주 ({shadow_action.reason})" if shadow_action else "NO_OP(차단)"
+                if base_desc != sh_desc:
+                    rule_tag = (
+                        wr_veto_rule if (action and action.side == "buy" and shadow_action is None and wr_vetoed)
+                        else "FALSE_PANIC_ACCEL" if (wr_policy.hype_divergence_label == "FALSE_PANIC" and shadow_action and action and shadow_action.qty > action.qty)
+                        else "HYPE_THRESHOLD_OR_SIZE"
+                    )
+                    reason_txt = wr_veto_reason or f"DEFCON {wr_policy.defcon_level} / {wr_policy.hype_divergence_label} (문턱 {wr_policy.swing_buy_threshold:.2f}, 배수 {wr_policy.buy_size_mult:.2f})"
+                    await log_war_room_shadow_event(
+                        profile=settings.PROFILE_NAME,
+                        integration_mode="shadow",
+                        stage="MODE3_SIGNAL",
+                        rule_name=rule_tag,
+                        symbol=symbol,
+                        market="KR",
+                        baseline_action=base_desc,
+                        war_room_action=sh_desc,
+                        ref_price=price,
+                        defcon_level=wr_policy.defcon_level,
+                        regime=wr_policy.current_regime,
+                        reason=reason_txt,
+                    )
 
         if action is None:
             await self._log_no_op(
@@ -1331,7 +1431,13 @@ class TradingEngine:
             if (use_3sleeve and ts_cfg is not None and sym_role == "TACTICAL_HIGH_BETA")
             else settings.REBALANCE_BAND_PCT
         )
-        action = await signal_engine.decide(
+        from core.war_room.policy import load_active_war_room_policy, log_war_room_shadow_event
+
+        wr_us_policy = await load_active_war_room_policy(profile_type="us_3sleeve")
+        wr_us_vetoed, wr_us_rule, wr_us_reason = wr_us_policy.is_symbol_buy_vetoed(
+            symbol, "", is_defensive=is_defensive, is_accumulation=is_accumulation
+        )
+        ovs_decide_kwargs = dict(
             symbol=symbol,
             current_weight=current_weight,
             target_weight=target_weight,
@@ -1352,6 +1458,39 @@ class TradingEngine:
             accumulation_mode=is_accumulation,
             avg_price=eval_avg_price,
         )
+        if wr_us_policy.is_active_mode3 and not wr_us_policy.is_stale:
+            action = await signal_engine.decide(
+                **ovs_decide_kwargs,
+                swing_signal_threshold=wr_us_policy.swing_buy_threshold,
+                buy_size_mult=wr_us_policy.buy_size_mult,
+                war_room_buy_veto=wr_us_vetoed,
+            )
+        else:
+            action = await signal_engine.decide(**ovs_decide_kwargs)
+            if wr_us_policy.is_shadow and not wr_us_policy.is_stale:
+                sh_ovs = await signal_engine.decide(
+                    **ovs_decide_kwargs,
+                    swing_signal_threshold=wr_us_policy.swing_buy_threshold,
+                    buy_size_mult=wr_us_policy.buy_size_mult,
+                    war_room_buy_veto=wr_us_vetoed,
+                )
+                base_d = f"{action.side.upper()} {int(action.qty)}주 ({action.reason})" if action else "NO_OP"
+                sh_d = f"{sh_ovs.side.upper()} {int(sh_ovs.qty)}주 ({sh_ovs.reason})" if sh_ovs else "NO_OP(차단)"
+                if base_d != sh_d:
+                    await log_war_room_shadow_event(
+                        profile=settings.PROFILE_NAME,
+                        integration_mode="shadow",
+                        stage="MODE3_SIGNAL",
+                        rule_name=wr_us_rule or "HYPE_THRESHOLD_OR_SIZE",
+                        symbol=symbol,
+                        market="US",
+                        baseline_action=base_d,
+                        war_room_action=sh_d,
+                        ref_price=eval_price,
+                        defcon_level=wr_us_policy.defcon_level,
+                        regime=wr_us_policy.current_regime,
+                        reason=wr_us_reason or f"DEFCON {wr_us_policy.defcon_level} 해외장 진입 필터",
+                    )
 
 
         if action is None:

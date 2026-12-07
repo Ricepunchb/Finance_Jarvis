@@ -136,6 +136,9 @@ async def _onboarding_action(
     current_position_value: float, total_equity: float, risk: RiskManager,
     accumulation_mode: bool = False, is_downtrend: bool = False,
     news_veto: bool = False, risk_off_block: bool = False,
+    onboarding_budget_mult: float = 1.0,
+    onboarding_days_override: Optional[int] = None,
+    war_room_buy_veto: bool = False,
 ) -> Optional[Action]:
     """분할 온보딩 매수. 스윙 시그널 문턱(0.5)은 "언제 비중을 키우느냐"를 정하는 용도라, 신규
     편입/저비중 종목이 목표비중까지 가는 경로가 없었다. 퀀트의 통상 방식대로 목표비중과의 갭을
@@ -143,7 +146,7 @@ async def _onboarding_action(
     시그널은 진입 여부가 아니라 "명백한 하락 신호일 때만 보류"하는 최소 필터로만 쓴다."""
     if not settings.ONBOARDING_ENABLED or symbol is None or target_weight <= 0:
         return None
-    if news_veto or risk_off_block:
+    if news_veto or risk_off_block or war_room_buy_veto:
         return None
     # 아직 1주도 보유하지 않은 신규 편입 종목은 target_weight <= band(예: 5% vs ±5%)라도 온보딩을 시작한다.
     if drift.required_direction != "BUY" and not (current_position_value <= 0 and target_weight > 0):
@@ -163,7 +166,8 @@ async def _onboarding_action(
             return None
 
     gap_value = (target_weight - drift.current_weight) * total_equity
-    daily_budget = target_weight * total_equity / max(1, settings.ONBOARDING_DAYS)
+    eff_days = max(1, int(onboarding_days_override or settings.ONBOARDING_DAYS))
+    daily_budget = (target_weight * total_equity / eff_days) * max(0.1, float(onboarding_budget_mult))
     already_today = await risk.onboarding_notional_today(symbol)
     remaining_today = daily_budget - already_today
     trade_value = min(gap_value, remaining_today)
@@ -206,6 +210,11 @@ async def decide(
     winddown_liquidating: bool = False,
     accumulation_mode: Optional[bool] = None,
     avg_price: float = 0.0,
+    swing_signal_threshold: float = SWING_SIGNAL_THRESHOLD,
+    buy_size_mult: float = 1.0,
+    onboarding_budget_mult: float = 1.0,
+    onboarding_days_override: Optional[int] = None,
+    war_room_buy_veto: bool = False,
 ) -> Optional[Action]:
     if price <= 0 or total_equity <= 0:
         return None
@@ -280,23 +289,31 @@ async def decide(
                 current_position_value=current_position_value, total_equity=total_equity, risk=risk,
                 accumulation_mode=is_accumulation, is_downtrend=is_downtrend,
                 news_veto=news_veto, risk_off_block=risk_off_block,
+                onboarding_budget_mult=onboarding_budget_mult,
+                onboarding_days_override=onboarding_days_override,
+                war_room_buy_veto=war_room_buy_veto,
             )
 
-        if combined["direction"] == "HOLD" or combined["strength"] < SWING_SIGNAL_THRESHOLD:
+        eff_threshold = float(swing_signal_threshold) if combined["direction"] == "BUY" else SWING_SIGNAL_THRESHOLD
+        if combined["direction"] == "HOLD" or combined["strength"] < eff_threshold:
             return await _onboarding_action(
                 symbol=symbol, combined=combined, drift=drift, target_weight=target_weight, price=price,
                 current_position_value=current_position_value, total_equity=total_equity, risk=risk,
                 accumulation_mode=is_accumulation, is_downtrend=is_downtrend,
                 news_veto=news_veto, risk_off_block=risk_off_block,
+                onboarding_budget_mult=onboarding_budget_mult,
+                onboarding_days_override=onboarding_days_override,
+                war_room_buy_veto=war_room_buy_veto,
             )
         side = combined["direction"].lower()
         if side == "buy":
-            if news_veto or risk_off_block:
+            if news_veto or risk_off_block or war_room_buy_veto:
                 return None
             if not is_accumulation and is_downtrend and settings.REQUIRE_SMA20_FOR_BUY:
                 return None
         trade_value = combined["strength"] * SWING_TRADE_MAX_EQUITY_FRACTION * total_equity
         if side == "buy":
+            trade_value *= max(0.0, float(buy_size_mult))
             # 백테스트(core/backtest/engine.py)와 동일하게 스윙 매수 상한은 target_weight + band까지만 허용.
             # 강제 축소선(ceiling_weight = target + band + buffer)까지 매수하면 직후 소폭 상승 시
             # band_ceiling_forced_trim -> 30분 뒤 swing_signal 재매수 핑퐁이 반복되는 결함을 원천 차단한다.

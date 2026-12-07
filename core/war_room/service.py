@@ -30,7 +30,11 @@ from core.war_room.models import (
     ShockEventItem,
 )
 from core.war_room.regime_engine import evaluate_macro_regime
-from core.war_room.scorecard import evaluate_due_forecasts, maybe_record_forecast_snapshots
+from core.war_room.scorecard import (
+    evaluate_due_forecasts,
+    evaluate_due_shadow_events,
+    maybe_record_forecast_snapshots,
+)
 from core.war_room.strategist import enrich_shock_butterfly_effects, generate_strategic_briefing
 
 logger = logging.getLogger(__name__)
@@ -68,8 +72,15 @@ def format_war_room_telegram_briefing(briefing: Dict[str, Any]) -> str:
         for b in butterflies[:3]:
             lines.append(f"- {b}")
 
+    mode_code = str(briefing.get("integration_mode") or "advisory").lower()
+    mode_footer = {
+        "advisory": "※ 모드 1(순수 자문·브리핑 전용) — 자동매매 파라미터 미개입",
+        "shadow": "※ Shadow 검증 모드(모드 2·3 가상 개입 원장 기록 중 · 실주문 미개입)",
+        "context": "※ 모드 2 활성(AI 리밸런싱·발굴 연동 · 실시간 주문 미개입)",
+        "guarded": "※ 모드 2+3 전면 활성(실시간 방어 가드레일 가동 중)",
+    }.get(mode_code, f"※ 연동 모드: {mode_code}")
     lines.append("")
-    lines.append("※ 모드 1(순수 자문·브리핑 전용) — 자동매매 파라미터 미개입")
+    lines.append(mode_footer)
     return "\n".join(lines)[:3900]
 
 
@@ -120,6 +131,7 @@ async def run_macro_cycle(db_path: Optional[str] = None, *, force_earnings: bool
         latest_metrics = await wr_db.get_latest_macro_metrics(conn)
         regime = evaluate_macro_regime(latest_metrics)
         evaluated_forecasts = await evaluate_due_forecasts(conn, regime)
+        evaluated_shadows = await evaluate_due_shadow_events(conn)
         await intel_db.set_daemon_state(conn, "war_room_last_macro_at", str(now))
         await intel_db.set_daemon_state(
             conn, "war_room_last_lineage_json", json.dumps(chain_lineage, ensure_ascii=False)
@@ -134,6 +146,7 @@ async def run_macro_cycle(db_path: Optional[str] = None, *, force_earnings: bool
         "calendar_saved": saved_cal,
         "earnings_refreshed": include_earnings,
         "forecasts_evaluated": evaluated_forecasts,
+        "shadows_evaluated": evaluated_shadows,
         "provider_chains": chain_lineage,
         "regime": regime.to_dict(),
         "_regime_obj": regime,

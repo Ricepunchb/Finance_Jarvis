@@ -330,14 +330,34 @@ class Settings(BaseSettings):
     TELEGRAM_MIN_ALERT_STRENGTH: float = 0.60  # 60% 이상 강한 시그널일 때만 알림 발송 (손절/익절은 예외로 즉시 발송)
 
     # --- 미래전략실 (Strategic War Room) ---
-    # 기본은 모드 1("advisory"): 순수 시황 브리핑·자문 전용 (매매 파라미터 미개입)
-    # 추후 확장 가능 모드: "context"(모드 2: AI 리밸런싱 주입) | "guarded"(모드 3: DEFCON 자동 방어)
+    # 연동 모드:
+    #   "advisory" : 모드 1 (순수 브리핑·자문 전용)
+    #   "shadow"   : 모드 2·3 섀도 검증 (실주문은 기존 그대로 집행하고 가상 개입 결과만 원장에 기록)
+    #   "context"  : 모드 2 활성 (AI 리밸런싱 컨텍스트·노출상한·발굴 보정·국면전환 트리거)
+    #   "guarded"  : 모드 2 + 모드 3 전면 활성 (실시간 매매 밸브·3-Sleeve 선제 SGOV·쇼크 Veto·이벤트 스탠드다운)
     WAR_ROOM_ENABLED: bool = True
-    WAR_ROOM_INTEGRATION_MODE: str = "advisory"
+    WAR_ROOM_INTEGRATION_MODE: str = "shadow"
     WAR_ROOM_MACRO_INTERVAL_SEC: int = 21600       # 6시간 주기 거시·시장 스트레스 갱신
     WAR_ROOM_EVENT_INTERVAL_SEC: int = 3600        # 1시간 주기 글로벌 7대 쇼크·유튜브 스캔
     WAR_ROOM_LLM_MIN_INTERVAL_SEC: int = 43200     # 국면/DEFCON 변동 없을 때 LLM 브리핑 최소 재호출 간격 (12시간)
     WAR_ROOM_TELEGRAM_ENABLED: bool = True         # DEFCON 격상 및 정례 브리핑 텔레그램 발송
+    # 모드 2·3 정량 정책 파라미터 (3년 2023~2026 IS/OOS 백테스트 최적화 확정값)
+    WAR_ROOM_STALE_MAX_HOURS: float = 48.0         # 브리핑이 이 시간 이상 미갱신이면 중립 폴백
+    WAR_ROOM_SHOCK_VETO_HOURS: float = 48.0        # 구조적 쇼크 발생 후 피해 종목 신규 매수 Veto 유지 시간
+    WAR_ROOM_PRE_EVENT_STANDDOWN_HOURS: float = 12.0  # FOMC·CPI·고용 등 HIGH 이벤트 직전 신규 공격 매수 대기 시간
+    WAR_ROOM_BASE_UPTREND_SELL_RATIO: float = 0.40 # 평시(DEFCON 4~5) 국내 상승추세 분할 익절 (3Y Sharpe 1.64->1.77)
+    WAR_ROOM_STRESS_BUY_THRESHOLD: float = 0.62    # 과열/경계(VIX>=28, DEFCON<=2) 국내 스윙 매수 문턱 상향값
+    WAR_ROOM_STRESS_UPTREND_SELL_RATIO: float = 0.70  # 과열/경계 구간 국내 상승추세 분할 익절 비율 상향 (Sortino 1.88->2.07)
+    WAR_ROOM_STRESS_BUY_SIZE_MULT: float = 0.50    # 과열/경계 구간 국내 스윙 신규 매수 크기 배수
+    WAR_ROOM_FALSE_PANIC_ONBOARDING_MULT: float = 1.4 # 가짜 패닉 구간 적립식(ISA) 분할 온보딩 일일 예산 배수
+    WAR_ROOM_HYPE_ONBOARDING_DAYS_MULT: float = 2.0   # 과열 경보 구간 온보딩 기간 연장 배수
+    WAR_ROOM_US_MACRO_VIX_DEFENSIVE: float = 28.0     # 미국장 3-Sleeve 인컴 선제 SGOV 대피 VIX 기준 (3Y 검증)
+    WAR_ROOM_US_MACRO_HY_OAS_DEFENSIVE: float = 4.5   # 미국장 3-Sleeve 인컴 선제 SGOV 대피 HY OAS 기준 (%p)
+    WAR_ROOM_US_STRESS_INCOME_SCALE: float = 0.50     # 경계(DEFCON 3/VIX>=28) 미국장 인컴 축소 배수 (DEFCON<=2는 0.0 전량 대피)
+    WAR_ROOM_US_STRESS_CORE_SELL_RATIO: float = 0.20  # 경계/과열 구간 미국장 코어 분할 익절 비율 (평시 0.15 -> 0.20)
+    WAR_ROOM_GROSS_CAP_DEFCON3: float = 0.85          # DEFCON 3 공격형 주식 총량 상한 (15% 현금/방어 버퍼)
+    WAR_ROOM_GROSS_CAP_DEFCON2: float = 0.65          # DEFCON 2 공격형 주식 총량 상한 (35% 현금/방어 버퍼)
+    WAR_ROOM_GROSS_CAP_DEFCON1: float = 0.50          # DEFCON 1 공격형 주식 총량 상한 (50% 현금/방어 버퍼)
     # 외부 공식 거시/공시 API 키 (모두 무료 발급 가능; 비어 있으면 yfinance + 무인증 공개 피드로 우선 동작)
     BOK_ECOS_API_KEY: str = ""                     # 한국은행 ECOS OpenAPI (https://ecos.bok.or.kr)
     CUSTOMS_API_KEY: str = ""                      # 공공데이터포털 관세청 수출입무역통계 API (https://www.data.go.kr)

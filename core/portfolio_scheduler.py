@@ -129,6 +129,16 @@ class PortfolioScheduler:
                 )
                 await self._maybe_auto_apply(conn, res)
                 await self._mark_decision(conn)
+                return
+
+            war_room_detail = await self._war_room_shift_trigger_detail(conn)
+            if war_room_detail:
+                logger.info(f"AI 포트폴리오 에이전트: 미래전략실 국면전환 트리거 - {war_room_detail}")
+                res = await portfolio_agent.propose_rebalance(
+                    conn, client=self.client, trigger_type="WAR_ROOM_SHIFT", trigger_detail=war_room_detail,
+                )
+                await self._maybe_auto_apply(conn, res)
+                await self._mark_decision(conn)
         finally:
             await conn.close()
 
@@ -423,4 +433,40 @@ class PortfolioScheduler:
             logger.warning(f"메리츠 포트폴리오 스케줄러 틱 처리 중 예외: {e}")
         finally:
             await conn.close()
+
+    async def _war_room_shift_trigger_detail(self, conn) -> Optional[str]:
+        """[모드 2] 미래전략실 국면 악화 전환 또는 DEFCON<=2 격상 시 리밸런싱 트리거(briefing_id별 1회)."""
+        try:
+            from core.war_room.policy import load_active_war_room_policy, log_war_room_shadow_event
+
+            wr_policy = await load_active_war_room_policy(profile_type="kr_swing")
+            if wr_policy.is_stale or not wr_policy.rebalance_shift_recommended or not wr_policy.briefing_id:
+                return None
+
+            last_bid = await db.get_state(conn, "war_room_last_shift_briefing_id")
+            if last_bid == str(wr_policy.briefing_id):
+                return None
+
+            if wr_policy.is_active_mode2:
+                await db.set_state(conn, "war_room_last_shift_briefing_id", str(wr_policy.briefing_id))
+                return wr_policy.rebalance_shift_reason
+
+            if wr_policy.is_shadow:
+                await db.set_state(conn, "war_room_last_shift_briefing_id", str(wr_policy.briefing_id))
+                await log_war_room_shadow_event(
+                    profile=settings.PROFILE_NAME,
+                    integration_mode="shadow",
+                    stage="MODE2_SHIFT",
+                    rule_name="WAR_ROOM_SHIFT_TRIGGER",
+                    symbol="PORTFOLIO",
+                    market="KR",
+                    baseline_action="정기 주기 대기",
+                    war_room_action="즉시 방어 리밸런싱 기안",
+                    defcon_level=wr_policy.defcon_level,
+                    regime=wr_policy.current_regime,
+                    reason=wr_policy.rebalance_shift_reason,
+                )
+        except Exception:
+            logger.debug("미래전략실 국면전환 트리거 확인 생략", exc_info=True)
+        return None
 

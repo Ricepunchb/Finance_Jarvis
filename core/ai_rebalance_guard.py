@@ -78,6 +78,8 @@ def validate_proposal(
     symbol_prices: Optional[Dict[str, float]] = None,
     held_quantities: Optional[Dict[str, float]] = None,
     max_add_weight_pct: Optional[float] = None,
+    max_non_defensive_equity_pct: Optional[float] = None,
+    defensive_symbols: Optional[set[str]] = None,
 ) -> ValidationResult:
     if not proposed_weights:
         return ValidationResult(False, "제안된 비중이 비어 있음")
@@ -93,6 +95,26 @@ def validate_proposal(
     total = sum(proposed_weights.values())
     if total > 1.02:
         return ValidationResult(False, f"비중 합이 1.0을 초과함 (합={total:.3f})")
+
+    # [모드 2] 미래전략실 DEFCON 연동 공격형(비방어) 주식 총량 상한 가드레일
+    if max_non_defensive_equity_pct is not None and max_non_defensive_equity_pct < 0.999:
+        def_set = {s.upper() for s in (defensive_symbols or set())}
+        non_def_total = sum(
+            w for s, w in proposed_weights.items()
+            if w > 0 and s.upper() not in def_set
+        )
+        # 기존 포트폴리오가 이미 상한을 넘고 있었다면, 최소한 공격형 비중을 더 늘리는 제안만 차단(점진 감축 허용)
+        prev_non_def_total = sum(
+            w for s, w in active_weights.items()
+            if w > 0 and s.upper() not in def_set
+        )
+        effective_cap = max(max_non_defensive_equity_pct, prev_non_def_total) if prev_non_def_total > max_non_defensive_equity_pct else max_non_defensive_equity_pct
+        if non_def_total > effective_cap + 0.02:
+            return ValidationResult(
+                False,
+                f"미래전략실 DEFCON 공격형 주식 총량 상한 초과 "
+                f"(비방어 비중 {non_def_total:.1%} > 상한 {max_non_defensive_equity_pct:.1%})",
+            )
 
     # 비중 0은 "제외(보유하지 않음)"의 정상적인 표현이다 - 종목 수/하한 검사에서는
     # 실제로 보유하려는 종목(비중>0)만 센다.

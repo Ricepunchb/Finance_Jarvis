@@ -193,3 +193,75 @@ def summarize_scorecard(forecasts: List[Dict[str, Any]]) -> Dict[str, Any]:
         "partial_hits": sum(1 for s in scores if 0.4 <= s < 0.99),
         "misses": sum(1 for s in scores if s < 0.4),
     }
+
+
+def _fetch_latest_price_for_shadow_sync(symbol: str, market: str) -> Optional[float]:
+    if not symbol or symbol in ("PORTFOLIO", "SGOV"):
+        return None
+    import yfinance as yf
+
+    candidates = [f"{symbol}.KS", f"{symbol}.KQ"] if market == "KR" and symbol.isdigit() else [symbol]
+    for tk in candidates:
+        try:
+            hist = yf.Ticker(tk).history(period="5d")
+            if hist is not None and not hist.empty:
+                val = float(hist["Close"].dropna().iloc[-1])
+                if val > 0:
+                    return val
+        except Exception:
+            continue
+    return None
+
+
+async def evaluate_due_shadow_events(
+    conn: aiosqlite.Connection, *, now_ts: Optional[float] = None
+) -> int:
+    """평가 기한(7일)이 도래한 Shadow 가상 개입 이벤트의 실제 사후 수익률을 자동 채점한다."""
+    import asyncio
+    import time as _time
+
+    ts_now = now_ts if now_ts is not None else _time.time()
+    cur = await conn.execute(
+        """
+        SELECT * FROM war_room_shadow_log
+        WHERE eval_status = 'PENDING' AND eval_after_ts IS NOT NULL AND eval_after_ts <= ?
+          AND ref_price IS NOT NULL AND ref_price > 0
+        ORDER BY created_at ASC LIMIT 30
+        """,
+        (ts_now,),
+    )
+    rows = [dict(r) for r in await cur.fetchall()]
+    if not rows:
+        return 0
+
+    price_cache: Dict[tuple[str, str], Optional[float]] = {}
+    evaluated = 0
+    for r in rows:
+        sym = str(r.get("symbol") or "").upper()
+        mkt = str(r.get("market") or "KR").upper()
+        key = (sym, mkt)
+        if key not in price_cache:
+            price_cache[key] = await asyncio.to_thread(_fetch_latest_price_for_shadow_sync, sym, mkt)
+        cur_p = price_cache[key]
+        ref_p = float(r["ref_price"])
+        if not cur_p or ref_p <= 0:
+            continue
+
+        fwd_ret = ((cur_p / ref_p) - 1.0) * 100.0
+        rule = str(r.get("rule_name") or "")
+        if "FALSE_PANIC" in rule:
+            label = "ACCEL_HIT" if fwd_ret >= 1.0 else ("OPPORTUNITY_MISS" if fwd_ret <= -2.0 else "NEUTRAL")
+        elif any(k in rule for k in ("VETO", "STANDDOWN", "FREEZE", "THRESHOLD", "EXIT")):
+            # 매수를 막았거나 익절 비율을 높였는데 실제로 주가가 하락 -> 방어 적중!
+            label = "DEFENSE_HIT" if fwd_ret <= -0.5 else ("OPPORTUNITY_MISS" if fwd_ret >= 2.5 else "NEUTRAL")
+        else:
+            label = "NEUTRAL"
+
+        await wr_db.update_shadow_evaluation(
+            conn,
+            int(r["id"]),
+            forward_return_pct=fwd_ret,
+            value_add_label=label,
+        )
+        evaluated += 1
+    return evaluated

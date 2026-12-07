@@ -181,6 +181,32 @@ CREATE TABLE IF NOT EXISTS war_room_forecast_scorecard (
 );
 CREATE INDEX IF NOT EXISTS idx_wr_scorecard_status
     ON war_room_forecast_scorecard(status, evaluate_after_date ASC);
+
+-- 8. 모드 2·3 섀도 검증(Shadow Mode) 감사 원장 (1주일 검증 후 실서비스 승격 판단용)
+CREATE TABLE IF NOT EXISTS war_room_shadow_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at REAL NOT NULL,
+    profile TEXT NOT NULL,                  -- 'isa' | 'real' | 'mock' | 'meritz'
+    integration_mode TEXT NOT NULL,         -- 'shadow' | 'context' | 'guarded'
+    stage TEXT NOT NULL,                    -- 'MODE2_REBALANCE' | 'MODE2_DISCOVERY' | 'MODE2_SHIFT' | 'MODE3_SIGNAL' | 'MODE3_EXIT' | 'MODE3_US_3SLEEVE'
+    rule_name TEXT NOT NULL,
+    symbol TEXT DEFAULT '',
+    market TEXT DEFAULT 'KR',               -- 'KR' | 'US' | 'PORTFOLIO'
+    baseline_action TEXT NOT NULL,
+    war_room_action TEXT NOT NULL,
+    ref_price REAL,
+    defcon_level INTEGER,
+    regime TEXT DEFAULT '',
+    reason TEXT DEFAULT '',
+    eval_status TEXT NOT NULL DEFAULT 'PENDING', -- 'PENDING' | 'EVALUATED'
+    eval_after_ts REAL,
+    forward_return_pct REAL,
+    value_add_label TEXT DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_wr_shadow_created
+    ON war_room_shadow_log(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_wr_shadow_profile_rule
+    ON war_room_shadow_log(profile, rule_name, symbol, created_at DESC);
 """
 
 # 확정된 유튜브 모니터링 기본 프리셋 (Bloomberg, CNBC, 한국경제TV, 매일경제TV + 연준 공식)
@@ -847,5 +873,101 @@ async def update_forecast_evaluation(
             postmortem_note,
             forecast_id,
         ),
+    )
+    await conn.commit()
+
+
+# --- Shadow Audit Log CRUD ---
+
+async def record_shadow_event(
+    conn: aiosqlite.Connection,
+    entry: Dict[str, Any],
+    *,
+    dedupe_window_sec: float = 1800.0,
+) -> Optional[int]:
+    """모드 2·3 섀도 가상 개입(또는 활성 개입) 이력을 기록한다 (동일 프로필·룰·종목 30분 내 중복 억제)."""
+    now = float(entry.get("created_at") or time.time())
+    profile = str(entry.get("profile") or "default")
+    rule_name = str(entry.get("rule_name") or "UNKNOWN")
+    symbol = str(entry.get("symbol") or "").upper()
+
+    cur = await conn.execute(
+        """
+        SELECT id FROM war_room_shadow_log
+        WHERE profile = ? AND rule_name = ? AND symbol = ? AND created_at >= ?
+        ORDER BY created_at DESC LIMIT 1
+        """,
+        (profile, rule_name, symbol, now - dedupe_window_sec),
+    )
+    if await cur.fetchone():
+        return None
+
+    eval_after = float(entry.get("eval_after_ts") or (now + 7 * 86400))
+    cur = await conn.execute(
+        """
+        INSERT INTO war_room_shadow_log (
+            created_at, profile, integration_mode, stage, rule_name, symbol, market,
+            baseline_action, war_room_action, ref_price, defcon_level, regime, reason,
+            eval_status, eval_after_ts
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?)
+        """,
+        (
+            now,
+            profile,
+            str(entry.get("integration_mode") or "shadow"),
+            str(entry.get("stage") or "MODE3_SIGNAL"),
+            rule_name,
+            symbol,
+            str(entry.get("market") or "KR"),
+            str(entry.get("baseline_action") or ""),
+            str(entry.get("war_room_action") or ""),
+            entry.get("ref_price"),
+            entry.get("defcon_level"),
+            str(entry.get("regime") or ""),
+            str(entry.get("reason") or ""),
+            eval_after,
+        ),
+    )
+    await conn.commit()
+    return int(cur.lastrowid or 0)
+
+
+async def list_shadow_events(
+    conn: aiosqlite.Connection,
+    *,
+    profile: Optional[str] = None,
+    limit: int = 100,
+    lookback_days: int = 14,
+) -> List[Dict[str, Any]]:
+    cutoff = time.time() - lookback_days * 86400
+    params: List[Any] = [cutoff]
+    where = "WHERE created_at >= ?"
+    if profile and profile != "ALL":
+        where += " AND profile = ?"
+        params.append(profile)
+    params.append(limit)
+    cur = await conn.execute(
+        f"SELECT * FROM war_room_shadow_log {where} ORDER BY created_at DESC LIMIT ?",
+        params,
+    )
+    return [dict(r) for r in await cur.fetchall()]
+
+
+async def update_shadow_evaluation(
+    conn: aiosqlite.Connection,
+    event_id: int,
+    *,
+    forward_return_pct: float,
+    value_add_label: str,
+) -> None:
+    await conn.execute(
+        """
+        UPDATE war_room_shadow_log
+        SET eval_status = 'EVALUATED',
+            forward_return_pct = ?,
+            value_add_label = ?
+        WHERE id = ?
+        """,
+        (round(float(forward_return_pct), 2), value_add_label, event_id),
     )
     await conn.commit()
