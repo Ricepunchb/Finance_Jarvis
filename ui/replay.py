@@ -165,7 +165,7 @@ def render(symbols: List[str], data_start: Optional[str], names: Dict[str, str])
         st.warning("이 구간의 가격 데이터가 없습니다. (30분봉은 엔진이 돈 날만 캐시에 있습니다. 일봉은 오버뷰의 '데이터 새로고침'으로 받을 수 있습니다.)")
         return
     if prices.get("status") in ("failed", "stale", "fallback_intraday"):
-        st.caption("⚠️ KIS 일봉 조회에 실패해 30분봉 캐시 또는 기존 캐시로 대체했습니다. 엔진이 돌지 않은 날은 비어 있을 수 있습니다.")
+        st.caption("KIS 일봉 조회에 실패해 30분봉 캐시 또는 기존 캐시로 대체했습니다. 엔진이 돌지 않은 날은 비어 있을 수 있습니다.")
 
     fig, skipped = _price_chart(prices, decisions, show_failed, show_noop)
     st.plotly_chart(fig, width="stretch")
@@ -179,7 +179,7 @@ def render(symbols: List[str], data_start: Optional[str], names: Dict[str, str])
         return
     rows = list(reversed(rows))
     table = pd.DataFrame([{
-        "시각": fmt_kst(d["ts"], "%m-%d %H:%M"), "액션": {"BUY": "🟢 BUY", "SELL": "🔴 SELL", "NO_OP": "⚪ 관망"}.get(d["action"], d["action"]),
+        "시각": fmt_kst(d["ts"], "%m-%d %H:%M"), "액션": {"BUY": "BUY", "SELL": "SELL", "NO_OP": "관망"}.get(d["action"], d["action"]),
         "상태": STATUS_LABELS.get(d.get("intent_status") or "", MARKER_LABELS.get(d["marker"], "")),
         "수량": d.get("qty"), "가격": d.get("price"), "현재비중": (d.get("current_weight") or 0) * 100,
         "목표비중": (d.get("target_weight") or 0) * 100, "기술": d.get("tech_signal") or "-",
@@ -194,7 +194,7 @@ def render(symbols: List[str], data_start: Optional[str], names: Dict[str, str])
     )
     picked = event.selection.rows if event and event.selection else []
     if not picked:
-        st.caption("👆 표에서 행을 선택하세요.")
+        st.caption("표에서 행을 선택하세요.")
         return
     detail = cached_get(f"/analytics/decisions/{rows[picked[0]]['id']}", ttl=300)
     if detail is None:

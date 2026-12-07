@@ -8,16 +8,20 @@ from core.config import settings
 
 is_master = (st.config.get_option("server.port") == 8500)
 is_meritz = getattr(settings, "BROKER", "kis").lower() == "meritz"
+is_kis_overseas = (not is_meritz) and (not bool(getattr(settings, "DOMESTIC_ONLY", True)))
 
 auto_trading_title = "메리츠 해외 자동매매" if is_meritz else "KIS 자동매매"
-auto_trading_icon = "🇺🇸" if is_meritz else "🤖"
+insights_title = "글로벌 인사이트" if is_meritz else "AI 인사이트"
 
 pages = [
-    st.Page("pages/0_계좌_마스터.py", title="계좌 마스터 허브", icon="🏢", default=is_master),
-    st.Page("dashboard.py", title="매매 복기·분석", icon="📈", default=not is_master),
-    st.Page("pages/1_KIS_자동매매.py", title=auto_trading_title, icon=auto_trading_icon),
-    st.Page("pages/2_인사이트.py", title="AI 인사이트", icon="💡"),
-    st.Page("pages/3_미국장_모니터링.py", title="미국장 시그널 룸", icon="📡"),
-    st.Page("pages/4_미래전략실.py", title="미래전략실", icon="🏛️"),
+    st.Page("pages/0_계좌_마스터.py", title="계좌 마스터 허브", default=is_master),
+    st.Page("dashboard.py", title="계좌 성과·복기", default=not is_master),
+    st.Page("pages/1_KIS_자동매매.py", title=auto_trading_title),
+    st.Page("pages/2_인사이트.py", title=insights_title),
+    st.Page("pages/5_전략_백테스트.py", title="전략 백테스트"),
+    st.Page("pages/4_미래전략실.py", title="미래전략실"),
 ]
+if is_kis_overseas:
+    pages.insert(4, st.Page("pages/3_미국장_모니터링.py", title="미국장 시그널 룸"))
+
 st.navigation(pages).run()

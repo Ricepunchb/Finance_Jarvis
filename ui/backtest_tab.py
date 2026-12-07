@@ -13,24 +13,22 @@ import plotly.graph_objects as go
 import requests
 import streamlit as st
 
+from core.config import settings
 from ui.common import API_BASE, fmt_krw, symbol_label
 
 
 def render(names: Optional[Dict[str, str]] = None) -> None:
-    st.subheader("🧪 Finance Jarvis 전략 백테스팅")
     st.caption(
-        "Finance Jarvis의 실제 매매 엔진(손절 -7%, ATR 트레일링 익절, RSI/MACD/BBands 스윙 시그널, "
-        "밴드 상한 강제축소, 온보딩 분할매수)을 과거 일봉에 시뮬레이션하고, "
-        "동기간 **S&P 500 ETF(360750 TIGER 미국S&P500)** 베이스라인과 1:1 비교 검증합니다."
+        "Finance Jarvis의 실제 매매 엔진(손절, ATR 트레일링 익절, 스윙 시그널 / 미국장 3-Sleeve, "
+        "밴드 상한 강제축소, 온보딩 분할매수)을 과거 일봉에 시뮬레이션하고 "
+        "동기간 벤치마크와 1:1 비교 검증합니다."
     )
 
     # 1. 제어 파라미터 입력 영역
-    with st.expander("⚙️ 백테스트 파라미터 설정", expanded=True):
+    with st.expander("백테스트 파라미터 설정", expanded=True):
         col_sym, col_bench = st.columns([3, 2])
         with col_sym:
-            from core.profile_manager import get_active_profile
-            active_prof = get_active_profile().lower()
-            is_meritz = (active_prof == "meritz")
+            is_meritz = getattr(settings, "BROKER", "kis").lower() == "meritz"
             default_symbols = "NVDA,TSLW,SCHD,VOO,SGOV,PLTW,GLD,GOOG" if is_meritz else "005930,000660"
             symbols_input = st.text_input(
                 "테스트 대상 종목코드 (쉼표 구분)",
@@ -137,7 +135,7 @@ def render(names: Optional[Dict[str, str]] = None) -> None:
                 help="단기 급락 중인 종목의 칼날잡기를 차단합니다.",
             )
 
-        run_btn = st.button("🚀 백테스트 실행", type="primary", width="stretch")
+        run_btn = st.button("백테스트 실행", type="primary", width="stretch")
 
     if run_btn:
         symbols_list = [s.strip() for s in symbols_input.split(",") if s.strip()]
@@ -186,7 +184,7 @@ def render(names: Optional[Dict[str, str]] = None) -> None:
 
     res = st.session_state.get("_backtest_last_result")
     if not res:
-        st.info("상단에서 종목과 기간을 선택하고 [🚀 백테스트 실행] 버튼을 눌러주세요.")
+        st.info("상단에서 종목과 기간을 선택하고 [백테스트 실행] 버튼을 눌러주세요.")
         return
 
     metrics = res.get("metrics", {})
@@ -198,7 +196,7 @@ def render(names: Optional[Dict[str, str]] = None) -> None:
     trade_list = res.get("trades", [])
 
     # 2. 핵심 KPI 메트릭 카드
-    st.markdown("### 📊 성과 및 벤치마크(S&P 500 ETF) 비교 요약")
+    st.markdown("### 성과 및 벤치마크 비교 요약")
     
     kpi_col1, kpi_col2, kpi_col3, kpi_col4 = st.columns(4)
     strat_ret = strat.get("total_return_pct", 0.0)
@@ -255,7 +253,7 @@ def render(names: Optional[Dict[str, str]] = None) -> None:
     st.markdown(
         f"""
         <div style="background: rgba(127,127,127,0.08); border-radius: 10px; padding: 12px 18px; margin: 15px 0;">
-            <b>🛡️ 안전장치 및 비용 통계:</b>
+            <b>안전장치 및 비용 통계:</b>
             손절(-7% Stop Loss) 발동: <b>{trades.get('stop_loss_count', 0)}회</b> · 
             ATR 트레일링 익절 발동: <b>{trades.get('trailing_stop_count', 0)}회</b> · 
             총 체결: <b>{trades.get('total_trades', 0)}건</b> (매수 {trades.get('buy_trades', 0)} / 매도 {trades.get('sell_trades', 0)}) · 
@@ -270,7 +268,7 @@ def render(names: Optional[Dict[str, str]] = None) -> None:
     if chart_data:
         cdf = pd.DataFrame(chart_data)
         
-        st.markdown("#### 📈 자산 성장 곡선: Jarvis 전략 vs S&P 500 ETF")
+        st.markdown("#### 자산 성장 곡선: Jarvis 전략 vs 벤치마크")
         fig_equity = go.Figure()
         fig_equity.add_trace(
             go.Scatter(
@@ -306,7 +304,7 @@ def render(names: Optional[Dict[str, str]] = None) -> None:
         )
         st.plotly_chart(fig_equity, width="stretch")
 
-        st.markdown("#### 🌊 언더워터 낙폭 차트 (Drawdown %)")
+        st.markdown("#### 언더워터 낙폭 차트 (Drawdown %)")
         fig_dd = go.Figure()
         fig_dd.add_trace(
             go.Scatter(
@@ -337,11 +335,11 @@ def render(names: Optional[Dict[str, str]] = None) -> None:
         st.plotly_chart(fig_dd, width="stretch")
 
     # 4. 상세 매매 일지
-    st.markdown("#### 📜 시뮬레이션 매매 일지")
+    st.markdown("#### 시뮬레이션 매매 일지")
     if trade_list:
         tdf = pd.DataFrame(trade_list)
         tdf["종목"] = tdf["symbol"].apply(lambda s: symbol_label(s, names))
-        tdf["구분"] = tdf["side"].apply(lambda s: "🟢 매수" if s == "BUY" else "🔴 매도")
+        tdf["구분"] = tdf["side"].apply(lambda s: "매수" if s == "BUY" else "매도")
         tdf["체결가"] = tdf["price"].apply(lambda p: f"{p:,.0f}원")
         tdf["수량"] = tdf["qty"].apply(lambda q: f"{q:,}주")
         tdf["체결금액"] = tdf["notional"].apply(lambda n: f"{n:,.0f}원")

@@ -65,7 +65,7 @@ def _chart_by_symbol(by_symbol: List[Dict[str, Any]], names: Dict[str, str]) -> 
 
 
 def render(names: Dict[str, str]) -> None:
-    st.markdown("### 💰 배당 및 ETF 분배금 관리")
+    st.markdown("### 배당 및 ETF 분배금 관리")
     st.caption("주식 배당금 및 ETF 분배금을 기록하고 계좌의 총수익(Total Return)에 반영합니다.")
 
     # 1. 요약 데이터 조회
@@ -92,11 +92,11 @@ def render(names: Dict[str, str]) -> None:
     st.divider()
 
     # 3. 배당금 등록 / 연동 도구
-    with st.expander("➕ 배당금 등록 및 KIS 계좌 연동 도구", expanded=False):
+    with st.expander("배당금 등록 및 KIS 계좌 연동 도구", expanded=False):
         t1, t2, t3 = st.tabs(["직접 등록", "KIS 계좌 동기화", "CSV 일괄 업로드"])
 
         with t1:
-            st.markdown("##### ✍️ 배당·분배금 직접 입력")
+            st.markdown("##### 배당·분배금 직접 입력")
             with st.form("manual_div_form", clear_on_submit=True):
                 c1, c2, c3 = st.columns(3)
                 f_sym = c1.text_input("종목코드 *", placeholder="예: 005930").strip()
@@ -149,7 +149,7 @@ def render(names: Dict[str, str]) -> None:
                             st.rerun()
 
         with t2:
-            st.markdown("##### 🔄 KIS OpenAPI 계좌 권리조회 동기화")
+            st.markdown("##### KIS OpenAPI 계좌 권리조회 동기화")
             st.caption("한국투자증권 API(CTRGA011R)를 통해 계좌에 입금된 배당 및 ETF 분배금 내역을 자동 수집합니다.")
             sc1, sc2, sc3 = st.columns([2, 2, 1])
             def_start = f"{int(today_kst()[:4])-1}-01-01"
@@ -167,7 +167,7 @@ def render(names: Dict[str, str]) -> None:
                         st.error("동기화에 실패했습니다. 백엔드 API 서버 상태 및 계좌 연동을 확인하세요 (모의투자는 권리조회를 지원하지 않을 수 있습니다).")
 
         with t3:
-            st.markdown("##### 📁 CSV 파일 일괄 등록")
+            st.markdown("##### CSV 파일 일괄 등록")
             st.caption("증권사 HTS/MTS에서 다운로드한 배당 내역 CSV를 업로드하여 일괄 등록합니다.")
             st.markdown("""
             **필수 헤더 예시**: `symbol, payment_date, net_amount`  
@@ -192,7 +192,7 @@ def render(names: Dict[str, str]) -> None:
                     st.error(f"CSV 파싱 오류: {e}")
 
     # 4. 전체 배당 내역 테이블
-    st.markdown("#### 📋 전체 배당 및 분배금 내역")
+    st.markdown("#### 전체 배당 및 분배금 내역")
     div_list = api_get("/dividends", timeout=10) or []
     if not div_list:
         st.info("등록된 배당·분배금 내역이 없습니다. 위 등록 도구로 추가해보세요.")
@@ -229,7 +229,7 @@ def render(names: Dict[str, str]) -> None:
     )
 
     # 개별 삭제 옵션
-    with st.expander("🗑️ 배당 내역 삭제"):
+    with st.expander("배당 내역 삭제"):
         del_c1, del_c2 = st.columns([3, 1])
         del_id = del_c1.selectbox("삭제할 배당 내역 선택 (ID / 종목 / 지급일)", div_list, format_func=lambda x: f"ID {x['id']} - {x['symbol']} ({x['payment_date']}) 실수령 {x.get('net_amount_krw') or x.get('net_amount'):,.0f}원")
         if del_c2.button("삭제 실행", type="primary", width="stretch"):

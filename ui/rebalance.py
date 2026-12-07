@@ -11,8 +11,8 @@ from ui import theme
 from ui.common import KST, cached_get, clear_cache, fmt_kst, fmt_pct, symbol_label
 
 STATUS_BADGE = {
-    "APPROVED": "🟢 승인", "AUTO_APPLIED": "🟢 자동적용", "PROPOSED": "🟡 제안(대기)", "REJECTED": "🔴 거부",
-    "BLOCKED": "⛔ 차단", "FAILED": "⚠️ 실패", "SKIPPED": "⚪ 건너뜀", "RUNNING": "⏳ 실행중",
+    "APPROVED": "승인", "AUTO_APPLIED": "자동적용", "PROPOSED": "제안(대기)", "REJECTED": "거부",
+    "BLOCKED": "차단", "FAILED": "실패", "SKIPPED": "건너뜀", "RUNNING": "실행중",
 }
 TRIGGER_LABEL = {"MANUAL": "수동", "SCHEDULED": "정기", "DISCOVERY": "발굴", "DRIFT": "드리프트", "NEWS_EVENT": "뉴스", "ROLLBACK": "롤백"}
 MAX_STACK = 8  # 카테고리 슬롯 상한. 넘으면 나머지는 '기타'
@@ -141,7 +141,7 @@ def render(names: Dict[str, str]) -> None:
     if not with_returns:
         st.caption("승인 시점의 종가부터 최신 종가까지, 이전 포트폴리오와 제안 포트폴리오의 비중가중 수익률을 비교합니다. "
                    "KIS 일봉을 새로 조회하므로 시간이 걸릴 수 있습니다.")
-        if st.button("📈 제안 이후 수익률 계산", key="rb_calc"):
+        if st.button("제안 이후 수익률 계산", key="rb_calc"):
             st.session_state[returns_key] = True
             clear_cache()
             st.rerun()

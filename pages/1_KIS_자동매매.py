@@ -23,9 +23,8 @@ KST = timezone(timedelta(hours=9))
 
 is_meritz = getattr(settings, "BROKER", "kis").lower() == "meritz"
 page_title = "메리츠 해외 자동매매" if is_meritz else "KIS 자동매매"
-page_icon = "🇺🇸" if is_meritz else "🤖"
 
-st.set_page_config(layout="wide", page_title=page_title, page_icon=page_icon)
+st.set_page_config(layout="wide", page_title=page_title)
 
 # --- 스타일 -------------------------------------------------------------
 st.markdown(
@@ -148,12 +147,12 @@ def parse_sentiment(raw: str | None):
 
 # --- 사이드바 -------------------------------------------------------------
 with st.sidebar:
-    st.title("🇺🇸 Finance Jarvis" if is_meritz else "🤖 Finance Jarvis")
+    st.title("Finance Jarvis")
     st.caption("메리츠 해외 자동매매 관제탑" if is_meritz else "KIS 자동매매 제어판")
     st.divider()
     auto_refresh = st.toggle("자동 새로고침", value=False, key="main_auto_refresh")
     refresh_sec = st.slider("주기(초)", 5, 60, 15, disabled=not auto_refresh, key="main_refresh_sec")
-    if st.button("🔄 지금 새로고침", width='stretch', key="main_btn_refresh"):
+    if st.button("지금 새로고침", width='stretch', key="main_btn_refresh"):
         st.rerun()
 
 status = api_get("/engine/status")
@@ -178,9 +177,9 @@ def label(symbol: str) -> str:
 with st.sidebar:
     prof_name = status.get("profile_display_name") or ("메리츠 해외 실전" if is_meritz else settings.PROFILE_DISPLAY_NAME)
     acnt_no = status.get("account_no") or (getattr(settings, "MERITZ_ACCOUNT_NO", "") if is_meritz else settings.KIS_ACCOUNT_NO)
-    st.caption(f"📌 **{prof_name}** (`{acnt_no}`)")
+    st.caption(f"**{prof_name}** (`{acnt_no}`)")
     mode_class = "badge-mock" if status["is_mock"] else "badge-live"
-    mode_text = "모의투자" if status["is_mock"] else ("⚠️ 실전투자 (USD)" if is_meritz else "⚠️ 실전투자")
+    mode_text = "모의투자" if status["is_mock"] else ("실전투자 (USD)" if is_meritz else "실전투자")
     st.markdown(f'<span class="jarvis-badge {mode_class}">{mode_text}</span>', unsafe_allow_html=True)
     st.markdown(
         f'<span class="jarvis-badge {"badge-buy" if status["engine_running"] else "badge-noop"}">'
@@ -188,18 +187,18 @@ with st.sidebar:
         unsafe_allow_html=True,
     )
     if status["kill_switch_active"]:
-        st.markdown('<span class="jarvis-badge badge-sell">Kill Switch 🔴</span>', unsafe_allow_html=True)
+        st.markdown('<span class="jarvis-badge badge-sell">Kill Switch 활성</span>', unsafe_allow_html=True)
 
     if is_meritz:
         st.divider()
         mkt_status = api_get("/us-market/status", timeout=10) or {}
-        st.markdown("##### 🕒 미국 증시 상태")
+        st.markdown("##### 미국 증시 상태")
         status_label = mkt_status.get("status_label", "확인 불가")
         status_code = mkt_status.get("status", "CLOSED")
         badge_class = "badge-mkt-open" if status_code == "REGULAR" else ("badge-mkt-pre" if "PRE" in status_code or "AFTER" in status_code else "badge-mkt-closed")
         st.html(f'<span class="badge {badge_class}">{status_label}</span>')
-        st.caption(f"🕒 뉴욕: `{mkt_status.get('ny_time_str', '-')}`")
-        st.caption(f"🇰🇷 한국: `{mkt_status.get('kst_time_str', '-')}`")
+        st.caption(f"뉴욕: `{mkt_status.get('ny_time_str', '-')}`")
+        st.caption(f"한국: `{mkt_status.get('kst_time_str', '-')}`")
         st.caption(f"정규장: `{mkt_status.get('kst_reg_hours', '-')}`")
 
         sched_running = mkt_status.get("scheduler_running", False)
@@ -209,16 +208,16 @@ with st.sidebar:
             st.toast(f"백그라운드 스케줄러: {'활성화' if sched_toggle else '비활성화'}")
             st.rerun()
 
-        if st.button("⚡ 지금 즉시 전체 스캔", width="stretch", type="primary", key="meritz_sb_scan_btn"):
+        if st.button("지금 즉시 전체 스캔", width="stretch", type="primary", key="meritz_sb_scan_btn"):
             with st.spinner("미국 모니터링 종목 30분 시그널 전체 스캔 중..."):
                 res = api_post("/us-market/scan", {"send_notifications": True}, timeout=60)
                 if res and res.get("status") == "ok":
-                    st.toast(f"✅ 스캔 완료: {res.get('scanned_count')}개 종목 갱신됨")
+                    st.toast(f"스캔 완료: {res.get('scanned_count')}개 종목 갱신됨")
                     time.sleep(0.5)
                     st.rerun()
     else:
         st.divider()
-        st.caption("🇰🇷 **국내 주식/ETF 전용 계좌** (미국장 종목은 메리츠 해외 계좌에서 독립 운용)")
+        st.caption("**국내 주식/ETF 전용 계좌** (미국장 종목은 메리츠 해외 계좌에서 독립 운용)")
 
 
 # --- 메리츠 해외 자동매매 대시보드 렌더러 ---
@@ -229,8 +228,6 @@ def render_meritz_overseas_dashboard(status: dict, config: dict) -> None:
     from ui.us_market_ui import (
         inject_us_ui_styles,
         render_us_rebalance_section,
-        render_us_discovery_section,
-        render_us_news_surprise_section,
         render_us_signals_board_section,
         render_us_watchlist_manage_section,
         render_us_history_section,
@@ -238,11 +235,11 @@ def render_meritz_overseas_dashboard(status: dict, config: dict) -> None:
     )
     inject_us_ui_styles()
 
-    st.title("🇺🇸 메리츠 해외 자동매매 관제탑")
-    st.caption("순수 USD 해외 계좌 기반 스마트 자산배분, 5대 팩터 글로벌 유망 종목 발굴, 뉴스 서프라이즈 & 30분 시그널 올인원 관제실")
+    st.title("메리츠 해외 자동매매")
+    st.caption("순수 USD 해외 계좌 자동매매·자산배분·30분 시그널 관제 (글로벌 유망 종목 발굴과 외신 뉴스 서프라이즈는 '글로벌 인사이트' 페이지에서 확인)")
 
     if not status.get("is_mock"):
-        st.error("⚠️ 실전투자 모드입니다 (순수 USD 해외 계좌). 실제 달러 자산이 거래됩니다.")
+        st.error("실전투자 모드입니다 (순수 USD 해외 계좌). 실제 달러 자산이 거래됩니다.")
 
     if status.get("kill_switch_active"):
         st.warning(f"Kill switch 사유: {status.get('kill_switch_reason')}")
@@ -250,15 +247,14 @@ def render_meritz_overseas_dashboard(status: dict, config: dict) -> None:
             api_post("/engine/clear-kill-switch")
             st.rerun()
 
-    tab_overview, tab_rebalance, tab_discovery, tab_news, tab_signals, tab_settings, tab_log = st.tabs(
+    tab_overview, tab_rebalance, tab_signals, tab_watchlist, tab_log, tab_settings = st.tabs(
         [
-            "📊 개요",
-            "⚖️ 자산배분 & 자동 리밸런싱",
-            "🚀 글로벌 유망 종목 발굴",
-            "⚡ 글로벌 뉴스 서프라이즈",
-            "📈 30분 시그널 보드",
-            "⚙️ 설정 · 리스크",
-            "🧾 매매 로그",
+            "개요",
+            "자산배분 · 리밸런싱",
+            "30분 시그널 보드",
+            "관심종목 관리",
+            "매매 · 시그널 로그",
+            "설정 · 리스크 · 알림",
         ]
     )
 
@@ -271,7 +267,7 @@ def render_meritz_overseas_dashboard(status: dict, config: dict) -> None:
         mkt_status = api_get("/us-market/status", timeout=10) or {}
 
         c1, c2, c3, c4 = st.columns(4)
-        c1.metric("엔진 상태", "🟢 실행 중" if status.get("engine_running") else "⚪ 정지")
+        c1.metric("엔진 상태", "실행 중" if status.get("engine_running") else "정지")
         c2.metric("미국 증시 상태", mkt_status.get("status_label", "확인 불가"))
         c3.metric(
             "가용 달러 (USD)",
@@ -282,15 +278,15 @@ def render_meritz_overseas_dashboard(status: dict, config: dict) -> None:
 
         st.write("")
         b1, b2, b3, b4 = st.columns(4)
-        if b1.button("▶️ 시작", disabled=status.get("engine_running"), width='stretch', key="meritz_start_btn"):
+        if b1.button("시작", disabled=status.get("engine_running"), width='stretch', key="meritz_start_btn"):
             if api_post("/engine/start") is not None:
                 st.rerun()
-        if b2.button("⏸️ 정지", disabled=not status.get("engine_running"), width='stretch', key="meritz_stop_btn"):
+        if b2.button("정지", disabled=not status.get("engine_running"), width='stretch', key="meritz_stop_btn"):
             api_post("/engine/stop")
             st.rerun()
-        if b3.button("🛑 긴급정지 (전량 주문취소)", disabled=not status.get("engine_running"), width='stretch', key="meritz_kill_btn"):
+        if b3.button("긴급정지 (전량 주문취소)", disabled=not status.get("engine_running"), width='stretch', key="meritz_kill_btn"):
             st.session_state["confirm_kill_meritz"] = True
-        if b4.button("🔄 새로고침", width='stretch', key="meritz_rf_btn"):
+        if b4.button("새로고침", width='stretch', key="meritz_rf_btn"):
             st.rerun()
 
         if st.session_state.get("confirm_kill_meritz"):
@@ -307,7 +303,7 @@ def render_meritz_overseas_dashboard(status: dict, config: dict) -> None:
         st.divider()
         pos_list = reb_status.get("positions", [])
         if pos_list:
-            st.subheader("🇺🇸 미국장 보유 종목 자산 구성 (실시간 시가 평가액 기준)")
+            st.subheader("미국장 보유 종목 자산 구성 (실시간 시가 평가액 기준)")
             pie_rows = [
                 {"symbol": p["symbol"], "name": p.get("name", p["symbol"]), "val": float(p.get("eval_value_usd", 0.0))}
                 for p in pos_list if float(p.get("qty", 0.0)) > 0
@@ -334,50 +330,25 @@ def render_meritz_overseas_dashboard(status: dict, config: dict) -> None:
         else:
             st.caption("보유 포지션 정보가 없습니다.")
 
-    # 2. 자산배분 & 자동 리밸런싱 탭
+    # 2. 자산배분 · 리밸런싱 탭
     with tab_rebalance:
         render_us_rebalance_section(key_prefix="meritz_reb")
 
-    # 3. 글로벌 유망 종목 발굴 탭
-    with tab_discovery:
-        render_us_discovery_section(key_prefix="meritz_disc")
-
-    # 4. 글로벌 뉴스 서프라이즈 탭
-    with tab_news:
-        render_us_news_surprise_section(key_prefix="meritz_news")
-
-    # 4. 30분 시그널 보드 탭
+    # 3. 30분 시그널 보드 탭
     with tab_signals:
         render_us_signals_board_section(key_prefix="meritz_sig")
 
-    # 5. 설정 · 리스크 탭
-    with tab_settings:
-        st.markdown("#### 🛡️ 메리츠 해외 계좌 실행 파라미터 (읽기 전용)")
-        r1, r2, r3 = st.columns(3)
-        r1.metric("계좌 모드", "⚠️ 실전투자 (순수 USD 해외 계좌)" if not status.get("is_mock") else "모의투자")
-        r2.metric("브로커 플러그인", "Meritz Securities (meritz_client)")
-        r3.metric("기준 통화", "USD (원화 자동환전 방지)")
-
-        r4, r5, r6 = st.columns(3)
-        r4.metric("리밸런스 허용 밴드", "±5.0%p")
-        r5.metric("고단가 1주 보호", "🟢 EXCESS_LOCKED 적용")
-        r6.metric("달러 입금 리밸런싱", "💡 Cash-Inflow (매도 0건 우선 매수)")
-
-        st.divider()
-        st.markdown("#### 💼 미국장 모니터링 종목 & 포지션 관리")
+    # 4. 관심종목 관리 탭
+    with tab_watchlist:
         render_us_watchlist_manage_section(key_prefix="meritz_tab_manage")
 
-        st.divider()
-        st.markdown("#### 🔔 텔레그램 연동 및 시그널 가드레일")
-        render_us_telegram_settings_section(key_prefix="meritz_tab_tg")
-
-    # 6. 매매 로그 탭
+    # 5. 매매 · 시그널 로그 탭
     with tab_log:
-        st.markdown("#### 🧾 미국장 30분 시그널 판정 이력")
+        st.markdown("#### 미국장 30분 시그널 판정 이력")
         render_us_history_section(key_prefix="meritz_tab_hist")
 
         st.divider()
-        st.markdown("#### 🤖 메리츠 엔진 매매 체결 & 주문 로그")
+        st.markdown("#### 메리츠 엔진 매매 체결 및 주문 로그")
         limit = st.slider("표시 개수", 10, 200, 50, step=10, key="meritz_log_limit")
         decisions = api_get("/decisions/recent", limit=limit)
         if not decisions:
@@ -385,7 +356,7 @@ def render_meritz_overseas_dashboard(status: dict, config: dict) -> None:
         else:
             rows = []
             for d in decisions:
-                badge = {"BUY": "🟢 BUY", "SELL": "🔴 SELL", "NO_OP": "⚪ NO_OP"}.get(d["action"], d["action"])
+                badge = d["action"]
                 reason = d.get("reason") or "-"
                 rows.append({
                     "시각": fmt_kst(d["ts"]),
@@ -398,6 +369,23 @@ def render_meritz_overseas_dashboard(status: dict, config: dict) -> None:
                 })
             st.dataframe(pd.DataFrame(rows), width='stretch', hide_index=True)
 
+    # 6. 설정 · 리스크 · 알림 탭
+    with tab_settings:
+        st.markdown("#### 메리츠 해외 계좌 실행 파라미터 (읽기 전용)")
+        r1, r2, r3 = st.columns(3)
+        r1.metric("계좌 모드", "실전투자 (순수 USD 해외 계좌)" if not status.get("is_mock") else "모의투자")
+        r2.metric("브로커 플러그인", "Meritz Securities (meritz_client)")
+        r3.metric("기준 통화", "USD (원화 자동환전 방지)")
+
+        r4, r5, r6 = st.columns(3)
+        r4.metric("리밸런스 허용 밴드", "±5.0%p")
+        r5.metric("고단가 1주 보호", "EXCESS_LOCKED 적용")
+        r6.metric("달러 입금 리밸런싱", "Cash-Inflow (매도 0건 우선 매수)")
+
+        st.divider()
+        st.markdown("#### 텔레그램 연동 및 시그널 가드레일")
+        render_us_telegram_settings_section(key_prefix="meritz_tab_tg")
+
 
 if is_meritz:
     render_meritz_overseas_dashboard(status, config)
@@ -406,12 +394,10 @@ if is_meritz:
         st.rerun()
     st.stop()
 
-st.title("🤖 KIS 자동매매 제어")
-
-
+st.title("KIS 자동매매 제어")
 
 if not status["is_mock"]:
-    st.error("⚠️ 실전투자 모드입니다 (IS_MOCK=False). 실제 자금이 거래됩니다.")
+    st.error("실전투자 모드입니다 (IS_MOCK=False). 실제 자금이 거래됩니다.")
 
 if status["kill_switch_active"]:
     st.warning(f"Kill switch 사유: {status['kill_switch_reason']}")
@@ -420,7 +406,7 @@ if status["kill_switch_active"]:
         st.rerun()
 
 tab_overview, tab_settings, tab_portfolio, tab_ai, tab_log = st.tabs(
-    ["📊 개요", "⚙️ 설정 · 리스크", "💼 포트폴리오 · 비중", "🤖 AI 에이전트", "🧾 매매 로그"]
+    ["개요", "설정 · 리스크", "포트폴리오 · 비중", "AI 에이전트", "매매 로그"]
 )
 
 # =========================================================================
@@ -428,22 +414,22 @@ tab_overview, tab_settings, tab_portfolio, tab_ai, tab_log = st.tabs(
 # =========================================================================
 with tab_overview:
     c1, c2, c3, c4 = st.columns(4)
-    c1.metric("엔진 상태", "🟢 실행 중" if status["engine_running"] else "⚪ 정지")
+    c1.metric("엔진 상태", "실행 중" if status["engine_running"] else "정지")
     c2.metric("Heartbeat", f"{status['heartbeat_age_sec']:.0f}s 전" if status["heartbeat_age_sec"] else "N/A")
     c3.metric("체결통보 웹소켓", f"{status['ws_last_message_age_sec']:.0f}s 전" if status["ws_last_message_age_sec"] else "N/A")
-    c4.metric("Kill Switch", "🔴 활성" if status["kill_switch_active"] else "🟢 정상")
+    c4.metric("Kill Switch", "활성" if status["kill_switch_active"] else "정상")
 
     st.write("")
     b1, b2, b3, b4 = st.columns(4)
-    if b1.button("▶️ 시작", disabled=status["engine_running"], width='stretch'):
+    if b1.button("시작", disabled=status["engine_running"], width='stretch'):
         if api_post("/engine/start") is not None:
             st.rerun()
-    if b2.button("⏸️ 정지", disabled=not status["engine_running"], width='stretch'):
+    if b2.button("정지", disabled=not status["engine_running"], width='stretch'):
         api_post("/engine/stop")
         st.rerun()
-    if b3.button("🛑 긴급정지 (전량 주문취소)", disabled=not status["engine_running"], width='stretch'):
+    if b3.button("긴급정지 (전량 주문취소)", disabled=not status["engine_running"], width='stretch'):
         st.session_state["confirm_kill"] = True
-    if b4.button("🔄 새로고침", width='stretch'):
+    if b4.button("새로고침", width='stretch'):
         st.rerun()
 
     if st.session_state.get("confirm_kill"):
@@ -480,9 +466,9 @@ with tab_overview:
 with tab_settings:
     st.caption("core/config.py 기본값 및 .env 오버라이드가 반영된 현재 실행 설정값입니다 (읽기 전용).")
 
-    st.markdown("#### 🛡️ 안전장치")
+    st.markdown("#### 안전장치")
     r1, r2, r3 = st.columns(3)
-    r1.metric("모드", "모의투자" if config["is_mock"] else "⚠️ 실전투자")
+    r1.metric("모드", "모의투자" if config["is_mock"] else "실전투자")
     r2.metric("모니터링/매매 윈도우", f"{config['cycle_interval_sec'] // 60}분")
     r3.metric("종목당 재주문 쿨다운", f"{config['order_cooldown_sec'] // 60}분")
 
@@ -496,13 +482,13 @@ with tab_settings:
     r8.metric("체결통보 WS 무응답 허용", f"{config['ws_staleness_threshold_sec']}초")
 
     st.divider()
-    st.markdown("#### 🩹 손절 · 트레일링익절 (밴드/쿨다운과 무관하게 항상 우선 평가)")
+    st.markdown("#### 손절 · 트레일링익절 (밴드/쿨다운과 무관하게 항상 우선 평가)")
     e1, e2 = st.columns(2)
     e1.metric("손절", f"평단가 대비 -{fmt_pct(config['stop_loss_pct'])}")
     e2.metric("트레일링 익절", f"고점 대비 -{fmt_pct(config['trailing_take_profit_pct'])}")
 
     st.divider()
-    st.markdown("#### 🌀 스윙 시그널 (밴드는 보조 상한으로만 작동)")
+    st.markdown("#### 스윙 시그널 (밴드는 보조 상한으로만 작동)")
     s1, s2, s3 = st.columns(3)
     s1.metric("스윙 진입 임계강도", config["swing_signal_threshold"])
     s2.metric("스윙 1회 최대비중", fmt_pct(config["swing_trade_max_equity_fraction"]))
@@ -512,11 +498,11 @@ with tab_settings:
     s5.metric("분봉 백필 기간", f"{config['intraday_lookback_calendar_days']}일")
 
     st.divider()
-    st.markdown("#### 🧠 LLM (뉴스 감성분석 · 비중제안) · 밸류에이션")
+    st.markdown("#### LLM (뉴스 감성분석 · 비중제안) · 밸류에이션")
     l1, l2, l3 = st.columns(3)
     l1.metric("Provider", config["llm_provider"])
     l2.metric("모델", config["gemini_model"])
-    l3.metric("API Key", "✅ 설정됨" if config["gemini_configured"] else "❌ 미설정 (감성분석 비활성)")
+    l3.metric("API Key", "설정됨" if config["gemini_configured"] else "미설정 (감성분석 비활성)")
     st.caption(f"백업 모델(5xx 발생시): {config['gemini_fallback_model'] or '미설정 (폴백 없음)'}")
 
     l4, l5, l6 = st.columns(3)
@@ -524,11 +510,11 @@ with tab_settings:
     l5.metric("종목당 최대 기사 수", config["news_max_articles_per_symbol"])
     l6.metric(
         "펀더멘털 밸류에이션",
-        "✅ 활성" if config["enable_fundamental_valuation"] else "⏸️ 비활성 (국내 종목만 지원)",
+        "활성" if config["enable_fundamental_valuation"] else "비활성 (국내 종목만 지원)",
     )
 
     st.divider()
-    st.markdown("#### 🤖 AI 포트폴리오 에이전트 (제안 검증 한도 · 트리거)")
+    st.markdown("#### AI 포트폴리오 에이전트 (제안 검증 한도 · 트리거)")
     a1, a2, a3 = st.columns(3)
     a1.metric("1회 제안 최대 회전율", fmt_pct(config["ai_rebalance_max_turnover_pct"]))
     a2.metric("종목당 최대 비중변화", fmt_pct(config["ai_rebalance_max_weight_delta_pct"]))
@@ -555,7 +541,7 @@ with tab_settings:
 # 포트폴리오 · 비중
 # =========================================================================
 with tab_portfolio:
-    st.markdown("#### 📋 포트폴리오 종목 등록")
+    st.markdown("#### 포트폴리오 종목 등록")
     with st.form("add_symbol_form"):
         domestic_only = bool(config.get("domestic_only", False))
         fc1, fc2, fc3 = st.columns([1, 2, 1])
@@ -618,7 +604,7 @@ with tab_portfolio:
                 st.rerun()
 
     st.divider()
-    st.markdown("#### 🎯 목표 비중")
+    st.markdown("#### 목표 비중")
     with st.form("set_weight_form"):
         wc1, wc2, wc3 = st.columns([2, 2, 1])
         w_symbol = wc1.text_input("종목코드")
@@ -663,8 +649,8 @@ with tab_portfolio:
 
     st.divider()
     cp1, cp2 = st.columns([3, 1])
-    cp1.markdown("#### 💼 현재 포지션")
-    if cp2.button("🔄 실잔고 더블 체크", help="한투 API로부터 최신 잔고를 즉시 재조회하여 positions 테이블과 동기화합니다."):
+    cp1.markdown("#### 현재 포지션")
+    if cp2.button("실잔고 더블 체크", help="한투 API로부터 최신 잔고를 즉시 재조회하여 positions 테이블과 동기화합니다."):
         api_post("/portfolio/positions/sync")
         st.success("한투 실잔고 동기화 완료")
         st.rerun()
@@ -691,7 +677,7 @@ with tab_portfolio:
 # AI 에이전트
 # =========================================================================
 with tab_ai:
-    st.markdown("#### 🧭 리밸런싱 제안 — 승인 전까지 매매에 반영 안 됨")
+    st.markdown("#### 리밸런싱 제안 — 승인 전까지 매매에 반영 안 됨")
     if st.button("리밸런싱 제안 요청 (재비중 + 종목 발굴)"):
         result = api_post("/portfolio/weights/propose")
         if result is not None:
@@ -725,9 +711,9 @@ with tab_ai:
                 )
                 extra = ""
                 if adds:
-                    extra += f"<div class='jarvis-muted'>➕ 신규 편입: {', '.join(label(a['symbol']) for a in adds)}</div>"
+                    extra += f"<div class='jarvis-muted'>신규 편입: {', '.join(label(a['symbol']) for a in adds)}</div>"
                 if removes:
-                    extra += f"<div class='jarvis-muted'>➖ 제외: {', '.join(label(r['symbol']) for r in removes)}</div>"
+                    extra += f"<div class='jarvis-muted'>제외: {', '.join(label(r['symbol']) for r in removes)}</div>"
                 rationale = rows[0].get("rationale", "")
                 st.markdown(
                     f'<div class="jarvis-card"><h4>제안 #{event_id if event_id is not None else "-"} '
@@ -738,22 +724,22 @@ with tab_ai:
                 )
                 pc1, pc2, _ = st.columns([1, 1, 4])
                 if event_id is not None:
-                    if pc1.button("✅ 전체 승인", key=f"approve_event_{event_id}"):
+                    if pc1.button("전체 승인", key=f"approve_event_{event_id}"):
                         api_post(f"/portfolio/rebalance-events/{event_id}/decide", {"approve": True})
                         st.rerun()
-                    if pc2.button("❌ 전체 거부", key=f"reject_event_{event_id}"):
+                    if pc2.button("전체 거부", key=f"reject_event_{event_id}"):
                         api_post(f"/portfolio/rebalance-events/{event_id}/decide", {"approve": False})
                         st.rerun()
                 else:
                     # rebalance_event_id가 없는 옛 형식 제안 (마이그레이션 이전 잔여분) - 종목 단위로 폴백
                     for r in rows:
-                        if st.button(f"✅ {label(r['symbol'])} 승인", key=f"approve_{r['id']}"):
+                        if st.button(f"{label(r['symbol'])} 승인", key=f"approve_{r['id']}"):
                             api_post(f"/portfolio/weights/proposals/{r['id']}/decide", {"approve": True})
                             st.rerun()
     else:
         st.caption("대기 중인 제안이 없습니다.")
 
-    with st.expander("🕓 리밸런싱 이벤트 이력 (감사로그 - 승인/거부와 무관하게 전부 기록됨)"):
+    with st.expander("리밸런싱 이벤트 이력 (감사로그 - 승인/거부와 무관하게 전부 기록됨)"):
         events = api_get("/portfolio/rebalance-events", limit=50) or []
         if events:
             edf = pd.DataFrame(
@@ -774,7 +760,7 @@ with tab_ai:
             st.caption("이력이 없습니다.")
 
     st.divider()
-    st.markdown("#### ⏱️ 자동 트리거 스케줄러 & 자율 반영 (Auto-Apply)")
+    st.markdown("#### 자동 트리거 스케줄러 · 자율 반영 (Auto-Apply)")
     st.caption(
         "스케줄러는 정기(7일)/고득점 발굴/드리프트(±10%)/뉴스이벤트를 감지해 자동으로 리밸런싱을 제안합니다. "
         "**Auto-Apply**가 켜져 있으면 안전 가드레일을 통과한 제안을 사람 승인 대기 없이 즉시 포트폴리오에 자동 반영(자율 매매)합니다."
@@ -782,9 +768,9 @@ with tab_ai:
     scheduler_status = api_get("/ai-rebalance/scheduler")
     if scheduler_status is not None:
         sc1, sc2, sc3, sc4 = st.columns(4)
-        sc1.metric("스케줄러 트리거", "🟢 켜짐" if scheduler_status.get("enabled") else "⚪ 꺼짐")
+        sc1.metric("스케줄러 트리거", "켜짐" if scheduler_status.get("enabled") else "꺼짐")
         is_auto = scheduler_status.get("auto_apply", False)
-        sc2.metric("자율 반영 (Auto-Apply)", "⚡ 자동 반영 (무승인)" if is_auto else "🔒 수동 승인 대기")
+        sc2.metric("자율 반영 (Auto-Apply)", "자동 반영 (무승인)" if is_auto else "수동 승인 대기")
         sc3.metric("마지막 자동 결정", fmt_kst(scheduler_status["last_decision_at"]))
         sc4.metric("마지막 정기실행", fmt_kst(scheduler_status["last_scheduled_run_at"]))
         st.caption(
@@ -793,22 +779,22 @@ with tab_ai:
             f"에이전트 자체 결정 쿨다운: {scheduler_status['min_interval_sec'] // 3600}시간"
         )
         sb1, sb2, sb3, sb4 = st.columns(4)
-        if sb1.button("🟢 스케줄러 켜기", disabled=scheduler_status["enabled"], width="stretch"):
+        if sb1.button("스케줄러 켜기", disabled=scheduler_status["enabled"], width="stretch"):
             api_post("/ai-rebalance/scheduler", {"enabled": True})
             st.rerun()
-        if sb2.button("⚪ 스케줄러 끄기", disabled=not scheduler_status["enabled"], width="stretch"):
+        if sb2.button("스케줄러 끄기", disabled=not scheduler_status["enabled"], width="stretch"):
             api_post("/ai-rebalance/scheduler", {"enabled": False})
             st.rerun()
-        if sb3.button("⚡ Auto-Apply 켜기", disabled=is_auto, width="stretch"):
+        if sb3.button("Auto-Apply 켜기", disabled=is_auto, width="stretch"):
             api_post("/ai-rebalance/scheduler", {"auto_apply": True})
             st.rerun()
-        if sb4.button("🔒 Auto-Apply 끄기", disabled=not is_auto, width="stretch"):
+        if sb4.button("Auto-Apply 끄기", disabled=not is_auto, width="stretch"):
             api_post("/ai-rebalance/scheduler", {"auto_apply": False})
             st.rerun()
 
 
     st.divider()
-    st.markdown("#### 🔭 종목 발굴 후보 (candidate_universe)")
+    st.markdown("#### 종목 발굴 후보 (candidate_universe)")
     st.caption("LLM은 이 목록 안에서만 신규 편입을 제안할 수 있다 — 목록 밖 종목코드는 환각으로 간주해 차단된다.")
     dc1, dc2 = st.columns([1, 3])
     if dc1.button("시드 파일 적재 (data/candidate_universe_seed.json)"):
@@ -861,7 +847,7 @@ with tab_ai:
         st.caption("발굴 후보가 없습니다 - 위 시드 적재 버튼이나 아래 발굴 갱신으로 채워보세요.")
 
     st.divider()
-    st.markdown("#### 🧭 오늘의 발굴")
+    st.markdown("#### 오늘의 발굴")
     st.caption(
         "KOSPI·KOSDAQ 전종목에서 매일 장 마감 후 자동 갱신: 급등/거래급증 순위, 증권사 리포트, 시장 뉴스 "
         "언급, 컨센서스 목표가 괴리(저평가), 테마 동료 급등(후발주). '하입 조기신호'는 관심(뉴스·거래량·"
@@ -875,7 +861,7 @@ with tab_ai:
     with dv3:
         if discovery_view.get("refreshing"):
             st.info("발굴 갱신 진행 중 (모의투자는 수 분 소요) - 잠시 후 새로고침하세요.")
-        elif st.button("🔎 지금 발굴 갱신", width='stretch'):
+        elif st.button("지금 발굴 갱신", width='stretch'):
             if api_post("/discovery/refresh") is not None:
                 st.info("발굴 갱신을 시작했습니다 - 수 분 뒤 새로고침하세요.")
     refresh_summary = discovery_view.get("refresh_summary") or {}
@@ -916,7 +902,7 @@ with tab_ai:
         )
 
     st.divider()
-    st.markdown("#### 📈 보유종목 성과 · 리스크 지표")
+    st.markdown("#### 보유종목 성과 · 리스크 지표")
     st.caption(
         "AI 리밸런싱 제안이 LLM에 넘기는 것과 같은 지표(종목당 일봉 재조회 필요 - KIS 호출량 때문에 "
         "버튼을 눌러야 조회됨). 매매 판단(손절/스윙시그널)에는 관여하지 않는 참고용 지표다."
@@ -971,13 +957,13 @@ with tab_log:
                 continue
             if action_filter and d["action"] not in action_filter:
                 continue
-            badge = {"BUY": "🟢 BUY", "SELL": "🔴 SELL", "NO_OP": "⚪ NO_OP"}.get(d["action"], d["action"])
+            badge = d["action"]
             reason = d.get("reason") or "-"
             reason_badge = {
-                "STOP_LOSS": "🚨 손절(STOP_LOSS)",
-                "TRAILING_TAKE_PROFIT": "💰 트레일링익절",
-                "swing_signal": "🌀 스윙시그널",
-                "band_ceiling_forced_trim": "📉 밴드상한 강제축소",
+                "STOP_LOSS": "손절(STOP_LOSS)",
+                "TRAILING_TAKE_PROFIT": "트레일링익절",
+                "swing_signal": "스윙시그널",
+                "band_ceiling_forced_trim": "밴드상한 강제축소",
             }.get(reason, reason)
             sentiment = parse_sentiment(d.get("sentiment_signal"))
             sentiment_txt = (
@@ -1008,7 +994,7 @@ with tab_log:
             st.dataframe(df.drop(columns=["_id"]), width='stretch', hide_index=True, height=560)
 
             st.divider()
-            st.markdown("#### 🔍 원시 스냅샷 상세 조회")
+            st.markdown("#### 원시 스냅샷 상세 조회")
             options = {f'{r["시각"]} · {r["종목"]} · {r["액션"]}': r["_id"] for r in rows}
             picked = st.selectbox("행 선택", list(options.keys()))
             if picked:

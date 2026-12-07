@@ -87,11 +87,11 @@ def inject_us_ui_styles() -> None:
 
 
 # =========================================================================
-# 1. ⚖️ 자산배분 & 자동 리밸런싱 컴포넌트
+# 1. 자산배분 & 자동 리밸런싱 컴포넌트
 # =========================================================================
 def render_us_rebalance_section(key_prefix: str = "us_reb") -> None:
     """순수 USD 기준 스마트 자산배분 & 자동 리밸런싱 제어 섹션."""
-    st.subheader("⚖️ 미국장 스마트 자산배분 & 자동 리밸런싱")
+    st.subheader("미국장 스마트 자산배분 & 자동 리밸런싱")
     st.caption(
         "순수 USD 기준 계좌로 운영되며, **달러 입금 시 세금 없는 매수 우선(Cash-Inflow)**, "
         "**비중 초과(±5%p) 시 슬림화(Band Drift)**, **고단가 1주 보호(EXCESS_LOCKED)**를 수행합니다."
@@ -130,10 +130,10 @@ def render_us_rebalance_section(key_prefix: str = "us_reb") -> None:
 
     # 목표 비중 총합 왜곡 경고 안내
     if reb_status.get("target_weight_warning"):
-        st.warning(f"⚠️ {reb_status['target_weight_warning']}")
+        st.warning(f"{reb_status['target_weight_warning']}")
 
     # 2. 포트폴리오 비중 현황 테이블
-    st.markdown("##### 📊 종목별 현재 비중 vs 목표 비중 현황")
+    st.markdown("##### 종목별 현재 비중 vs 목표 비중 현황")
     rows = []
     tot_cur_w = 0.0
     tot_tgt_w = 0.0
@@ -156,19 +156,19 @@ def render_us_rebalance_section(key_prefix: str = "us_reb") -> None:
         avg_prc = p.get("avg_price", 0.0)
 
         if stat == "EXCESS":
-            stat_badge = "🔴 과비중 (+5%p 초과)"
+            stat_badge = "과비중 (+5%p 초과)"
         elif stat == "EXCESS_LOCKED":
-            stat_badge = "🟢 유지 (1주 단가 보호)"
+            stat_badge = "유지 (1주 단가 보호)"
         elif stat == "EXCESS_LOSS_LOCKED":
-            stat_badge = f"🟢 유지 (손실 보호 {pnl_val:+.1f}%)"
+            stat_badge = f"유지 (손실 보호 {pnl_val:+.1f}%)"
         elif stat == "DEFICIT":
-            stat_badge = "🔵 저비중 (-5%p 미달)"
+            stat_badge = "저비중 (-5%p 미달)"
         elif stat == "UNMANAGED":
-            stat_badge = "⚪ 비편입 보유 (온보딩 정리 대기)"
+            stat_badge = "비편입 보유 (온보딩 정리 대기)"
         elif stat == "STANDBY":
             stat_badge = "⏸️ 대기 (0%, 유니버스 유지)"
         else:
-            stat_badge = "🟢 균형 (정상)"
+            stat_badge = "균형 (정상)"
 
         pnl_str = f"{pnl_val:+.1f}%" if avg_prc > 0 and qty > 0 else "-"
 
@@ -189,7 +189,7 @@ def render_us_rebalance_section(key_prefix: str = "us_reb") -> None:
     if rows:
         cash_w = (avail_usd / tot_eq * 100) if tot_eq > 0 else 0.0
         tot_drift = (tot_cur_w + cash_w) - tot_tgt_w
-        tgt_status = "✅ 100% 정상" if abs(tot_tgt_w - 100.0) < 0.1 else f"⚠️ 합계 {tot_tgt_w:.1f}%"
+        tgt_status = "100% 정상" if abs(tot_tgt_w - 100.0) < 0.1 else f"합계 {tot_tgt_w:.1f}%"
 
         rows.append({
             "티커": "자산 합계",
@@ -208,7 +208,7 @@ def render_us_rebalance_section(key_prefix: str = "us_reb") -> None:
 
         if abs(tot_tgt_w - 100.0) >= 0.5:
             st.warning(
-                f"⚠️ 현재 등록된 목표 비중의 합계가 **{tot_tgt_w:.1f}%**입니다. "
+                f"현재 등록된 목표 비중의 합계가 **{tot_tgt_w:.1f}%**입니다. "
                 f"목표 비중의 합이 100%가 되지 않으면 리밸런싱 계획에 왜곡이 발생할 수 있습니다. "
                 f"아래 [목표 비중 편집기]에서 [100% 자동 비례 정규화]를 클릭해 합계를 100%로 맞추세요."
             )
@@ -216,7 +216,7 @@ def render_us_rebalance_section(key_prefix: str = "us_reb") -> None:
         st.info("현재 등록된 미국장 포트폴리오 종목이 없습니다.")
 
     # 3. 계좌 포트폴리오 종목 수동 편입 & 제외 (모니터링 워치리스트와 독립 관리, 테이블 바로 아래 기본 펼침)
-    with st.expander("➕ 미국장 계좌 포트폴리오 종목 수동 편입 & 제외", expanded=True):
+    with st.expander("미국장 계좌 포트폴리오 종목 수동 편입 & 제외", expanded=True):
         st.caption(
             "실제 계좌의 자산배분 및 자동 리밸런싱 대상 포트폴리오(`portfolio_symbols` & `active_target_weights`)에 "
             "새로운 종목을 직접 편입하거나 제외합니다. (시그널 알림용 모니터링 워치리스트와는 독립적으로 관리됩니다.)"
@@ -225,7 +225,7 @@ def render_us_rebalance_section(key_prefix: str = "us_reb") -> None:
 
         with col_add_p:
             with st.form(f"{key_prefix}_add_portfolio_sym_form", clear_on_submit=True):
-                st.markdown("###### ➕ 신규 종목 수동 편입")
+                st.markdown("###### 신규 종목 수동 편입")
                 pa1, pa2, pa3 = st.columns([1.4, 1.3, 1.3])
                 new_p_sym = pa1.text_input(
                     "미국 티커 심볼",
@@ -243,11 +243,11 @@ def render_us_rebalance_section(key_prefix: str = "us_reb") -> None:
                     step=0.5,
                 )
                 auto_norm_add = st.checkbox(
-                    "⚖️ 기존 편입 종목들의 비중을 자동 비례 조정하여 총합 100% 유지",
+                    "기존 편입 종목들의 비중을 자동 비례 조정하여 총합 100% 유지",
                     value=True,
                 )
                 add_p_submitted = st.form_submit_button(
-                    "➕ 계좌 포트폴리오에 종목 편입",
+                    "계좌 포트폴리오에 종목 편입",
                     type="primary",
                     width="stretch",
                 )
@@ -274,13 +274,13 @@ def render_us_rebalance_section(key_prefix: str = "us_reb") -> None:
                         if res and res.get("status") == "ok":
                             applied_w = float(res.get("target_weight", new_p_weight_pct / 100.0)) * 100
                             st.success(
-                                f"✅ '{new_p_sym}' ({res.get('exchange', 'NASD')}) 종목이 목표 비중 {applied_w:.1f}%로 계좌 포트폴리오에 편입되었습니다!"
+                                f"'{new_p_sym}' ({res.get('exchange', 'NASD')}) 종목이 목표 비중 {applied_w:.1f}%로 계좌 포트폴리오에 편입되었습니다!"
                             )
                             time.sleep(0.8)
                             st.rerun()
 
         with col_del_p:
-            st.markdown("###### 🗑️ 편입 종목 수동 제외")
+            st.markdown("###### 편입 종목 수동 제외")
             managed_syms = [
                 p["symbol"] for p in pos_list
                 if float(p.get("target_weight") or 0.0) > 0 or p.get("status") == "STANDBY"
@@ -292,13 +292,13 @@ def render_us_rebalance_section(key_prefix: str = "us_reb") -> None:
                     key=f"{key_prefix}_remove_p_sym_sel",
                 )
                 auto_norm_del = st.checkbox(
-                    "⚖️ 제외 후 남은 종목들의 비중을 100%로 자동 재정규화",
+                    "제외 후 남은 종목들의 비중을 100%로 자동 재정규화",
                     value=True,
                     key=f"{key_prefix}_remove_p_auto_norm",
                 )
                 st.caption("포트폴리오 목표 비중에서 제외합니다 (즉시 시장가 강제 매도하지 않음).")
                 if st.button(
-                    "🗑️ 선택 종목 포트폴리오 제외",
+                    "선택 종목 포트폴리오 제외",
                     width="stretch",
                     key=f"{key_prefix}_remove_p_sym_btn",
                 ):
@@ -308,14 +308,14 @@ def render_us_rebalance_section(key_prefix: str = "us_reb") -> None:
                         f"/us-market/rebalance/symbols/{encoded_sym}?auto_normalize={norm_q}"
                     )
                     if res and res.get("status") == "removed":
-                        st.success(f"✅ '{sym_to_remove}' 종목이 계좌 포트폴리오에서 제외되었습니다.")
+                        st.success(f"'{sym_to_remove}' 종목이 계좌 포트폴리오에서 제외되었습니다.")
                         time.sleep(0.8)
                         st.rerun()
             else:
                 st.caption("현재 목표 비중이 설정된 포트폴리오 종목이 없습니다.")
 
     # 4. 목표 비중 편집기
-    with st.expander("⚙️ 미국장 포트폴리오 목표 비중(Target Weights) 일괄 편집", expanded=False):
+    with st.expander("미국장 포트폴리오 목표 비중(Target Weights) 일괄 편집", expanded=False):
         st.caption("각 종목의 목표 비중을 백분율(%)로 입력하세요. 총합이 100%여야 의도한 비율대로 리밸런싱 계획이 수립됩니다.")
         cur_targets = {
             p["symbol"]: round(p["target_weight"] * 100, 1)
@@ -341,36 +341,34 @@ def render_us_rebalance_section(key_prefix: str = "us_reb") -> None:
         diff = round(current_sum - 100.0, 1)
 
         if abs(diff) < 0.05:
-            st.success(f"📊 입력된 목표 비중 합계: **{current_sum:.1f}%** (100% 정상 일치 ✅)")
+            st.success(f"입력된 목표 비중 합계: **{current_sum:.1f}%** (100% 정상 일치)")
         elif diff > 0:
             st.warning(
-                f"⚠️ 입력된 목표 비중 합계: **{current_sum:.1f}%** (100% 대비 **+{diff:.1f}%p 초과**)<br>"
+                f"입력된 목표 비중 합계: **{current_sum:.1f}%** (100% 대비 **+{diff:.1f}%p 초과**)<br>"
                 f"합계가 100%를 초과하면 계획 수립 시 100%로 임시 정규화되거나 초과 매수가 추천될 수 있습니다. "
-                f"아래 **[⚖️ 100% 자동 비례 정규화]** 버튼을 눌러 100%로 맞추거나 직접 수치를 조정하세요.",
-                icon="⚠️",
+                f"아래 **[100% 자동 비례 정규화]** 버튼을 눌러 100%로 맞추거나 직접 수치를 조정하세요.",
             )
         else:
             st.info(
                 f"ℹ️ 입력된 목표 비중 합계: **{current_sum:.1f}%** (100% 대비 **{-diff:.1f}%p 미달**)<br>"
                 f"잔여 {abs(diff):.1f}%는 현금(USD)으로 유지하거나 다른 종목에 배분할 수 있습니다.",
-                icon="ℹ️",
             )
 
         btn_w1, btn_w2 = st.columns(2)
         with btn_w1:
-            if st.button("⚖️ 100% 자동 비례 정규화", width="stretch", key=f"{key_prefix}_auto_norm_btn"):
+            if st.button("100% 자동 비례 정규화", width="stretch", key=f"{key_prefix}_auto_norm_btn"):
                 if current_sum <= 0:
                     st.error("최소 1개 이상의 종목 비중이 0보다 커야 합니다.")
                 else:
                     norm_weights = {k: round(v / current_sum, 4) for k, v in w_inputs.items()}
                     res = api_post("/us-market/rebalance/weights", {"weights": norm_weights})
                     if res and res.get("status") == "ok":
-                        st.success(f"✅ 입력 합계 {current_sum:.1f}%를 100.0%로 비례 정규화하여 저장했습니다!")
+                        st.success(f"입력 합계 {current_sum:.1f}%를 100.0%로 비례 정규화하여 저장했습니다!")
                         time.sleep(1)
                         st.rerun()
 
         with btn_w2:
-            if st.button("💾 목표 비중 저장 및 적용", type="primary", width="stretch", key=f"{key_prefix}_save_weights_btn"):
+            if st.button("목표 비중 저장 및 적용", type="primary", width="stretch", key=f"{key_prefix}_save_weights_btn"):
                 total_w = sum(w_inputs.values())
                 if total_w <= 0:
                     st.error("최소 1개 이상의 종목 비중이 0보다 커야 합니다.")
@@ -379,14 +377,14 @@ def render_us_rebalance_section(key_prefix: str = "us_reb") -> None:
                     res = api_post("/us-market/rebalance/weights", {"weights": norm_weights})
                     if res and res.get("status") == "ok":
                         if abs(diff) >= 0.1:
-                            st.info(f"💡 입력 합계({total_w:.1f}%)를 100.0%로 비례 정규화하여 저장했습니다.")
+                            st.info(f"입력 합계({total_w:.1f}%)를 100.0%로 비례 정규화하여 저장했습니다.")
                         else:
-                            st.success("✅ 미국장 목표 비중이 성공적으로 저장되었습니다!")
+                            st.success("미국장 목표 비중이 성공적으로 저장되었습니다!")
                         time.sleep(1)
                         st.rerun()
 
     # 4-2. 백테스트 검증 Dual-Sortino 국면 적응형 최적 비중 원클릭 진단 & 적용
-    with st.expander("🧠 백테스트 검증 Dual-Sortino 국면 진단 & 최적 비중 자동 배분", expanded=False):
+    with st.expander("백테스트 검증 Dual-Sortino 국면 진단 & 최적 비중 자동 배분", expanded=False):
         st.caption(
             "4x1년 및 4x6개월 독립 백테스트 전 구간 승리(Sortino 2.52~5.82)로 검증된 **국면 적응형 듀얼-소티노(Regime-Adaptive Dual-Sortino)** "
             "엔진을 통해 현재 시장 브레드스(`breadth_ma15`) 국면을 진단하고 하방 반편차 대비 모멘텀 효율 최상위 종목으로 목표 비중을 최적화합니다."
@@ -396,10 +394,10 @@ def render_us_rebalance_section(key_prefix: str = "us_reb") -> None:
             ds_top_k = st.slider("집중 배분 상위 종목 수 (Top-K)", min_value=1, max_value=4, value=2, key=f"{key_prefix}_ds_topk")
         with ds_col2:
             st.write("")
-            btn_ds_preview = st.button("🔍 현재 국면 & Dual-Sortino 비중 진단", width="stretch", key=f"{key_prefix}_ds_prev_btn")
+            btn_ds_preview = st.button("현재 국면 & Dual-Sortino 비중 진단", width="stretch", key=f"{key_prefix}_ds_prev_btn")
         with ds_col3:
             st.write("")
-            btn_ds_apply = st.button("🚀 Dual-Sortino 최적 비중 즉시 적용", type="primary", width="stretch", key=f"{key_prefix}_ds_apply_btn")
+            btn_ds_apply = st.button("Dual-Sortino 최적 비중 즉시 적용", type="primary", width="stretch", key=f"{key_prefix}_ds_apply_btn")
 
         if btn_ds_preview or btn_ds_apply:
             with st.spinner("실시간 일봉 및 하방 반편차(Downside Risk) 기반 Dual-Sortino 최적 비중 산출 중..."):
@@ -411,13 +409,13 @@ def render_us_rebalance_section(key_prefix: str = "us_reb") -> None:
                 if ds_res and ds_res.get("status") == "ok":
                     st.session_state[f"{key_prefix}_ds_last_diag"] = ds_res
                     if btn_ds_apply:
-                        st.success(f"✅ Dual-Sortino 최적 목표 비중이 계좌 포트폴리오에 적용되었습니다! ({ds_res.get('regime_label')})")
+                        st.success(f"Dual-Sortino 최적 목표 비중이 계좌 포트폴리오에 적용되었습니다! ({ds_res.get('regime_label')})")
                         time.sleep(0.8)
                         st.rerun()
 
         ds_diag = st.session_state.get(f"{key_prefix}_ds_last_diag")
         if ds_diag:
-            st.info(f"📡 **현재 감지된 시장 국면**: {ds_diag.get('regime_label')} (15일 평균 브레드스: `{ds_diag.get('breadth_ma15')}`)")
+            st.info(f"**현재 감지된 시장 국면**: {ds_diag.get('regime_label')} (15일 평균 브레드스: `{ds_diag.get('breadth_ma15')}`)")
             rec_w = ds_diag.get("recommended_weights", {})
             sc_map = ds_diag.get("scores", {})
             ds_rows = []
@@ -436,13 +434,13 @@ def render_us_rebalance_section(key_prefix: str = "us_reb") -> None:
     st.divider()
 
     # 5. 리밸런싱 실행 제어
-    st.markdown("##### ⚡ 스마트 리밸런싱 진단 & 실행 제어")
+    st.markdown("##### 스마트 리밸런싱 진단 & 실행 제어")
     col_act1, col_act2 = st.columns([1.5, 2.5])
 
     with col_act1:
-        btn_plan = st.button("🔍 리밸런싱 계획 수립/새로고침", width="stretch", type="secondary", key=f"{key_prefix}_btn_plan")
+        btn_plan = st.button("리밸런싱 계획 수립/새로고침", width="stretch", type="secondary", key=f"{key_prefix}_btn_plan")
     with col_act2:
-        btn_execute = st.button("🚀 리밸런싱 즉시 실행 (정규장 주문)", width="stretch", type="primary", key=f"{key_prefix}_btn_exec")
+        btn_execute = st.button("리밸런싱 즉시 실행 (정규장 주문)", width="stretch", type="primary", key=f"{key_prefix}_btn_exec")
 
     # 계획 수립
     plan_res = api_post("/us-market/rebalance/plan", {"force_inflow_rebalance": False})
@@ -460,19 +458,19 @@ def render_us_rebalance_section(key_prefix: str = "us_reb") -> None:
 
     # 계획 표시
     if plan_res and plan_res.get("warning"):
-        st.warning(f"⚠️ {plan_res['warning']}")
+        st.warning(f"{plan_res['warning']}")
 
     if plan_res and plan_res.get("items"):
         trigger_t = plan_res.get("trigger_type", "")
         if trigger_t == "CASH_INFLOW":
             banner_cls = "recommendation-box"
-            tag_str = "💡 달러 신규 입금 감지 (기존 주식 매도 0건 — 양도소득세 없는 신규 달러 매수 우선)"
+            tag_str = "달러 신규 입금 감지 (기존 주식 매도 0건 — 양도소득세 없는 신규 달러 매수 우선)"
         elif trigger_t == "BAND_DRIFT":
             banner_cls = "recommendation-box-sell"
-            tag_str = "⚠️ 비중 허용오차(±5%p) 이탈 감지 (과비중 초과분 분할 매도 및 저비중 재배치)"
+            tag_str = "비중 허용오차(±5%p) 이탈 감지 (과비중 초과분 분할 매도 및 저비중 재배치)"
         else:
             banner_cls = "recommendation-box"
-            tag_str = "📋 목표 비중 채움 리밸런싱"
+            tag_str = "목표 비중 채움 리밸런싱"
 
         st.markdown(
             f'<div class="{banner_cls}" style="margin-bottom:15px;">'
@@ -484,7 +482,7 @@ def render_us_rebalance_section(key_prefix: str = "us_reb") -> None:
 
         p_col1, p_col2 = st.columns(2)
         with p_col1:
-            st.markdown("###### 🔴 매도 예정 (과비중 슬림화)")
+            st.markdown("###### 매도 예정 (과비중 슬림화)")
             sells = [it for it in plan_res["items"] if it["action"] == "SELL"]
             if sells:
                 for s in sells:
@@ -496,7 +494,7 @@ def render_us_rebalance_section(key_prefix: str = "us_reb") -> None:
                 st.caption("매도 예정 내역 없음 (세금 발생 없음)")
 
         with p_col2:
-            st.markdown("###### 🟢 매수 예정 (저비중 채움)")
+            st.markdown("###### 매수 예정 (저비중 채움)")
             buys = [it for it in plan_res["items"] if it["action"] == "BUY"]
             if buys:
                 for b in buys:
@@ -517,11 +515,11 @@ def render_us_rebalance_section(key_prefix: str = "us_reb") -> None:
 
 
 # =========================================================================
-# 2. ⚡ 글로벌 뉴스 서프라이즈 컴포넌트
+# 2. 글로벌 뉴스 서프라이즈 컴포넌트
 # =========================================================================
 def render_us_news_surprise_section(key_prefix: str = "us_news") -> None:
     """글로벌 뉴스 모니터링 종목 관리 및 AI Surprise 점수 분석/알림 피드."""
-    st.subheader("⚡ 글로벌 뉴스 서프라이즈 인텔리전스")
+    st.subheader("글로벌 뉴스 서프라이즈 인텔리전스")
     st.caption(
         "로이터(Reuters), 블룸버그(Bloomberg) 등 주요 외신 뉴스를 실시간 수집 및 사건 단위로 자동 군집화(Clustering)하고, "
         "모니터링 중인 종목의 **Surprise 점수(0~100점)**가 기준선 이상일 때 핵심 요약을 텔레그램으로 전달합니다."
@@ -529,9 +527,9 @@ def render_us_news_surprise_section(key_prefix: str = "us_news") -> None:
 
     # ── 뉴스 모니터링 종목 관리 패널 ──────────────────────────────────────
     news_watchlist = api_get("/us-market/news-watchlist", timeout=10) or []
-    with st.expander(f"📡 뉴스 모니터링 종목 관리 (현재 {len(news_watchlist)}종목)", expanded=True):
+    with st.expander(f"뉴스 모니터링 종목 관리 (현재 {len(news_watchlist)}종목)", expanded=True):
         st.caption(
-            "🛡️ **포트폴리오 등록 종목**은 자동으로 뉴스 모니터링에 등록·유지되며(포트폴리오에서 제외 시 자동 해제), "
+            "**포트폴리오 등록 종목**은 자동으로 뉴스 모니터링에 등록·유지되며(포트폴리오에서 제외 시 자동 해제), "
             "별도로 관심 종목을 수동 추가하거나 개별 삭제 버튼으로 언제든 정리할 수 있습니다."
         )
 
@@ -550,7 +548,7 @@ def render_us_news_surprise_section(key_prefix: str = "us_news") -> None:
             ).strip()
             add_c3.write("")
             add_c3.write("")
-            add_submitted = add_c3.form_submit_button("➕ 모니터링 추가", type="secondary", width="stretch")
+            add_submitted = add_c3.form_submit_button("모니터링 추가", type="secondary", width="stretch")
             if add_submitted:
                 if not new_sym:
                     st.warning("추가할 티커 심볼을 입력하세요.")
@@ -575,11 +573,11 @@ def render_us_news_surprise_section(key_prefix: str = "us_news") -> None:
                     in_port = bool(item.get("in_portfolio", False))
                     with row_cols[col_idx]:
                         inner_c1, inner_c2 = st.columns([2.6, 1.1])
-                        badge_txt = "🛡️ 포트폴리오 자동" if in_port else "📌 수동 등록"
+                        badge_txt = "포트폴리오 자동" if in_port else "수동 등록"
                         inner_c1.markdown(f"**{sym}** · {nm}  \n<span style='font-size:0.78rem; color:#9ca3af;'>{badge_txt}</span>", unsafe_allow_html=True)
                         if in_port:
                             inner_c2.button(
-                                "🔒 자동",
+                                "자동",
                                 key=f"{key_prefix}_locked_{sym}",
                                 disabled=True,
                                 help="포트폴리오 등록 종목은 자동으로 유지됩니다 (포트폴리오에서 제외 시 자동 해제).",
@@ -587,7 +585,7 @@ def render_us_news_surprise_section(key_prefix: str = "us_news") -> None:
                             )
                         else:
                             if inner_c2.button(
-                                "🗑️ 삭제",
+                                "삭제",
                                 key=f"{key_prefix}_del_news_{sym}",
                                 help=f"'{sym}' 뉴스 모니터링에서 제외",
                                 width="stretch",
@@ -625,7 +623,7 @@ def render_us_news_surprise_section(key_prefix: str = "us_news") -> None:
     with ctrl_col3:
         st.write("")
         st.write("")
-        if st.button("⚡ 뉴스 즉시 스캔 & 분석", type="primary", width="stretch", key=f"{key_prefix}_btn_scan"):
+        if st.button("뉴스 즉시 스캔 & 분석", type="primary", width="stretch", key=f"{key_prefix}_btn_scan"):
             with st.spinner("글로벌 뉴스 수집, 사건 군집화 및 AI 서프라이즈 점수 산출 중..."):
                 scan_res = api_post(
                     "/us-market/scan-news",
@@ -643,7 +641,7 @@ def render_us_news_surprise_section(key_prefix: str = "us_news") -> None:
                     filtered = scan_res.get("filtered_count", 0)
                     avg_s = scan_res.get("average_score", 0.0)
                     st.success(
-                        f"스캔 완료: 총 {total_art}개 기사 ➔ {clusters_n}개 사건 군집화 (평균 {avg_s}점) | "
+                        f"스캔 완료: 총 {total_art}개 기사 {clusters_n}개 사건 군집화 (평균 {avg_s}점) | "
                         f"기준선({threshold_slider}점) 이상 {alerted}건 서프라이즈 포착 (일상 시황 {filtered}건 정상 제외)"
                     )
                     time.sleep(1)
@@ -663,7 +661,7 @@ def render_us_news_surprise_section(key_prefix: str = "us_news") -> None:
     news_alerts = api_get(url, timeout=10) or []
 
     if news_alerts:
-        st.markdown(f"##### 📢 포착된 서프라이즈 뉴스 피드 (최근 {len(news_alerts)}건)")
+        st.markdown(f"##### 포착된 서프라이즈 뉴스 피드 (최근 {len(news_alerts)}건)")
         st.caption("ℹ️ 일상적인 시황·칼럼 등 평범한 뉴스(15~60점대)는 AI가 노이즈로 자동 제외하며, 시장 컨센서스 괴리도가 기준선(75점) 이상인 핵심 서프라이즈 이슈만 선별하여 보관 및 알림을 제공합니다.")
         for n_item in news_alerts:
             n_sym = n_item.get("symbol", "")
@@ -729,12 +727,12 @@ def render_us_news_surprise_section(key_prefix: str = "us_news") -> None:
     else:
         st.info(
             f"아직 기준선({threshold_slider}점) 이상의 서프라이즈 뉴스가 포착되지 않았습니다.\n\n"
-            f"우측 상단의 **'⚡ 뉴스 즉시 스캔 & 분석'** 버튼을 눌러 글로벌 뉴스를 즉시 수집하고 분석해 보세요!"
+            f"우측 상단의 **'뉴스 즉시 스캔 & 분석'** 버튼을 눌러 글로벌 뉴스를 즉시 수집하고 분석해 보세요!"
         )
 
 
 # =========================================================================
-# 3. 📈 30분 실시간 시그널 보드 컴포넌트
+# 3. 30분 실시간 시그널 보드 컴포넌트
 # =========================================================================
 def render_us_signals_board_section(key_prefix: str = "us_board") -> None:
     """30분봉 스윙 시그널, 볼린저 밴드, RSI 및 손절/익절 감시 보드."""
@@ -742,8 +740,8 @@ def render_us_signals_board_section(key_prefix: str = "us_board") -> None:
 
     if not watchlist:
         st.info(
-            "📌 현재 등록된 미국장 모니터링 종목이 없습니다.\n\n"
-            "**[종목 관리]**에서 종목(예: AAPL, NVDA, TSLA 등)을 추가하거나 "
+            "현재 등록된 미국장 모니터링 종목이 없습니다.\n\n"
+            "**[관심종목 관리]**에서 종목(예: AAPL, NVDA, TSLA 등)을 추가하거나 "
             "원클릭 프리셋으로 주요 빅테크 종목들을 간편하게 등록해 보세요!"
         )
         return
@@ -781,7 +779,7 @@ def render_us_signals_board_section(key_prefix: str = "us_board") -> None:
     # 긴급 알림 배너 (손절 / 트레일링 익절)
     if alerts_to_show:
         for sym, alert_reason in alerts_to_show:
-            st.error(f"🚨 **[{sym}]** {alert_reason}")
+            st.error(f"**[{sym}]** {alert_reason}")
 
     # 메트릭 행
     m1, m2, m3, m4 = st.columns(4)
@@ -803,7 +801,7 @@ def render_us_signals_board_section(key_prefix: str = "us_board") -> None:
     # 필터링 라디오
     filter_action = st.radio(
         "시그널 필터",
-        ["전체 보기", "🟢 매수(BUY)", "🔴 매도/경고(SELL)", "🟡 관망(HOLD)"],
+        ["전체 보기", "매수(BUY)", "매도/경고(SELL)", "관망(HOLD)"],
         horizontal=True,
         label_visibility="collapsed",
         key=f"{key_prefix}_filter_action",
@@ -825,32 +823,32 @@ def render_us_signals_board_section(key_prefix: str = "us_board") -> None:
         price = sig.get("price") or 0.0
         change_pct = sig.get("change_pct")
         exit_trigger = sig.get("exit_trigger", "NONE")
-        reason = sig.get("reason") or "아직 스캔되지 않음 ('⚡ 전체 스캔' 클릭)"
+        reason = sig.get("reason") or "아직 스캔되지 않음 ('전체 스캔' 클릭)"
         scanned_ts = sig.get("ts")
 
         # 필터 적용
-        if filter_action == "🟢 매수(BUY)" and action != "BUY":
+        if filter_action == "매수(BUY)" and action != "BUY":
             continue
-        if filter_action == "🔴 매도/경고(SELL)" and action != "SELL" and exit_trigger == "NONE":
+        if filter_action == "매도/경고(SELL)" and action != "SELL" and exit_trigger == "NONE":
             continue
-        if filter_action == "🟡 관망(HOLD)" and action != "HOLD":
+        if filter_action == "관망(HOLD)" and action != "HOLD":
             continue
 
         # 뱃지 결정
         if exit_trigger == "STOP_LOSS":
-            action_badge = '<span class="badge badge-exit-stop">🚨 긴급 손절선 도달</span>'
+            action_badge = '<span class="badge badge-exit-stop">긴급 손절선 도달</span>'
             rec_box_class = "recommendation-box-sell"
         elif exit_trigger == "TRAILING_TAKE_PROFIT":
-            action_badge = '<span class="badge badge-exit-tp">🎯 트레일링 분할익절</span>'
+            action_badge = '<span class="badge badge-exit-tp">트레일링 분할익절</span>'
             rec_box_class = "recommendation-box-sell"
         elif action == "BUY":
-            action_badge = f'<span class="badge {"badge-buy-strong" if strength >= 0.6 else "badge-buy"}">🟢 BUY ({int(strength*100)}%)</span>'
+            action_badge = f'<span class="badge {"badge-buy-strong" if strength >= 0.6 else "badge-buy"}">BUY ({int(strength*100)}%)</span>'
             rec_box_class = "recommendation-box"
         elif action == "SELL":
-            action_badge = f'<span class="badge {"badge-sell-strong" if strength >= 0.6 else "badge-sell"}">🔴 SELL ({int(strength*100)}%)</span>'
+            action_badge = f'<span class="badge {"badge-sell-strong" if strength >= 0.6 else "badge-sell"}">SELL ({int(strength*100)}%)</span>'
             rec_box_class = "recommendation-box-sell"
         else:
-            action_badge = '<span class="badge badge-hold">🟡 HOLD (관망)</span>'
+            action_badge = '<span class="badge badge-hold">HOLD (관망)</span>'
             rec_box_class = "recommendation-box-neutral"
 
         # 보유 손익 계산
@@ -887,14 +885,14 @@ def render_us_signals_board_section(key_prefix: str = "us_board") -> None:
             f'{holding_str}'
             f'</div>'
             f'<div class="{rec_box_class}">'
-            f'💡 {reason}'
+            f'{reason}'
             f'</div>'
             f'</div>'
         )
         st.html(card_html)
 
         # 개별 종목 인터랙티브 차트 및 상세 분석 펼치기
-        with st.expander(f"📈 {sym} 30분봉 차트 & 퀀트 지표 세부 분석", expanded=False):
+        with st.expander(f"{sym} 30분봉 차트 & 퀀트 지표 세부 분석", expanded=False):
             chart_data = api_get(f"/us-market/chart/{sym}", timeout=15)
             if chart_data and chart_data.get("bars_30m"):
                 bars = chart_data["bars_30m"]
@@ -1012,20 +1010,20 @@ def render_us_signals_board_section(key_prefix: str = "us_board") -> None:
 
 
 # =========================================================================
-# 4. 💼 관심 & 모니터링 종목 관리 컴포넌트
+# 4. 관심 & 모니터링 종목 관리 컴포넌트
 # =========================================================================
 def render_us_watchlist_manage_section(key_prefix: str = "us_manage") -> None:
     """미국장 모니터링 종목 추가, 원클릭 프리셋 및 손절/익절 감시 평단가 설정."""
-    st.subheader("💼 30분 시그널 모니터링 종목 관리")
+    st.subheader("30분 시그널 모니터링 종목 관리")
     st.caption("30분 시그널 보드에서 추적할 관심 종목을 등록하거나, 보유 평단가($)를 입력하여 손절·익절 지표를 확인하세요.")
     st.info(
-        "💡 **관심사 분리 안내**: 이 탭은 **30분 시그널 보드용 모니터링 종목(`us_watchlist`)** 전용 공간입니다. "
-        "실제 계좌의 자산배분 포트폴리오 종목 편입·제외는 **[⚖️ 자산배분 & 자동 리밸런싱]** 탭에서, "
-        "글로벌 뉴스 모니터링 종목 추가·삭제는 **[⚡ 글로벌 뉴스 서프라이즈]** 탭에서 관리됩니다."
+        "**관심사 분리 안내**: 이 탭은 **30분 시그널 보드용 모니터링 종목(`us_watchlist`)** 전용 공간입니다. "
+        "실제 계좌의 자산배분 포트폴리오 종목 편입·제외는 **[자산배분 · 리밸런싱]** 탭에서, "
+        "글로벌 뉴스 모니터링 종목 추가·삭제는 **[글로벌 인사이트 > 글로벌 뉴스 서프라이즈]**에서 관리됩니다."
     )
 
     # 원클릭 프리셋 버튼
-    st.markdown("##### 🚀 원클릭 테마 프리셋 일괄 추가")
+    st.markdown("##### 원클릭 테마 프리셋 일괄 추가")
     p_col1, p_col2, p_col3 = st.columns(3)
 
     PRESET_GROUPS = {
@@ -1034,19 +1032,19 @@ def render_us_watchlist_manage_section(key_prefix: str = "us_manage") -> None:
         "etf_div": [("SPY", "SPDR S&P 500"), ("QQQ", "Invesco QQQ"), ("SCHD", "Schwab US Dividend"), ("GLD", "SPDR Gold")],
     }
 
-    if p_col1.button("🌟 빅테크 Top 7", width="stretch", help="AAPL, MSFT, NVDA, GOOGL, AMZN, META, TSLA", key=f"{key_prefix}_preset_bigtech"):
+    if p_col1.button("빅테크 Top 7", width="stretch", help="AAPL, MSFT, NVDA, GOOGL, AMZN, META, TSLA", key=f"{key_prefix}_preset_bigtech"):
         for s, n in PRESET_GROUPS["bigtech"]:
             api_post("/us-market/watchlist", {"symbol": s, "name": n})
         st.toast("빅테크 7개 종목이 등록되었습니다.")
         st.rerun()
 
-    if p_col2.button("⚡ AI 반도체 & 전력 인프라", width="stretch", help="NVDA, TSM, AVGO, AMD, VST, CEG", key=f"{key_prefix}_preset_ai"):
+    if p_col2.button("AI 반도체 & 전력 인프라", width="stretch", help="NVDA, TSM, AVGO, AMD, VST, CEG", key=f"{key_prefix}_preset_ai"):
         for s, n in PRESET_GROUPS["ai_semi"]:
             api_post("/us-market/watchlist", {"symbol": s, "name": n})
         st.toast("AI 반도체 및 전력 인프라 종목이 등록되었습니다.")
         st.rerun()
 
-    if p_col3.button("💰 지수 & 배당 ETF", width="stretch", help="SPY, QQQ, SCHD, GLD", key=f"{key_prefix}_preset_etf"):
+    if p_col3.button("지수 & 배당 ETF", width="stretch", help="SPY, QQQ, SCHD, GLD", key=f"{key_prefix}_preset_etf"):
         for s, n in PRESET_GROUPS["etf_div"]:
             api_post("/us-market/watchlist", {"symbol": s, "name": n})
         st.toast("대표 지수 및 배당 ETF가 등록되었습니다.")
@@ -1056,7 +1054,7 @@ def render_us_watchlist_manage_section(key_prefix: str = "us_manage") -> None:
 
     # 개별 종목 수동 등록 / 수정 폼
     with st.form(f"{key_prefix}_add_us_symbol_form", clear_on_submit=True):
-        st.markdown("##### ➕ 시그널 모니터링 종목 추가 / 손절·익절 감시 평단가 설정")
+        st.markdown("##### 시그널 모니터링 종목 추가 / 손절·익절 감시 평단가 설정")
         f1, f2 = st.columns(2)
         sym_input = f1.text_input("미국 티커 (예: AAPL, NVDA, TSLA, PLTR 등)", placeholder="티커 심볼 입력").strip().upper()
         name_input = f2.text_input("종목명 (선택, 비워두면 자동 조회)", placeholder="예: Apple Inc.")
@@ -1068,7 +1066,7 @@ def render_us_watchlist_manage_section(key_prefix: str = "us_manage") -> None:
         notes_input = st.text_input("메모 / 투자 아이디어 (선택)", placeholder="예: 30분봉 눌림목 반등 시 분할 매수 예정")
         alert_toggle_input = st.checkbox("이 종목의 시그널 텔레그램 푸시 알림 받기", value=True)
 
-        submitted = st.form_submit_button("💾 모니터링 종목 저장 / 등록", type="primary", width="stretch")
+        submitted = st.form_submit_button("모니터링 종목 저장 / 등록", type="primary", width="stretch")
         if submitted:
             if not sym_input:
                 st.error("티커 심볼을 입력하세요.")
@@ -1089,7 +1087,7 @@ def render_us_watchlist_manage_section(key_prefix: str = "us_manage") -> None:
     st.divider()
 
     # 등록된 종목 목록 테이블 및 삭제 제어
-    st.markdown("##### 📋 현재 등록된 시그널 모니터링 종목 목록")
+    st.markdown("##### 현재 등록된 시그널 모니터링 종목 목록")
     current_list = api_get("/us-market/watchlist", timeout=10) or []
     if current_list:
         rows_to_render = []
@@ -1100,7 +1098,7 @@ def render_us_watchlist_manage_section(key_prefix: str = "us_manage") -> None:
                 "섹터": it.get("sector") or "-",
                 "내 평단가": f"${it['avg_entry_price']:,.2f}" if it.get("avg_entry_price") else "-",
                 "보유 수량": f"{it.get('held_qty', 0):.1f}주" if it.get("held_qty") else "-",
-                "알림": "🔔 ON" if it.get("alert_enabled", 1) else "🔕 OFF",
+                "알림": "ON" if it.get("alert_enabled", 1) else "OFF",
                 "메모": it.get("notes") or "",
             })
         st.dataframe(pd.DataFrame(rows_to_render), width="stretch", hide_index=True)
@@ -1112,7 +1110,7 @@ def render_us_watchlist_manage_section(key_prefix: str = "us_manage") -> None:
         with del_col2:
             st.write("")
             st.write("")
-            if st.button("🗑️ 선택 종목 삭제", width="stretch", key=f"{key_prefix}_btn_delete"):
+            if st.button("선택 종목 삭제", width="stretch", key=f"{key_prefix}_btn_delete"):
                 res = api_delete(f"/us-market/watchlist/{sym_to_delete}")
                 if res and res.get("status") == "deleted":
                     st.toast(f"'{sym_to_delete}' 종목이 삭제되었습니다.")
@@ -1122,11 +1120,11 @@ def render_us_watchlist_manage_section(key_prefix: str = "us_manage") -> None:
 
 
 # =========================================================================
-# 5. 🧾 시그널 복기 로그 타임라인
+# 5. 시그널 복기 로그 타임라인
 # =========================================================================
 def render_us_history_section(key_prefix: str = "us_hist") -> None:
     """30분 시그널 판정 이력 및 복기 로그."""
-    st.subheader("🧾 30분 시그널 판정 이력 & 복기 로그")
+    st.subheader("30분 시그널 판정 이력 & 복기 로그")
     st.caption("매 30분 사이클마다 생성된 매수/매도/손절/익절 판단 기록을 확인합니다.")
 
     hist_sym_filter = st.text_input("종목 심볼로 검색 (전체는 'ALL' 입력)", value="ALL", key=f"{key_prefix}_hist_filter").strip().upper()
@@ -1146,14 +1144,14 @@ def render_us_history_section(key_prefix: str = "us_hist") -> None:
             strg = int((row.get("strength") or 0.0) * 100)
             ex = row.get("exit_trigger", "NONE")
             if ex == "STOP_LOSS":
-                return "🚨 손절선 도달"
+                return "손절선 도달"
             elif ex == "TRAILING_TAKE_PROFIT":
-                return "🎯 트레일링 익절"
+                return "트레일링 익절"
             elif act == "BUY":
-                return f"🟢 BUY ({strg}%)"
+                return f"BUY ({strg}%)"
             elif act == "SELL":
-                return f"🔴 SELL ({strg}%)"
-            return f"🟡 HOLD ({strg}%)"
+                return f"SELL ({strg}%)"
+            return f"HOLD ({strg}%)"
 
         df_hist["최종 시그널"] = df_hist.apply(fmt_action, axis=1)
         df_hist["판단 근거"] = df_hist["reason"]
@@ -1165,16 +1163,16 @@ def render_us_history_section(key_prefix: str = "us_hist") -> None:
 
 
 # =========================================================================
-# 6. 🔔 알림 및 텔레그램 연동 설정 컴포넌트
+# 6. 알림 및 텔레그램 연동 설정 컴포넌트
 # =========================================================================
 def render_us_telegram_settings_section(key_prefix: str = "us_tg") -> None:
     """텔레그램 봇 토큰/채팅 ID 설정 및 미국장 리스크 파라미터 안내."""
-    st.subheader("🔔 실시간 알림 & 텔레그램 연동 설정")
+    st.subheader("실시간 알림 & 텔레그램 연동 설정")
     st.caption("한국 시각 야간 미국 정규장 운영 중 스마트폰 텔레그램으로 시그널 및 리밸런싱 브리핑을 수신합니다.")
 
     c_cfg1, c_cfg2 = st.columns(2)
     with c_cfg1:
-        st.markdown("##### 📱 텔레그램 봇 연동")
+        st.markdown("##### 텔레그램 봇 연동")
         from core.config import settings
         tg_token_env = getattr(settings, "TELEGRAM_BOT_TOKEN", "") or os.getenv("TELEGRAM_BOT_TOKEN") or ""
         tg_chat_env = getattr(settings, "TELEGRAM_CHAT_ID", "") or os.getenv("TELEGRAM_CHAT_ID") or ""
@@ -1184,26 +1182,26 @@ def render_us_telegram_settings_section(key_prefix: str = "us_tg") -> None:
 
         btn_col1, btn_col2 = st.columns(2)
         with btn_col1:
-            if st.button("💾 설정 저장 (.env)", type="primary", width="stretch", key=f"{key_prefix}_btn_save"):
+            if st.button("설정 저장 (.env)", type="primary", width="stretch", key=f"{key_prefix}_btn_save"):
                 with st.spinner("설정 저장 중..."):
                     save_res = api_post("/us-market/telegram/save", {"token": tg_token_input, "chat_id": tg_chat_input})
                     if save_res and save_res.get("status") == "ok":
-                        st.success("✅ 텔레그램 설정이 .env에 성공적으로 저장되었습니다!")
+                        st.success("텔레그램 설정이 .env에 성공적으로 저장되었습니다!")
                     else:
                         st.error("설정 저장 실패")
 
         with btn_col2:
-            if st.button("📨 테스트 메시지 전송", type="secondary", width="stretch", key=f"{key_prefix}_btn_test"):
+            if st.button("테스트 메시지 전송", type="secondary", width="stretch", key=f"{key_prefix}_btn_test"):
                 with st.spinner("테스트 메시지 발송 중..."):
                     test_res = api_post("/us-market/telegram/test", {"token": tg_token_input, "chat_id": tg_chat_input})
                     if test_res and test_res.get("status") == "ok":
-                        st.success("✅ 텔레그램 테스트 메시지가 정상 발송되었습니다! 스마트폰을 확인하세요.")
+                        st.success("텔레그램 테스트 메시지가 정상 발송되었습니다! 스마트폰을 확인하세요.")
                     else:
                         detail = test_res.get("detail", "봇 토큰과 채팅 ID를 확인하세요.") if isinstance(test_res, dict) else "발송 실패"
-                        st.error(f"❌ {detail}")
+                        st.error(f"{detail}")
 
     with c_cfg2:
-        st.markdown("##### 🔔 텔레그램 알림 발송 이벤트 트리거 (4종 한정)")
+        st.markdown("##### 텔레그램 알림 발송 이벤트 트리거 (4종 한정)")
         st.info(
             "- **1. 포트폴리오 리밸런싱 발생**: 리밸런싱 매매 집행 또는 목표 비중 리밸런싱 반영 시\n"
             "- **2. 실제 매수 체결**: 국내/해외 실제 매수 주문 체결 확정 시\n"
@@ -1214,19 +1212,19 @@ def render_us_telegram_settings_section(key_prefix: str = "us_tg") -> None:
 
 
 # =========================================================================
-# 7. 🚀 점수 기반 글로벌 유망 종목 발굴 & 포트폴리오 진화 컴포넌트
+# 7. 점수 기반 글로벌 유망 종목 발굴 & 포트폴리오 진화 컴포넌트
 # =========================================================================
 def render_us_discovery_section(key_prefix: str = "us_disc") -> None:
     """5대 멀티팩터(0~100점) 기반 글로벌 주도 섹터 및 유망 종목 발굴 & 포트폴리오 진화 제안 섹션."""
-    st.subheader("🚀 점수 기반 글로벌 유망 종목 발굴 & 포트폴리오 진화 엔진")
+    st.subheader("점수 기반 글로벌 유망 종목 발굴 & 포트폴리오 진화 엔진")
     st.caption(
         "현재의 **고정종목관리 + 리밸런싱**을 초기값(`Init`)으로 삼아, "
         "**5대 멀티팩터 스코어링(총 100점 만점)**을 통해 글로벌 주도 섹터 및 유망 미국 종목을 능동적으로 발굴하고 "
-        "포트폴리오 목표비중 진화(`Init ➔ AI 발굴 편입`)를 제안합니다."
+        "포트폴리오 목표비중 진화(`Init → AI 발굴 편입`)를 제안합니다."
     )
     st.markdown(
         '<div style="background:rgba(16,185,129,0.08); border-left:4px solid #10b981; border-radius:8px; padding:10px 14px; font-size:0.88rem; margin-bottom:14px;">'
-        '<b>📐 [5대 멀티팩터 채점 체계 (총 100점 만점)]</b><br>'
+        '<b>[5대 멀티팩터 채점 체계 (총 100점 만점)]</b><br>'
         '① <b>퀀트 & 기술적 모멘텀 (25점)</b>: 추세 정배열(SMA20/60), 위험조정 샤프지수, 3개월 모멘텀, RSI/거래량 수급 &nbsp;|&nbsp; '
         '② <b>월가 컨센서스 & 리포트 (25점)</b>: 목표주가 괴리율(Upside %), 투자의견(Strong Buy/Buy), 리서치 커버리지 &nbsp;|&nbsp; '
         '③ <b>글로벌 판 & 주도 섹터 상대강도 (20점)</b>: S&P 500 섹터 ETF의 SPY 대비 초과수익률(RS) &nbsp;|&nbsp; '
@@ -1239,7 +1237,7 @@ def render_us_discovery_section(key_prefix: str = "us_disc") -> None:
     c_top1, c_top2, c_top3 = st.columns([2, 2, 1.5])
     with c_top3:
         force_rf = st.button(
-            "🔄 글로벌 섹터 & 종목 점수 재계산",
+            "글로벌 섹터 & 종목 점수 재계산",
             type="primary",
             width="stretch",
             key=f"{key_prefix}_btn_refresh",
@@ -1259,7 +1257,7 @@ def render_us_discovery_section(key_prefix: str = "us_disc") -> None:
     top_new_picks = disc_data.get("top_new_picks", [])
 
     # 1. 글로벌 판 & S&P 500 주도 섹터 리더보드
-    st.markdown(f"##### 🌍 글로벌 판 진단: S&P 500 섹터 상대강도(vs SPY) 리더보드 (기준: {fmt_kst(scored_at)})")
+    st.markdown(f"##### 글로벌 판 진단: S&P 500 섹터 상대강도(vs SPY) 리더보드 (기준: {fmt_kst(scored_at)})")
     if sector_leaders:
         sec_rows = []
         for s in sector_leaders:
@@ -1273,7 +1271,7 @@ def render_us_discovery_section(key_prefix: str = "us_disc") -> None:
                 "SPY 대비 1M 상대강도": f"{s.get('rel_strength_1m', 0):+.2f}%p",
                 "3개월 수익률": f"{s.get('return_3m_pct', 0):+.2f}%",
                 "SPY 대비 3M 상대강도": f"{s.get('rel_strength_3m', 0):+.2f}%p",
-                "추세": "📈 정배열 상승" if s.get("is_uptrend") else "➖ 조정/횡보",
+                "추세": "정배열 상승" if s.get("is_uptrend") else "조정/횡보",
             })
         st.dataframe(pd.DataFrame(sec_rows), width="stretch", hide_index=True)
 
@@ -1281,7 +1279,7 @@ def render_us_discovery_section(key_prefix: str = "us_disc") -> None:
 
     # 2. 신규 발굴 Top 추천 카드 (미보유 주도주)
     if top_new_picks:
-        st.markdown("##### 🌟 AI 발굴 엔진 포착 — 신규 편입 유망 글로벌 주도주 Top Picks (현재 미보유)")
+        st.markdown("##### AI 발굴 엔진 포착 — 신규 편입 유망 글로벌 주도주 Top Picks (현재 미보유)")
         cols_pick = st.columns(min(3, len(top_new_picks)))
         for idx, pick in enumerate(top_new_picks[:3]):
             with cols_pick[idx]:
@@ -1304,21 +1302,21 @@ def render_us_discovery_section(key_prefix: str = "us_disc") -> None:
                     f'섹터 {pick.get("sector_macro_pts")}/20 · 밸류 {pick.get("valuation_pts")}/15 · 뉴스 {pick.get("news_surprise_pts")}/15'
                     f'</div>'
                     f'<div style="margin-top:8px; background:rgba(16,185,129,0.1); padding:6px 10px; border-radius:6px; font-size:0.82rem;">'
-                    f'💡 {pick.get("thesis", "")}'
+                    f'{pick.get("thesis", "")}'
                     f'</div>'
                     f'</div>'
                 )
                 st.html(card_html)
 
     # 3. 전체 종목 5대 팩터 스코어링 랭킹 테이블
-    st.markdown("##### 🏆 미국 유망 종목 5대 멀티팩터 스코어링 전체 랭킹")
+    st.markdown("##### 미국 유망 종목 5대 멀티팩터 스코어링 전체 랭킹")
     all_sectors = ["전체 섹터"] + sorted({c.get("sector", "기타") for c in candidates})
     with c_top1:
         sel_sector = st.selectbox("섹터별 필터", all_sectors, key=f"{key_prefix}_sec_filter")
     with c_top2:
         sel_hold = st.selectbox(
             "보유 상태 필터",
-            ["전체 종목", "🌟 신규 발굴 후보 (미보유)", "🛡️ 현재 포트폴리오 보유 (Init)"],
+            ["전체 종목", "신규 발굴 후보 (미보유)", "현재 포트폴리오 보유 (Init)"],
             key=f"{key_prefix}_hold_filter",
         )
 
@@ -1326,9 +1324,9 @@ def render_us_discovery_section(key_prefix: str = "us_disc") -> None:
     for c in candidates:
         if sel_sector != "전체 섹터" and c.get("sector") != sel_sector:
             continue
-        if sel_hold == "🌟 신규 발굴 후보 (미보유)" and c.get("is_in_portfolio"):
+        if sel_hold == "신규 발굴 후보 (미보유)" and c.get("is_in_portfolio"):
             continue
-        if sel_hold == "🛡️ 현재 포트폴리오 보유 (Init)" and not c.get("is_in_portfolio"):
+        if sel_hold == "현재 포트폴리오 보유 (Init)" and not c.get("is_in_portfolio"):
             continue
         filtered_cands.append(c)
 
@@ -1342,7 +1340,7 @@ def render_us_discovery_section(key_prefix: str = "us_disc") -> None:
             "섹터": c.get("sector", ""),
             "종합점수(100)": c.get("total_score", 0.0),
             "등급": c.get("grade", ""),
-            "포트폴리오": f"🛡️ 보유 ({c.get('current_target_weight', 0)*100:.1f}%)" if c.get("is_in_portfolio") else "🌟 미보유 후보",
+            "포트폴리오": f"보유 ({c.get('current_target_weight', 0)*100:.1f}%)" if c.get("is_in_portfolio") else "미보유 후보",
             "퀀트(25)": c.get("quant_tech_pts", 0.0),
             "월가컨센(25)": c.get("consensus_pts", 0.0),
             "섹터(20)": c.get("sector_macro_pts", 0.0),
@@ -1362,8 +1360,8 @@ def render_us_discovery_section(key_prefix: str = "us_disc") -> None:
 
     st.divider()
 
-    # 4. 포트폴리오 진화 제안 (Init 고정 종목 ➔ AI 발굴 유망주 편입)
-    st.markdown("##### 🧬 스마트 포트폴리오 진화 제안 (`Init 고정포트` ➔ `AI 발굴 유망주 편입`)")
+    # 4. 포트폴리오 진화 제안 (Init 고정 종목 AI 발굴 유망주 편입)
+    st.markdown("##### 스마트 포트폴리오 진화 제안 (`Init 고정포트` → `AI 발굴 유망주 편입`)")
     st.caption(
         "기존 보유 종목(Init)은 강제 손절/청산 없이 코어로 안전하게 유지하면서, "
         "발굴 엔진이 찾아낸 최상위 글로벌 주도주를 목표 비중에 편입(ADD)하여 향후 달러 입금분 및 리밸런싱 재원이 자연스럽게 유입되도록 설계합니다."
@@ -1387,7 +1385,7 @@ def render_us_discovery_section(key_prefix: str = "us_disc") -> None:
     if proposal and proposal.get("items"):
         st.markdown(
             f'<div class="recommendation-box" style="margin-bottom:12px;">'
-            f'<b>💡 포트폴리오 진화 제안 요약</b><br>'
+            f'<b>포트폴리오 진화 제안 요약</b><br>'
             f'<span style="font-size:0.9rem;">{proposal.get("summary_reason", "")}</span>'
             f'</div>',
             unsafe_allow_html=True,
@@ -1412,7 +1410,7 @@ def render_us_discovery_section(key_prefix: str = "us_disc") -> None:
             st.write("")
             st.write("")
             if st.button(
-                "🚀 발굴 종목 포함 목표비중 즉시 적용",
+                "발굴 종목 포함 목표비중 즉시 적용",
                 type="primary",
                 width="stretch",
                 key=f"{key_prefix}_apply_evolution_btn",
@@ -1424,8 +1422,8 @@ def render_us_discovery_section(key_prefix: str = "us_disc") -> None:
                         if res and res.get("status") == "ok":
                             added_str = ", ".join(proposal.get("added_symbols", []))
                             st.success(
-                                f"✅ 포트폴리오 진화 완료! 신규 발굴 종목({added_str})이 목표 비중 및 워치리스트에 편입되었습니다. "
-                                f"[⚖️ 자산배분 & 자동 리밸런싱] 탭에서 리밸런싱 계획을 바로 확인하실 수 있습니다."
+                                f"포트폴리오 진화 완료! 신규 발굴 종목({added_str})이 목표 비중 및 워치리스트에 편입되었습니다. "
+                                f"[메리츠 해외 자동매매 > 자산배분 · 리밸런싱] 탭에서 리밸런싱 계획을 바로 확인하실 수 있습니다."
                             )
                             time.sleep(1.2)
                             st.rerun()

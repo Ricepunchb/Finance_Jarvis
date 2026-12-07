@@ -18,11 +18,11 @@ API_BASE = os.environ.get("JARVIS_API_BASE", f"http://127.0.0.1:{settings.API_PO
 KST = timezone(timedelta(hours=9))
 
 REASON_LABELS = {
-    "STOP_LOSS": "🚨 손절",
-    "TRAILING_TAKE_PROFIT": "💰 트레일링 익절",
-    "swing_signal": "🌀 스윙 시그널",
-    "band_ceiling_forced_trim": "📉 밴드상한 강제축소",
-    "onboarding_tranche": "🧩 분할 온보딩",
+    "STOP_LOSS": "손절",
+    "TRAILING_TAKE_PROFIT": "트레일링 익절",
+    "swing_signal": "스윙 시그널",
+    "band_ceiling_forced_trim": "밴드상한 강제축소",
+    "onboarding_tranche": "분할 온보딩",
 }
 STATUS_LABELS = {
     "FILLED": "체결", "PARTIALLY_FILLED": "부분체결", "REJECTED": "거부", "CANCELLED": "취소",

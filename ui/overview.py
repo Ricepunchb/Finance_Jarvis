@@ -212,7 +212,7 @@ def _render_heatmap(data: Dict[str, Any], names: Dict[str, str]) -> None:
 
 def render(data: Dict[str, Any], names: Dict[str, str]) -> None:
     for w in data.get("warnings", []):
-        st.warning(w, icon="⚠️")
+        st.warning(w)
     _kpis(data["kpis"])
     rng = data["range"]
     st.caption(

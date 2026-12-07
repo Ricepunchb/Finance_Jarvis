@@ -10,10 +10,10 @@ from ui import theme
 from ui.common import KST, cached_get, clear_cache, fmt_krw, fmt_kst, fmt_pct, symbol_label
 
 STANCE_BADGE = {
-    "POSITIVE": "🟢 긍정 (매수)",
-    "NEUTRAL": "🟡 중립 (관망)",
-    "NEGATIVE": "🔴 부정 (주의)",
-    "CAUTION": "🟠 경계",
+    "POSITIVE": "긍정 (매수)",
+    "NEUTRAL": "중립 (관망)",
+    "NEGATIVE": "부정 (주의)",
+    "CAUTION": "경계",
 }
 
 
@@ -27,7 +27,7 @@ def render_digest_card(digest: Optional[Dict[str, Any]], names: Dict[str, str]) 
         <div style="background: rgba(30, 41, 59, 0.5); border: 1px solid rgba(148, 163, 184, 0.2);
                     border-radius: 12px; padding: 18px 22px; margin-bottom: 18px;">
             <div style="font-size: 1.15rem; font-weight: 700; color: #38bdf8; margin-bottom: 8px;">
-                💡 {digest.get('headline', '')}
+                {digest.get('headline', '')}
             </div>
         </div>
         """,
@@ -38,7 +38,7 @@ def render_digest_card(digest: Optional[Dict[str, Any]], names: Dict[str, str]) 
     with c1:
         themes = digest.get("themes") or []
         if themes:
-            st.markdown("##### 🏷️ 포착된 핵심 테마")
+            st.markdown("##### 포착된 핵심 테마")
             for t in themes:
                 with st.expander(f"**{t.get('theme')}** ({len(t.get('symbols', []))}개 종목 연관)"):
                     st.caption(f"근거: {t.get('evidence', '')}")
@@ -47,7 +47,7 @@ def render_digest_card(digest: Optional[Dict[str, Any]], names: Dict[str, str]) 
 
         notables = digest.get("notable_symbols") or []
         if notables:
-            st.markdown("##### 🌟 주목할 종목")
+            st.markdown("##### 주목할 종목")
             for n in notables:
                 sym_str = symbol_label(n.get("symbol", ""), names)
                 st_badge = STANCE_BADGE.get(n.get("stance", ""), n.get("stance", ""))
@@ -56,13 +56,13 @@ def render_digest_card(digest: Optional[Dict[str, Any]], names: Dict[str, str]) 
     with c2:
         risks = digest.get("risks") or []
         if risks:
-            st.markdown("##### ⚠️ 시장 및 업종 주요 리스크")
+            st.markdown("##### 시장 및 업종 주요 리스크")
             for r in risks:
                 st.markdown(f"- {r}")
 
         watch = digest.get("holdings_watch") or []
         if watch:
-            st.markdown("##### 🎯 현재 보유 종목 체크포인트")
+            st.markdown("##### 현재 보유 종목 체크포인트")
             for w in watch:
                 st.markdown(f"- {w}")
 
@@ -112,7 +112,7 @@ def render_broker_reports(reports: List[Dict[str, Any]], names: Dict[str, str]) 
             gap = (target_price - price_at_write) / price_at_write
             gap_str = f" (상승여력 {gap:+.1%})"
 
-        is_new_badge = "🆕 " if r.get("is_new") else ""
+        is_new_badge = "[신규] " if r.get("is_new") else ""
         header = f"{is_new_badge}[{broker}] {sym_name} — '{title}' | {stance_badge}"
 
         with st.expander(header):
@@ -141,12 +141,12 @@ def render_broker_reports(reports: List[Dict[str, Any]], names: Dict[str, str]) 
                 if cat:
                     st.markdown("**상승/개선 촉매:**")
                     for c in cat:
-                        st.markdown(f"- 📈 {c}")
+                        st.markdown(f"- {c}")
                 risks = analysis.get("risks") or []
                 if risks:
                     st.markdown("**리스크 / 우려 사항:**")
                     for rk in risks:
-                        st.markdown(f"- ⚠️ {rk}")
+                        st.markdown(f"- {rk}")
 
             content_text = r.get("content_text")
             if content_text:
@@ -156,10 +156,10 @@ def render_broker_reports(reports: List[Dict[str, Any]], names: Dict[str, str]) 
             links = []
             end_url = r.get("end_url") or r.get("url") or r.get("payload", {}).get("end_url")
             if end_url:
-                links.append(f"[🌐 네이버 증권 리포트 페이지]({end_url})")
+                links.append(f"[네이버 증권 리포트 페이지]({end_url})")
             attach_url = r.get("attach_url") or r.get("payload", {}).get("attach_url")
             if attach_url:
-                links.append(f"[📄 원문 PDF 다운로드]({attach_url})")
+                links.append(f"[원문 PDF 다운로드]({attach_url})")
             if links:
                 st.markdown(" · ".join(links))
 
@@ -210,11 +210,11 @@ def render_holding_news(holding_news: List[Dict[str, Any]], names: Dict[str, str
             score_badge = ""
             if score is not None:
                 if score > 0.15:
-                    score_badge = f"🟢 BUY (+{score:.2f})"
+                    score_badge = f"BUY (+{score:.2f})"
                 elif score < -0.15:
-                    score_badge = f"🔴 SELL ({score:.2f})"
+                    score_badge = f"SELL ({score:.2f})"
                 else:
-                    score_badge = f"🟡 HOLD ({score:.2f})"
+                    score_badge = f"HOLD ({score:.2f})"
 
             title_link = f"[{title}]({url})" if url else title
             st.markdown(f"- **{title_link}** `{score_badge}`")
@@ -244,7 +244,7 @@ def render_candidates(candidates: List[Dict[str, Any]], names: Dict[str, str]) -
             sem_str = f"{payload['components']['semantic']:.2f}"
 
         rows.append({
-            "숏리스트": "✅ 숏리스트" if payload.get("shortlisted") else "-",
+            "숏리스트": "숏리스트" if payload.get("shortlisted") else "-",
             "종목": symbol_label(sym, names),
             "관점": payload.get("angle_label") or c.get("title"),
             "복합점수": f"{payload.get('score', 0):.3f}" if payload.get("score") is not None else "-",
@@ -271,17 +271,17 @@ def render_symbol_timeline(symbol: str, names: Dict[str, str]) -> None:
         st.info(f"{symbol_label(symbol, names)} 종목에 대한 인사이트 기록이 없습니다.")
         return
 
-    st.markdown(f"#### 🔎 {symbol_label(symbol, names)} 인사이트 타임라인 (최근 {len(sym_data)}건)")
+    st.markdown(f"#### {symbol_label(symbol, names)} 인사이트 타임라인 (최근 {len(sym_data)}건)")
 
     for item in sym_data:
         kind = item.get("kind")
         batch_ts = item.get("batch_started_at")
         time_str = fmt_kst(batch_ts, "%Y-%m-%d %H:%M")
         kind_name = {
-            "broker_report": "📑 증권사 리포트",
-            "market_headline": "📰 시장 헤드라인",
-            "holding_news": "🗞️ 보유종목 뉴스",
-            "candidate": "🎯 발굴 후보",
+            "broker_report": "증권사 리포트",
+            "market_headline": "시장 헤드라인",
+            "holding_news": "보유종목 뉴스",
+            "candidate": "발굴 후보",
         }.get(kind, kind)
 
         payload = item.get("payload") or {}

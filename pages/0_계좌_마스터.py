@@ -33,7 +33,7 @@ from core.profile_manager import (
     trigger_engine_loop,
 )
 
-st.set_page_config(layout="wide", page_title="계좌 마스터 허브", page_icon="🏢")
+st.set_page_config(layout="wide", page_title="계좌 마스터 허브")
 
 # --- 커스텀 스타일 ---
 st.html(
@@ -97,12 +97,12 @@ st.html(
 # --- 헤더 영역 ---
 header_col1, header_col2 = st.columns([3, 1])
 with header_col1:
-    st.title("🏢 계좌 마스터 관제 허브")
-    st.caption("멀티 계좌 프로필(ISA / 실전 일반 / 모의투자) 실시간 구동 제어 및 종합 관제탑")
+    st.title("계좌 마스터 관제 허브")
+    st.caption("멀티 계좌 프로필(ISA / 실전 일반 / 모의투자 / 메리츠 해외) 실시간 구동 제어 및 종합 관제탑")
 
 with header_col2:
     st.write("")
-    if st.button("🔄 전체 상태 새로고침", width="stretch", type="secondary"):
+    if st.button("전체 상태 새로고침", width="stretch", type="secondary"):
         st.rerun()
 
 # --- 프로필 데이터 조회 ---
@@ -121,7 +121,7 @@ kpi_col1, kpi_col2, kpi_col3, kpi_col4 = st.columns(4)
 
 with kpi_col1:
     st.metric(
-        label="💼 총 운용자산 합계",
+        label="총 운용자산 합계",
         value=f"{total_holdings:,.0f} 원",
         help="가동 중인 모든 계좌의 주식/ETF 평가금액 합계",
     )
@@ -129,7 +129,7 @@ with kpi_col1:
 with kpi_col2:
     pnl_prefix = "+" if total_unrealized > 0 else ""
     st.metric(
-        label="📊 총 평가손익 합계",
+        label="총 평가손익 합계",
         value=f"{pnl_prefix}{total_unrealized:,.0f} 원",
         delta=f"{pnl_prefix}{total_unrealized:,.0f} 원" if total_unrealized != 0 else None,
         help="가동 중인 모든 계좌의 실시간 합산 미실현 손익",
@@ -137,7 +137,7 @@ with kpi_col2:
 
 with kpi_col3:
     st.metric(
-        label="🟢 가동 중 프로필",
+        label="가동 중 프로필",
         value=f"{running_profiles_count} / {total_profiles_count} 계좌",
         help="엔진과 대시보드가 모두 정상 가동 중인 프로필 수",
     )
@@ -145,7 +145,7 @@ with kpi_col3:
 with kpi_col4:
     active_display = next((p["display_name"] for p in profiles if p["is_active"]), active_prof)
     st.metric(
-        label="⭐ 기본 활성 프로필",
+        label="기본 활성 프로필",
         value=active_display,
         delta=f"ID: {active_prof}",
         help="현재 CLI 및 기본 .env에 바인딩된 프로필",
@@ -157,10 +157,10 @@ st.markdown("---")
 toolbar_col1, toolbar_col2, toolbar_col3 = st.columns([2, 1, 1])
 
 with toolbar_col1:
-    st.subheader("📋 계좌별 실시간 관제 및 제어")
+    st.subheader("계좌별 실시간 관제 및 제어")
 
 with toolbar_col2:
-    if st.button("🚀 미실행 계좌 일괄 기동", width="stretch", help="정지되어 있는 모든 계좌를 즉시 기동합니다."):
+    if st.button("미실행 계좌 일괄 기동", width="stretch", help="정지되어 있는 모든 계좌를 즉시 기동합니다."):
         with st.spinner("미실행 프로필을 기동하는 중..."):
             started_names = []
             for p in profiles:
@@ -180,11 +180,11 @@ with toolbar_col3:
         st.markdown(
             f'<a href="http://localhost:8500" target="_blank" style="text-decoration:none;">'
             f'<button style="width:100%; height:38px; border-radius:8px; background:#4f46e5; color:white; border:none; font-weight:600; cursor:pointer;">'
-            f'🌐 마스터 포털(:8500) 열기</button></a>',
+            f'마스터 포털(:8500) 열기</button></a>',
             unsafe_allow_html=True,
         )
     else:
-        if st.button("🏢 마스터 포털(:8500) 기동", width="stretch", help="모든 계좌를 꺼도 유지되는 24/7 전용 관제 포털을 기동합니다."):
+        if st.button("마스터 포털(:8500) 기동", width="stretch", help="모든 계좌를 꺼도 유지되는 24/7 전용 관제 포털을 기동합니다."):
             ok, msg = start_master_portal()
             if ok:
                 st.success(msg)
@@ -213,9 +213,9 @@ for p in profiles:
     card_border = "#10b981" if status_code == "running" else ("#f59e0b" if status_code != "stopped" else "rgba(127,127,127,0.25)")
     type_badge_html = '<span class="badge-mock">모의</span>' if is_mock else '<span class="badge-live">실전</span>'
     broker_badge_html = ' <span style="background:#7c3aed; color:white; padding:3px 8px; border-radius:6px; font-size:0.76rem; font-weight:bold; margin-right:6px;">메리츠증권</span>' if broker == "meritz" else ''
-    shadow_badge_html = ' <span style="background:#0891b2; color:white; padding:3px 8px; border-radius:6px; font-size:0.76rem; font-weight:bold; margin-right:6px;">🛡️ SHADOW (드라이런)</span>' if shadow_mode else ''
-    active_badge_html = ' <span class="badge-active">⭐ 기본 프로필</span>' if is_active else ''
-    current_badge_html = ' <span style="background:#6366f1; color:white; padding:3px 8px; border-radius:6px; font-size:0.76rem; font-weight:bold; margin-left:6px;">📍 현재 접속 중</span>' if is_current_view else ''
+    shadow_badge_html = ' <span style="background:#0891b2; color:white; padding:3px 8px; border-radius:6px; font-size:0.76rem; font-weight:bold; margin-right:6px;">SHADOW (드라이런)</span>' if shadow_mode else ''
+    active_badge_html = ' <span class="badge-active">기본 프로필</span>' if is_active else ''
+    current_badge_html = ' <span style="background:#6366f1; color:white; padding:3px 8px; border-radius:6px; font-size:0.76rem; font-weight:bold; margin-left:6px;">현재 접속 중</span>' if is_current_view else ''
 
     status_pill_class = "pill-running" if status_code == "running" else ("pill-partial" if status_code != "stopped" else "pill-stopped")
 
@@ -252,12 +252,12 @@ for p in profiles:
 
             with subcol2:
                 st.caption("프로세스 및 루프 상태")
-                engine_icon = "🟢" if p["engine_running"] else "⚪"
-                front_icon = "🟢" if p["front_running"] else "⚪"
-                loop_icon = "🟢" if p["engine_loop_running"] else "⏸️"
-                ws_icon = "🟢" if p["ws_alive"] else "⚪"
-                st.markdown(f"엔진: {engine_icon} | 대시보드: {front_icon}")
-                st.markdown(f"매매루프: {loop_icon} | 웹소켓: {ws_icon}")
+                engine_icon = "ON" if p["engine_running"] else "OFF"
+                front_icon = "ON" if p["front_running"] else "OFF"
+                loop_icon = "실행" if p["engine_loop_running"] else "정지"
+                ws_icon = "연결" if p["ws_alive"] else "미연결"
+                st.markdown(f"엔진: **{engine_icon}** | 대시보드: **{front_icon}**")
+                st.markdown(f"매매루프: **{loop_icon}** | 웹소켓: **{ws_icon}**")
 
             with subcol3:
                 st.caption("실시간 자산 및 손익")
@@ -282,23 +282,23 @@ for p in profiles:
             # 기동 / 중지 버튼
             with btn_c1:
                 if status_code != "running":
-                    if st.button("🟢 기동", key=f"start_{name}", width="stretch", type="primary"):
+                    if st.button("기동", key=f"start_{name}", width="stretch", type="primary"):
                         with st.spinner(f"[{display}] 기동 중..."):
                             ok, msg = start_profile(name)
                             if ok:
-                                st.toast(f"{display} 기동 완료!", icon="🚀")
+                                st.toast(f"{display} 기동 완료")
                             else:
                                 st.error(msg)
                             time.sleep(1)
                             st.rerun()
                 else:
-                    if st.button("🔴 중지", key=f"stop_{name}", width="stretch"):
+                    if st.button("중지", key=f"stop_{name}", width="stretch"):
                         if is_current_view:
-                            st.warning("⚠️ 현재 접속 중인 대시보드입니다. 중지 시 본 화면과의 연결이 종료됩니다.")
+                            st.warning("현재 접속 중인 대시보드입니다. 중지 시 본 화면과의 연결이 종료됩니다.")
                         with st.spinner(f"[{display}] 중지 중..."):
                             ok, msg = stop_profile(name)
                             if ok:
-                                st.toast(f"{display} 세션이 중지되었습니다.", icon="🛑")
+                                st.toast(f"{display} 세션이 중지되었습니다.")
                             else:
                                 st.warning(msg)
                             time.sleep(1)
@@ -306,11 +306,11 @@ for p in profiles:
 
             # 재기동 버튼
             with btn_c2:
-                if st.button("🔄 재기동", key=f"restart_{name}", width="stretch", help="엔진 및 대시보드를 재부팅합니다."):
+                if st.button("재기동", key=f"restart_{name}", width="stretch", help="엔진 및 대시보드를 재부팅합니다."):
                     with st.spinner(f"[{display}] 재기동 중..."):
                         ok, msg = restart_profile(name)
                         if ok:
-                            st.toast(f"{display} 재기동 완료!", icon="🔄")
+                            st.toast(f"{display} 재기동 완료")
                         else:
                             st.error(msg)
                         time.sleep(1.2)
@@ -319,16 +319,16 @@ for p in profiles:
             # 기본 프로필 전환
             with btn_c3:
                 if not is_active:
-                    if st.button("⭐ 지정", key=f"switch_{name}", width="stretch", help="기본 활성 프로필(.env)로 전환"):
+                    if st.button("기본 지정", key=f"switch_{name}", width="stretch", help="기본 활성 프로필(.env)로 전환"):
                         ok, msg = switch_profile(name)
                         if ok:
-                            st.toast(f"기본 프로필을 [{name}]으로 변경했습니다.", icon="⭐")
+                            st.toast(f"기본 프로필을 [{name}]으로 변경했습니다.")
                             time.sleep(0.5)
                             st.rerun()
                         else:
                             st.error(msg)
                 else:
-                    st.button("⭐ 기본", key=f"active_lbl_{name}", width="stretch", disabled=True)
+                    st.button("기본", key=f"active_lbl_{name}", width="stretch", disabled=True)
 
             # 대시보드 열기 링크
             with btn_c4:
@@ -337,25 +337,25 @@ for p in profiles:
                     st.markdown(
                         f'<a href="{dashboard_url}" target="_blank" style="text-decoration:none;">'
                         f'<button style="width:100%; height:38px; border-radius:8px; background:#2563eb; color:white; border:none; font-weight:600; cursor:pointer;">'
-                        f'🔗 이동</button></a>',
+                        f'열기</button></a>',
                         unsafe_allow_html=True,
                     )
                 else:
-                    st.button("🔗 꺼짐", key=f"dash_off_{name}", width="stretch", disabled=True)
+                    st.button("꺼짐", key=f"dash_off_{name}", width="stretch", disabled=True)
 
         # 고급 세부 제어 Expander
-        with st.expander(f"⚙️ [{display}] 세부 제어 및 진단 (컴포넌트 분리 관리)"):
+        with st.expander(f"[{display}] 세부 제어 및 진단 (컴포넌트 분리 관리)"):
             adv_c1, adv_c2, adv_c3, adv_c4 = st.columns(4)
 
             with adv_c1:
                 st.markdown("**엔진 프로세스 (FastAPI)**")
                 if not p["engine_running"]:
-                    if st.button("⚡ 엔진만 켜기", key=f"adv_start_eng_{name}", width="stretch"):
+                    if st.button("엔진만 켜기", key=f"adv_start_eng_{name}", width="stretch"):
                         start_component(name, "engine")
                         time.sleep(0.8)
                         st.rerun()
                 else:
-                    if st.button("🛑 엔진만 끄기", key=f"adv_stop_eng_{name}", width="stretch"):
+                    if st.button("엔진만 끄기", key=f"adv_stop_eng_{name}", width="stretch"):
                         stop_component(name, "engine")
                         time.sleep(0.8)
                         st.rerun()
@@ -363,12 +363,12 @@ for p in profiles:
             with adv_c2:
                 st.markdown("**대시보드 (Streamlit)**")
                 if not p["front_running"]:
-                    if st.button("📊 대시보드만 켜기", key=f"adv_start_front_{name}", width="stretch"):
+                    if st.button("대시보드만 켜기", key=f"adv_start_front_{name}", width="stretch"):
                         start_component(name, "front")
                         time.sleep(0.8)
                         st.rerun()
                 else:
-                    if st.button("🛑 대시보드만 끄기", key=f"adv_stop_front_{name}", width="stretch"):
+                    if st.button("대시보드만 끄기", key=f"adv_stop_front_{name}", width="stretch"):
                         stop_component(name, "front")
                         time.sleep(0.8)
                         st.rerun()
@@ -377,7 +377,7 @@ for p in profiles:
                 st.markdown("**트레이딩 루프 (엔진)**")
                 if p["api_online"]:
                     if not p["engine_loop_running"]:
-                        if st.button("▶️ 루프 시작", key=f"adv_loop_start_{name}", width="stretch"):
+                        if st.button("루프 시작", key=f"adv_loop_start_{name}", width="stretch"):
                             ok, msg = trigger_engine_loop(api_port, "start")
                             if ok:
                                 st.success(msg)
@@ -386,7 +386,7 @@ for p in profiles:
                             time.sleep(0.5)
                             st.rerun()
                     else:
-                        if st.button("⏸️ 루프 일시정지", key=f"adv_loop_stop_{name}", width="stretch"):
+                        if st.button("루프 일시정지", key=f"adv_loop_stop_{name}", width="stretch"):
                             ok, msg = trigger_engine_loop(api_port, "stop")
                             if ok:
                                 st.info(msg)
@@ -400,8 +400,8 @@ for p in profiles:
             with adv_c4:
                 st.markdown("**안전 가드 / 킬스위치**")
                 if p["kill_switch"]:
-                    st.error("🚨 킬스위치 활성화 상태")
-                    if st.button("🔓 킬스위치 해제", key=f"adv_clear_kill_{name}", width="stretch"):
+                    st.error("킬스위치 활성화 상태")
+                    if st.button("킬스위치 해제", key=f"adv_clear_kill_{name}", width="stretch"):
                         ok, msg = clear_kill_switch(api_port)
                         if ok:
                             st.success(msg)
@@ -417,7 +417,7 @@ for p in profiles:
 st.markdown("---")
 
 # --- 실시간 터미널 콘솔 로그 뷰어 ---
-st.subheader("🖥️ 실시간 세션 콘솔 로그 뷰어")
+st.subheader("실시간 세션 콘솔 로그 뷰어")
 st.caption("터미널에 접속하지 않고도 각 백그라운드 세션(엔진 및 대시보드)의 표준 출력을 실시간으로 확인합니다.")
 
 tmux_sessions = sorted(list(get_tmux_sessions()))
@@ -430,7 +430,7 @@ if tmux_sessions:
         log_lines = st.selectbox("출력 줄 수", [30, 50, 100, 200], index=1)
     with log_col3:
         st.write("")
-        refresh_logs = st.button("🔄 로그 새로고침", width="stretch")
+        refresh_logs = st.button("로그 새로고침", width="stretch")
 
     session_log_content = get_session_output(selected_session, lines=log_lines)
     escaped_log = html.escape(session_log_content)
