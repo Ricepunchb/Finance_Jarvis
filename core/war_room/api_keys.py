@@ -58,14 +58,16 @@ WAR_ROOM_API_SPECS: List[Dict[str, str]] = [
 
 
 def _read_key_from_env_files(env_key: str) -> Optional[str]:
-    """루트 `.env` 및 프로필 `.env.*` 파일에서 키를 보조 탐색한다 (pytest 중에는 차단)."""
+    """공용 `.env.war_room` -> 루트 `.env` -> 프로필 `.env.*` 순으로 키를 보조 탐색한다 (pytest 중에는 차단)."""
     if os.getenv("PYTEST_CURRENT_TEST"):
         return None
     root = Path(__file__).resolve().parent.parent.parent
-    candidates = [root / ".env"] + sorted(root.glob(".env.*"))
+    candidates = [root / ".env.war_room", root / ".env"] + sorted(root.glob(".env.*"))
+    seen: set[Path] = set()
     for path in candidates:
-        if path.name.endswith(".template") or not path.is_file():
+        if path in seen or path.name.endswith(".template") or path.name.endswith(".bak") or not path.is_file():
             continue
+        seen.add(path)
         try:
             for raw_line in path.read_text(encoding="utf-8").splitlines():
                 line = raw_line.strip()

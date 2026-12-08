@@ -473,3 +473,28 @@ def test_rebalance_guard_defcon_cap_allows_gradual_reduction():
         defensive_symbols={"GOLD"},
     )
     assert res_inc.ok is False
+
+
+def test_profile_switch_preserves_shared_war_room_api_keys(tmp_path, monkeypatch):
+    """계좌 프로필 전환(set_active_profile) 시 .env.{profile} 복사로 공통 미래전략실 API 키가 소실되지 않는지 검증."""
+    from core import profile_manager as pm
+
+    monkeypatch.setattr(pm, "ROOT", tmp_path)
+    monkeypatch.setattr(pm, "ACTIVE_PROFILE_FILE", tmp_path / ".active_profile")
+
+    (tmp_path / ".env").write_text(
+        "PROFILE_NAME=real\nBOK_ECOS_API_KEY=TEST_BOK_123\nFRED_API_KEY=TEST_FRED_456\nCUSTOMS_API_KEY=TEST_CUS_789\n",
+        encoding="utf-8",
+    )
+    (tmp_path / ".env.isa").write_text(
+        "PROFILE_NAME=isa\nBOK_ECOS_API_KEY=\nFRED_API_KEY=\nCUSTOMS_API_KEY=\n",
+        encoding="utf-8",
+    )
+
+    assert pm.set_active_profile("isa") is True
+    synced = (tmp_path / ".env").read_text(encoding="utf-8")
+    assert "PROFILE_NAME=isa" in synced
+    assert "BOK_ECOS_API_KEY=TEST_BOK_123" in synced
+    assert "FRED_API_KEY=TEST_FRED_456" in synced
+    assert "CUSTOMS_API_KEY=TEST_CUS_789" in synced
+

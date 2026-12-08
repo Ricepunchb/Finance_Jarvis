@@ -62,6 +62,67 @@ MASTER_FRONT_PORT = 8500
 MASTER_SESSION_NAME = "master-page"
 INTEL_MASTER_SESSION_NAME = "intel-master"
 
+# 프로필 전환(.env.{profile} -> .env 동기화) 시 덮어쓰기로 소실되면 안 되는 공통(글로벌) API 키
+SHARED_GLOBAL_ENV_KEYS: tuple[str, ...] = (
+    "BOK_ECOS_API_KEY",
+    "CUSTOMS_API_KEY",
+    "DART_API_KEY",
+    "FINNHUB_API_KEY",
+    "FRED_API_KEY",
+)
+NON_PROFILE_ENV_SUFFIXES: tuple[str, ...] = (".template", ".bak", ".war_room", ".shared")
+
+
+def _extract_non_empty_keys(path: Path, keys: tuple[str, ...]) -> Dict[str, str]:
+    found: Dict[str, str] = {}
+    if not path.is_file():
+        return found
+    try:
+        for raw_line in path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            v_clean = v.strip().strip('"').strip("'")
+            if k in keys and v_clean and v_clean.lower() not in ("str", "your_api_key", "changeme"):
+                found[k] = v.strip()
+    except Exception:
+        pass
+    return found
+
+
+def _merge_preserved_keys_into_env(env_path: Path, preserved: Dict[str, str]) -> None:
+    """대상 .env 파일에서 비어 있거나 누락된 공통 API 키만 기존 값으로 보존·병합한다."""
+    if not preserved or not env_path.is_file():
+        return
+    lines = env_path.read_text(encoding="utf-8").splitlines()
+    existing_non_empty = _extract_non_empty_keys(env_path, tuple(preserved.keys()))
+    to_inject = {k: v for k, v in preserved.items() if k not in existing_non_empty}
+    if not to_inject:
+        return
+
+    replaced: Set[str] = set()
+    new_lines: List[str] = []
+    for raw_line in lines:
+        s = raw_line.strip()
+        if s and not s.startswith("#") and "=" in s:
+            k = s.split("=", 1)[0].strip()
+            if k in to_inject:
+                new_lines.append(f"{k}={to_inject[k]}")
+                replaced.add(k)
+                continue
+        new_lines.append(raw_line)
+
+    missing = [k for k in to_inject if k not in replaced]
+    if missing:
+        new_lines.append("")
+        new_lines.append("# --- 보존된 미래전략실 공통 API 키 ---")
+        for k in missing:
+            new_lines.append(f"{k}={to_inject[k]}")
+
+    env_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+
 
 def get_active_profile() -> str:
     """현재 기본 활성 프로필 이름을 반환 (.active_profile 기준)."""
@@ -76,13 +137,18 @@ def get_active_profile() -> str:
 
 
 def set_active_profile(name: str) -> bool:
-    """기본 활성 프로필을 변경하고 .env 파일을 동기화."""
+    """기본 활성 프로필을 변경하고 .env 파일을 동기화하되, 공통 미래전략실 API 키는 절대 소실하지 않는다."""
     try:
         name_clean = name.strip()
         ACTIVE_PROFILE_FILE.write_text(name_clean, encoding="utf-8")
         env_target = ROOT / f".env.{name_clean}"
+        root_env = ROOT / ".env"
         if env_target.exists():
-            shutil.copy2(env_target, ROOT / ".env")
+            # 덮어쓰기 직전 루트 .env 및 .env.war_room에 설정된 공통 API 키 백업
+            preserved = _extract_non_empty_keys(ROOT / ".env.war_room", SHARED_GLOBAL_ENV_KEYS)
+            preserved.update(_extract_non_empty_keys(root_env, SHARED_GLOBAL_ENV_KEYS))
+            shutil.copy2(env_target, root_env)
+            _merge_preserved_keys_into_env(root_env, preserved)
         return True
     except Exception as e:
         logger.error(f"Failed to set active profile '{name}': {e}")
@@ -203,7 +269,7 @@ def get_all_profiles_info() -> List[Dict[str, Any]]:
 
     profiles_map: Dict[str, Path] = {}
     for p in sorted(ROOT.glob(".env.*")):
-        if p.name.endswith(".template") or p.name.endswith(".bak"):
+        if any(p.name.endswith(suf) for suf in NON_PROFILE_ENV_SUFFIXES):
             continue
         p_name = p.name.replace(".env.", "")
         profiles_map[p_name] = p
