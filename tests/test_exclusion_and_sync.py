@@ -92,10 +92,15 @@ def test_trailing_not_armed_when_peak_barely_above_avg_hynix_case():
 
 
 def test_trailing_fires_after_armed_and_wider_for_volatile_symbol():
-    # ATR 4% -> 폭 10%, 무장 +6%. 고점 +10%에서 -8% 하락(101.2)은 아직 홀딩,
-    # 본전+비용 보전선(100.3) 이하인 수익 구간(100.2)에서는 수익 보존 익절 발동.
-    assert exit_guard.evaluate_exit(100, 110, 101.2, atr_pct=0.04) is None
+    # ATR 4% -> 비추세 폭 10%, 무장 +6%. 고점 +10%(110) 도달 시 비추세 수익 보전 라쳇(45% -> 104.5)이 활성화되어
+    # +5.0%(105.0)는 홀딩, +4.0%(104.0) 및 본전+비용 보전선(100.2)에서는 수익 보존 익절 발동.
+    assert exit_guard.evaluate_exit(100, 110, 105.0, atr_pct=0.04) is None
+    assert exit_guard.evaluate_exit(100, 110, 104.0, atr_pct=0.04).reason == "TRAILING_TAKE_PROFIT"
     assert exit_guard.evaluate_exit(100, 110, 100.2, atr_pct=0.04).reason == "TRAILING_TAKE_PROFIT"
+    # 상승 추세(is_uptrend=True)에서는 랠리 완주를 위해 라쳇을 비활성화하므로 +1.2%(101.2)는 아직 홀딩,
+    # 비용 보전선(100.3) 이하인 +0.2%(100.2)에서 익절 발동.
+    assert exit_guard.evaluate_exit(100, 110, 101.2, atr_pct=0.04, is_uptrend=True) is None
+    assert exit_guard.evaluate_exit(100, 110, 100.2, atr_pct=0.04, is_uptrend=True).reason == "TRAILING_TAKE_PROFIT"
     # 갭락 등으로 이미 손실 구간(97.0, -3%)이면 손실 익절을 내지 않는다 (손실 구간은 STOP_LOSS 전담).
     assert exit_guard.evaluate_exit(100, 110, 97.0, atr_pct=0.04) is None
     # 고정 폴백(5%) 기준이면 같은 하락(-8%, 101.2 <= 104.5)에서 이미 발동

@@ -36,6 +36,24 @@ class Action:
     reason: str
 
 
+def compute_ceiling_weight(target_weight: float, band: float, is_uptrend: bool) -> float:
+    """과대비중 강제 축소선(ceiling_weight)을 계산한다 (실전·백테스트 1:1 공유).
+
+    상승 추세 종목은 주도주 소익절 방지를 위해 버퍼를 2배 허용하되,
+    AI 리밸런싱이 목표비중을 대폭 하향했을 때 보유비중이 목표의 2배를 넘도록 방치되는 것을 막기 위해
+    상대 상한(max(target * 1.8, target + band + 4%p))을 함께 적용한다.
+    """
+    buffer_pct = BAND_CEILING_BUFFER_PCT * (2.0 if is_uptrend else 1.0)
+    raw_ceiling = target_weight + band + buffer_pct
+    if target_weight > 0:
+        rel_cap = max(
+            target_weight * settings.BAND_CEILING_RELATIVE_MULT,
+            target_weight + band + settings.BAND_CEILING_RELATIVE_MIN_BUF,
+        )
+        return min(raw_ceiling, rel_cap)
+    return raw_ceiling
+
+
 def _score(sig: Signal) -> float:
     m = {"BUY": 1.0, "SELL": -1.0, "HOLD": 0.0}
     return m.get(sig.get("direction", "HOLD"), 0.0) * float(sig.get("strength", 0.0))
@@ -257,10 +275,7 @@ async def decide(
     )
     drift = compute_drift(current_weight, target_weight, band)
     is_uptrend = bool(tech_signal.get("is_uptrend", False))
-    # 백테스트(core/backtest/engine.py)와 동일하게 상승 추세 종목은 강제 축소 버퍼를 2배 허용해
-    # 주도주의 잦은 소익절(band_ceiling_forced_trim)을 방지한다.
-    buffer_pct = BAND_CEILING_BUFFER_PCT * (2.0 if is_uptrend else 1.0)
-    ceiling_weight = target_weight + band + buffer_pct
+    ceiling_weight = compute_ceiling_weight(target_weight, band, is_uptrend)
     news_veto = is_bad_news_veto(sentiment_signal)
     is_accumulation = bool(accumulation_mode)
     risk_off_block = (

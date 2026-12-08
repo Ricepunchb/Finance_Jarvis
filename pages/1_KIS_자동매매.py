@@ -962,6 +962,7 @@ with tab_log:
             reason_badge = {
                 "STOP_LOSS": "손절(STOP_LOSS)",
                 "TRAILING_TAKE_PROFIT": "트레일링익절",
+                "TRAILING_BREAKEVEN_EXIT": "트레일링본전보호",
                 "swing_signal": "스윙시그널",
                 "band_ceiling_forced_trim": "밴드상한 강제축소",
             }.get(reason, reason)

@@ -288,6 +288,7 @@ class TradingEngine:
                     avg_price = float(holding.get("pchs_avg_pric") or 0)
                     pos = await db.get_position(self.conn, event.symbol)
                     peak_price = pos["peak_price_since_entry"] if pos else None
+                    partial_tp_taken = bool(pos.get("partial_tp_taken")) if pos else False
                     active_weights = await db.get_active_target_weights(self.conn)
                     target_weight = active_weights.get(event.symbol, 0.0)
                     is_accumulation = (
@@ -296,6 +297,7 @@ class TradingEngine:
                     exit_decision = exit_guard.evaluate_exit(
                         avg_price, peak_price, event.price, atr_pct=None,
                         is_uptrend=False, accumulation_mode=is_accumulation,
+                        partial_tp_taken=partial_tp_taken,
                         has_target_weight=(target_weight > 0),
                     )
                     if exit_decision is not None:
@@ -713,13 +715,16 @@ class TradingEngine:
             await db.update_position_peak(self.conn, symbol, price)
             position_row = await db.get_position(self.conn, symbol)
             peak_price = position_row["peak_price_since_entry"] if position_row else None
+            partial_tp_taken = bool(position_row.get("partial_tp_taken")) if position_row else False
             atr_pct = None
             is_uptrend = False
+            is_downtrend = False
             try:  # 일봉은 아래 시그널 계산에서도 쓰므로 재사용한다. 실패해도 손절/익절 평가는 폴백값으로 계속.
                 df = await self._load_daily_df(symbol, today)
                 atr_pct = indicators.compute_atr_pct(df, settings.ATR_LENGTH)
                 tech_signal = indicators.compute_technical_signal(df)
                 is_uptrend = bool(tech_signal.get("is_uptrend", False))
+                is_downtrend = bool(tech_signal.get("is_downtrend", False))
             except Exception:
                 logger.exception(f"'{symbol}' 일봉 조회 실패 - ATR 없이 고정값으로 청산 평가")
             from core.war_room.policy import load_active_war_room_policy, log_war_room_shadow_event
@@ -734,6 +739,8 @@ class TradingEngine:
             exit_decision = exit_guard.evaluate_exit(
                 avg_price, peak_price, price, atr_pct,
                 is_uptrend=is_uptrend, accumulation_mode=is_accumulation,
+                is_downtrend=is_downtrend,
+                partial_tp_taken=partial_tp_taken,
                 has_target_weight=(target_weight > 0),
                 uptrend_sell_ratio=eff_uptrend_sell_ratio,
             )
@@ -765,7 +772,8 @@ class TradingEngine:
                 )
             context["exit_check"] = {
                 "avg_price": avg_price, "peak_price": peak_price, "atr_pct": atr_pct,
-                "is_uptrend": is_uptrend,
+                "is_uptrend": is_uptrend, "is_downtrend": is_downtrend,
+                "partial_tp_taken": partial_tp_taken,
                 "fired": exit_decision.reason if exit_decision else None,
                 "sell_ratio": exit_decision.sell_ratio if exit_decision else None,
             }

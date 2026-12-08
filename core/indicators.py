@@ -125,7 +125,8 @@ def compute_technical_signal(df: pd.DataFrame) -> Dict[str, Any]:
     above_sma20 = (close >= sma20)
     if len(work) >= 60:
         sma60 = float(work["close"].rolling(60).mean().iloc[-1])
-        is_uptrend = (sma20 >= sma60)
+        # 종가가 20일선 아래로 이탈하면 상승추세 우대(무조건 매수 가산·넓은 트레일링/버퍼)를 즉시 해제한다.
+        is_uptrend = (sma20 >= sma60) and above_sma20
         is_downtrend = (sma20 < sma60) and (close < sma20)
     else:
         is_uptrend = False

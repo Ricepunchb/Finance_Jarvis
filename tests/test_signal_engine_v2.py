@@ -162,18 +162,19 @@ def test_uptrend_band_ceiling_buffer_and_no_swing_buy_pingpong():
             accumulation_mode=False,
             avg_price=10_000.0,
         )
-        # 2) 현재 비중 0.22: 상승추세면 버퍼 2배(0.25) 이하라 강제축소 안 함, 비추세면 0.20 초과로 강제축소
+        # 2) target=0.15, band=0.05 -> flat_trim=0.25, uptrend_trim=min(0.30, 0.15*1.8=0.27)=0.27
+        #    현재 비중 0.26: 상승추세면 상대 상한(0.27) 이하라 강제축소 안 함, 비추세면 0.25 초과로 강제축소
         uptrend_hold = await signal_engine.decide(
             symbol="034230",
-            current_weight=0.22,
-            target_weight=0.10,
+            current_weight=0.26,
+            target_weight=0.15,
             band=0.05,
             tech_signal=hold_up,
             intraday_signal=None,
             sentiment_signal=None,
             price=11_000.0,
-            current_position_qty=40.0,
-            current_position_value=440_000.0,
+            current_position_qty=48.0,
+            current_position_value=520_000.0,
             total_equity=2_000_000.0,
             risk=risk,
             accumulation_mode=False,
@@ -181,15 +182,15 @@ def test_uptrend_band_ceiling_buffer_and_no_swing_buy_pingpong():
         )
         flat_trim = await signal_engine.decide(
             symbol="034230",
-            current_weight=0.22,
-            target_weight=0.10,
+            current_weight=0.26,
+            target_weight=0.15,
             band=0.05,
             tech_signal=hold_flat,
             intraday_signal=None,
             sentiment_signal=None,
             price=11_000.0,
-            current_position_qty=40.0,
-            current_position_value=440_000.0,
+            current_position_qty=48.0,
+            current_position_value=520_000.0,
             total_equity=2_000_000.0,
             risk=risk,
             accumulation_mode=False,

@@ -431,6 +431,8 @@ async def _migrate_add_missing_columns(conn: aiosqlite.Connection) -> None:
         await conn.execute("ALTER TABLE positions ADD COLUMN peak_price_since_entry REAL")
     if "entry_opened_at" not in columns:
         await conn.execute("ALTER TABLE positions ADD COLUMN entry_opened_at REAL")
+    if "partial_tp_taken" not in columns:
+        await conn.execute("ALTER TABLE positions ADD COLUMN partial_tp_taken INTEGER DEFAULT 0")
 
     cur = await conn.execute("PRAGMA table_info(target_weights)")
     columns = {row["name"] for row in await cur.fetchall()}
@@ -1086,27 +1088,29 @@ async def upsert_position(
     prev_qty = float(row["qty"]) if row else 0.0
 
     if prev_qty <= 0 and qty > 0:
-        entry_avg_price, peak_price, entry_opened_at = avg_price, avg_price, time.time()
+        entry_avg_price, peak_price, entry_opened_at, partial_tp_taken = avg_price, avg_price, time.time(), 0
     elif qty <= 0:
         entry_avg_price = peak_price = entry_opened_at = None
+        partial_tp_taken = 0
     else:
         cur = await conn.execute(
-            "SELECT entry_avg_price, peak_price_since_entry, entry_opened_at FROM positions WHERE symbol = ?",
+            "SELECT entry_avg_price, peak_price_since_entry, entry_opened_at, partial_tp_taken FROM positions WHERE symbol = ?",
             (symbol,),
         )
         existing = await cur.fetchone()
         entry_avg_price = existing["entry_avg_price"] if existing else avg_price
         peak_price = existing["peak_price_since_entry"] if existing else avg_price
         entry_opened_at = existing["entry_opened_at"] if existing else time.time()
+        partial_tp_taken = int(existing["partial_tp_taken"] or 0) if existing else 0
 
     await conn.execute(
         "INSERT INTO positions(symbol, qty, avg_price, currency, last_synced_at, "
-        "entry_avg_price, peak_price_since_entry, entry_opened_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+        "entry_avg_price, peak_price_since_entry, entry_opened_at, partial_tp_taken) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
         "ON CONFLICT(symbol) DO UPDATE SET qty=excluded.qty, avg_price=excluded.avg_price, "
         "currency=excluded.currency, last_synced_at=excluded.last_synced_at, "
         "entry_avg_price=excluded.entry_avg_price, peak_price_since_entry=excluded.peak_price_since_entry, "
-        "entry_opened_at=excluded.entry_opened_at",
-        (symbol, qty, avg_price, currency, time.time(), entry_avg_price, peak_price, entry_opened_at),
+        "entry_opened_at=excluded.entry_opened_at, partial_tp_taken=excluded.partial_tp_taken",
+        (symbol, qty, avg_price, currency, time.time(), entry_avg_price, peak_price, entry_opened_at, partial_tp_taken),
     )
     await conn.commit()
 
@@ -1140,13 +1144,21 @@ async def update_position_peak(conn: aiosqlite.Connection, symbol: str, current_
     await conn.commit()
 
 
-async def reset_position_peak(conn: aiosqlite.Connection, symbol: str, current_price: float) -> None:
+async def reset_position_peak(
+    conn: aiosqlite.Connection, symbol: str, current_price: float, *, mark_partial_tp: bool = True
+) -> None:
     """상승 추세 50% 분할 트레일링 익절(Scale-Out) 직후 잔여 물량이 다음 사이클에 즉시
-    연쇄 청산되지 않도록 기준 고점을 현재가로 재설정한다."""
-    await conn.execute(
-        "UPDATE positions SET peak_price_since_entry = ? WHERE symbol = ? AND qty > 0",
-        (current_price, symbol),
-    )
+    연쇄 청산되지 않도록 기준 고점을 현재가로 재설정하고 1차 분할익절 이력을 기록한다."""
+    if mark_partial_tp:
+        await conn.execute(
+            "UPDATE positions SET peak_price_since_entry = ?, partial_tp_taken = 1 WHERE symbol = ? AND qty > 0",
+            (current_price, symbol),
+        )
+    else:
+        await conn.execute(
+            "UPDATE positions SET peak_price_since_entry = ? WHERE symbol = ? AND qty > 0",
+            (current_price, symbol),
+        )
     await conn.commit()
 
 

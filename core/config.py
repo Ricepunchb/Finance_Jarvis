@@ -101,6 +101,18 @@ class Settings(BaseSettings):
     TRAILING_MAX_PCT: float = 0.12               # 폭 상한 (고변동 종목이 너무 늦게 청산되지 않게)
     TRAILING_ARM_ATR_MULT: float = 1.5           # 고점이 평단 대비 이 배수 x ATR% 이상 올랐을 때만 트레일링 무장
     TRAILING_ARM_FALLBACK_PCT: float = 0.03      # ATR 산출 불가 시 무장 기준 (평단 대비 +3%)
+    TRAILING_ARM_MAX_PCT: float = 0.065          # 비추세/20일선 이탈 시 무장 기준 상한 (+6.5%, 고ATR 미무장 방지)
+    TRAILING_UPTREND_ARM_MAX_PCT: float = 0.12   # 상승추세(SMA20>=SMA60 & 종가>=SMA20) 무장 기준 상한 (+12%)
+    # 국장 비추세/20일선 이탈 시 수익 보전형 계단식 트레일링 바닥(Profit-Lock Ratchet)
+    TRAILING_LOCK_TIER1_GAIN: float = 0.065      # 고점 +6.5% 이상 도달 후 이탈 시 고점 수익의 30% 보전
+    TRAILING_LOCK_TIER1_RATIO: float = 0.30
+    TRAILING_LOCK_TIER2_GAIN: float = 0.10       # 고점 +10.0% 이상 도달 후 이탈 시 고점 수익의 45% 보전
+    TRAILING_LOCK_TIER2_RATIO: float = 0.45
+    TRAILING_LOCK_TIER3_GAIN: float = 0.15       # 고점 +15.0% 이상 도달 후 이탈 시 고점 수익의 60% 보전
+    TRAILING_LOCK_TIER3_RATIO: float = 0.60
+    # 과대비중 강제 축소 상대 상한 (AI 목표비중 대폭 하향 시 과도한 +15%p 괴리 방지)
+    BAND_CEILING_RELATIVE_MULT: float = 1.8      # 목표비중 대비 최대 1.8배 상한
+    BAND_CEILING_RELATIVE_MIN_BUF: float = 0.04  # 최소 target + band + 4%p 여유 보장
 
     # --- 미국장 3-Sleeve (User Core + NAV-Guarded Income + SGOV Shield) 전용 파라미터 ---
     # 국내장 TRAILING_* 파라미터와 완전히 격리되어 상호 간섭을 원천 차단한다.

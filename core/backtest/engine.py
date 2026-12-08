@@ -24,6 +24,7 @@ class Position:
     peak_price: float
     entry_date: str
     entry_avg_price: float
+    partial_tp_taken: bool = False
 
 
 @dataclass
@@ -252,11 +253,13 @@ class BacktestEngine:
             # 이동평균 및 ATR 계산을 위한 슬라이스
             hist = self._get_historical_slice(symbol, cur_date)
             if len(hist) >= 60:
-                sma20 = hist["close"].rolling(20).mean().iloc[-1]
-                sma60 = hist["close"].rolling(60).mean().iloc[-1]
-                is_uptrend = (sma20 >= sma60)
+                sma20 = float(hist["close"].rolling(20).mean().iloc[-1])
+                sma60 = float(hist["close"].rolling(60).mean().iloc[-1])
+                is_uptrend = (sma20 >= sma60) and (close_p >= sma20)
+                is_downtrend = (sma20 < sma60) and (close_p < sma20)
             else:
                 is_uptrend = False
+                is_downtrend = False
 
             atr_pct = None
             if len(hist) >= 15:
@@ -280,12 +283,24 @@ class BacktestEngine:
                 self.last_sl_date[symbol] = cur_date
                 continue
 
+            # 1.5. 2차 잔여 물량 본전 보호: 1차 분할 익절 이후 확정 하락추세(is_downtrend)에서
+            # 종가가 본전 보전선(+0.3%) 이하로 내려오면 잔여 전량 정리
+            if (
+                pos.partial_tp_taken
+                and is_downtrend
+                and close_p <= pos.avg_price * (1.0 + exit_guard.TRAILING_BREAKEVEN_FLOOR_PCT)
+            ):
+                self._execute_sell(symbol, pos.qty, close_p, cur_date, "TRAILING_BREAKEVEN_EXIT")
+                continue
+
             # 2. 트레일링 익절 체크
             trail_pct, arm_pct = exit_guard.trailing_params(atr_pct, is_uptrend=is_uptrend)
             peak = max(pos.peak_price, pos.avg_price)
             if (peak - pos.avg_price) / pos.avg_price >= arm_pct:
-                stop_price = exit_guard.trailing_stop_price(pos.avg_price, peak, trail_pct)
-                # 고점 대비 하락 또는 비용 보전선 도달 여부
+                stop_price = exit_guard.trailing_stop_price(
+                    pos.avg_price, peak, trail_pct, is_uptrend=is_uptrend
+                )
+                # 고점 대비 하락 또는 비용/수익 보전선 도달 여부
                 if low <= stop_price:
                     exec_price = min(open_p, stop_price)
                     exec_price = max(exec_price, low)
@@ -299,6 +314,7 @@ class BacktestEngine:
                         self._execute_sell(symbol, sell_qty, exec_price, cur_date, "TRAILING_TAKE_PROFIT")
                         if symbol in self.positions:
                             self.positions[symbol].peak_price = close_p
+                            self.positions[symbol].partial_tp_taken = True
                         continue
 
     def _evaluate_signals_and_weights(self, cur_date: str) -> None:
@@ -329,7 +345,7 @@ class BacktestEngine:
             if len(hist) >= 60:
                 sma20 = float(hist["close"].rolling(20).mean().iloc[-1])
                 sma60 = float(hist["close"].rolling(60).mean().iloc[-1])
-                is_uptrend = (sma20 >= sma60)
+                is_uptrend = (sma20 >= sma60) and (close_p >= sma20)
                 is_downtrend = (sma20 < sma60) and (close_p < sma20)
                 is_structural_downtrend = (sma20 < sma60)
             else:
@@ -357,9 +373,10 @@ class BacktestEngine:
             if self.require_uptrend_for_onboarding and is_structural_downtrend:
                 allow_buy = False
 
-            # 1. 밴드 상한 강제 축소 (상승 추세 시 버퍼 여유 부여 + 손실 보호 가드)
-            buffer_pct = signal_engine.BAND_CEILING_BUFFER_PCT * (2.0 if is_uptrend else 1.0)
-            band_ceiling = target_weight + settings.REBALANCE_BAND_PCT + buffer_pct
+            # 1. 밴드 상한 강제 축소 (상승 추세 시 버퍼 여유 + 목표비중 상대 상한 + 손실 보호 가드)
+            band_ceiling = signal_engine.compute_ceiling_weight(
+                target_weight, settings.REBALANCE_BAND_PCT, is_uptrend
+            )
             if cur_weight > band_ceiling and cur_qty > 0:
                 if not (pos and pos.avg_price > 0 and close_p < pos.avg_price * 0.99):
                     excess_val = (cur_weight - (target_weight + settings.REBALANCE_BAND_PCT)) * cur_total_equity

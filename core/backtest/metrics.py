@@ -165,7 +165,9 @@ def _compute_trade_statistics(trades: List[TradeRecord]) -> Dict[str, Any]:
     profit_factor = (total_gain / total_loss) if total_loss > 0 else (99.0 if total_gain > 0 else 0.0)
 
     stop_losses = [t for t in sells if "STOP_LOSS" in t.reason]
-    trailing_stops = [t for t in sells if "TRAILING_TAKE_PROFIT" in t.reason]
+    trailing_stops = [
+        t for t in sells if "TRAILING_TAKE_PROFIT" in t.reason or "TRAILING_BREAKEVEN_EXIT" in t.reason
+    ]
     signal_sells = [t for t in sells if "swing_signal" in t.reason or "forced_trim" in t.reason]
 
     return {
