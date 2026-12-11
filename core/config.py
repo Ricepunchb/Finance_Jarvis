@@ -340,6 +340,8 @@ class Settings(BaseSettings):
     TELEGRAM_BOT_TOKEN: str = ""
     TELEGRAM_CHAT_ID: str = ""
     TELEGRAM_MIN_ALERT_STRENGTH: float = 0.60  # 60% 이상 강한 시그널일 때만 알림 발송 (손절/익절은 예외로 즉시 발송)
+    LLM_CREDIT_ALERT_TELEGRAM_ENABLED: bool = True  # Gemini 402 크레딧 소진 / 주간 예산 초과 시 텔레그램 경보 발송
+    LLM_CREDIT_ALERT_COOLDOWN_SEC: int = 21600      # 동일 유형 크레딧/예산 경보 중복 발송 쿨다운 (기본 6시간)
 
     # --- 미래전략실 (Strategic War Room) ---
     # 연동 모드:

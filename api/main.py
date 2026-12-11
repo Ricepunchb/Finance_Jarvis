@@ -197,8 +197,12 @@ async def get_config():
         "order_cooldown_sec": settings.ORDER_COOLDOWN_SEC,
         "ws_staleness_threshold_sec": settings.WS_STALENESS_THRESHOLD_SEC,
         "llm_provider": settings.LLM_PROVIDER,
-        "gemini_model": settings.GEMINI_MODEL,
-        "gemini_fallback_model": settings.GEMINI_FALLBACK_MODEL,
+        "gemini_model": getattr(settings, "GEMINI_FAST_MODEL", None) or settings.GEMINI_MODEL,
+        "gemini_fast_model": getattr(settings, "GEMINI_FAST_MODEL", None) or settings.GEMINI_MODEL,
+        "gemini_smart_model": getattr(settings, "GEMINI_SMART_MODEL", None) or settings.GEMINI_MODEL,
+        "gemini_fallback_model": getattr(settings, "GEMINI_FAST_FALLBACK_MODEL", None) or settings.GEMINI_FALLBACK_MODEL,
+        "open_jev_mode": getattr(settings, "OPEN_JEV_MODE", "off"),
+        "open_jev_model": getattr(settings, "OPEN_JEV_MODEL", "laya-router"),
         "gemini_configured": bool(settings.GEMINI_API_KEY),
         "news_lookback_hours": settings.NEWS_LOOKBACK_HOURS,
         "news_max_articles_per_symbol": settings.NEWS_MAX_ARTICLES_PER_SYMBOL,
@@ -944,7 +948,9 @@ async def get_dividends_summary():
         total_gross = sum(v["total_gross"] for v in by_sym.values())
         total_tax = sum(v["total_tax"] for v in by_sym.values())
         total_count = sum(v["count"] for v in by_sym.values())
+        is_usd = getattr(settings, "BROKER", "kis").lower() == "meritz" or getattr(settings, "PROFILE_NAME", "").lower() == "meritz"
         return {
+            "currency": "USD" if is_usd else "KRW",
             "totals": {
                 "total_net_krw": total_net,
                 "total_gross_krw": total_gross,

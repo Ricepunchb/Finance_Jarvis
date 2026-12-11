@@ -176,3 +176,120 @@ def test_us_surprise_tier1_filter_skips_gemini_below_threshold():
 
     asyncio.run(_run())
 
+
+def test_402_credit_exhausted_sends_telegram_alert_with_shared_db_cooldown(tmp_path, monkeypatch):
+    """402 크레딧 소진 시 텔레그램 경보가 1회 발송되고, 메모리·공유 DB 쿨다운으로 중복 발송이 차단되는지 검증."""
+    from core.us_market import notifier
+
+    async def _run():
+        db_file = str(tmp_path / "intel_alert.db")
+        monkeypatch.setattr(settings, "GEMINI_API_KEY", "test-key")
+        monkeypatch.setattr(settings, "LLM_CREDIT_ALERT_TELEGRAM_ENABLED", True)
+        monkeypatch.setattr(settings, "LLM_CREDIT_ALERT_COOLDOWN_SEC", 21600)
+        monkeypatch.setattr(notifier, "_LAST_LLM_CREDIT_ALERT_SENT", {})
+        monkeypatch.setattr(notifier, "get_telegram_config", lambda: ("bot-token", "chat-123"))
+
+        sent_messages = []
+
+        def _fake_send(token, chat_id, text, parse_mode="", timeout=10):
+            sent_messages.append((token, chat_id, text))
+            return True, "ok"
+
+        monkeypatch.setattr(notifier, "send_telegram_message_with_result", _fake_send)
+
+        tracker = UsageTracker(db_path=db_file, weekly_cost_usd_limit=1.50)
+        provider = GeminiProvider(usage_tracker=tracker)
+
+        async def _fake_generate_content(**kwargs):
+            raise genai_errors.ClientError(
+                402,
+                {"error": {"code": 402, "message": "Your prepayment credits are depleted.", "status": "RESOURCE_EXHAUSTED"}},
+            )
+
+        provider._client = SimpleNamespace(
+            aio=SimpleNamespace(models=SimpleNamespace(generate_content=_fake_generate_content))
+        )
+
+        # 1차 호출: 텔레그램 경보 1회 발송
+        await provider.analyze_news("NVDA", "Test 1", "Summary 1")
+        assert len(sent_messages) == 1
+        assert "크레딧 소진 (402)" in sent_messages[0][2]
+
+        # 2차 호출(동일 프로세스): 메모리 쿨다운으로 발송 생략
+        await provider.analyze_news("NVDA", "Test 2", "Summary 2")
+        assert len(sent_messages) == 1
+
+        # 3차 호출(메모리 초기화 = 다른 데몬 프로세스 시뮬레이션): 공유 DB 쿨다운으로 발송 생략
+        notifier._LAST_LLM_CREDIT_ALERT_SENT.clear()
+        await provider.analyze_news("NVDA", "Test 3", "Summary 3")
+        assert len(sent_messages) == 1
+
+    asyncio.run(_run())
+
+
+def test_budget_exceeded_sends_telegram_alert(tmp_path, monkeypatch):
+    """주간 예산 서킷브레이커 발동 시 budget_exceeded 텔레그램 경보가 1회 발송되는지 검증."""
+    from core.us_market import notifier
+
+    async def _run():
+        db_file = str(tmp_path / "intel_budget.db")
+        monkeypatch.setattr(settings, "GEMINI_API_KEY", "test-key")
+        monkeypatch.setattr(settings, "LLM_CREDIT_ALERT_TELEGRAM_ENABLED", True)
+        monkeypatch.setattr(settings, "LLM_CREDIT_ALERT_COOLDOWN_SEC", 21600)
+        monkeypatch.setattr(notifier, "_LAST_LLM_CREDIT_ALERT_SENT", {})
+        monkeypatch.setattr(notifier, "get_telegram_config", lambda: ("bot-token", "chat-123"))
+
+        sent_messages = []
+        monkeypatch.setattr(
+            notifier,
+            "send_telegram_message_with_result",
+            lambda token, chat_id, text, parse_mode="", timeout=10: (sent_messages.append(text) or True, "ok"),
+        )
+
+        tracker = UsageTracker(db_path=db_file, weekly_cost_usd_limit=0.01)
+        await tracker.record(
+            task_type="rebalance",
+            tier="smart",
+            provider="gemini",
+            model="gemini-4-hydrogen",
+            prompt_tokens=100_000,
+            output_tokens=10_000,
+            status="ok",
+        )
+        provider = GeminiProvider(usage_tracker=tracker)
+
+        res = await provider.analyze_news("005930", "Test", "Summary")
+        assert res["direction"] == "HOLD"
+        assert len(sent_messages) == 1
+        assert "예산 서킷브레이커" in sent_messages[0]
+
+    asyncio.run(_run())
+
+
+def test_fetch_latest_us_news_clears_yfinance_cache(monkeypatch):
+    """fetch_latest_us_news 호출 시 yfinance YfData.cache_get.cache_clear가 실행되는지 검증."""
+    import yfinance as yf
+    from yfinance.data import YfData
+    from core.us_market.surprise import fetch_latest_us_news
+
+    cleared = []
+
+    class _FakeCacheGet:
+        def cache_clear(self):
+            cleared.append(True)
+
+    monkeypatch.setattr(YfData(), "cache_get", _FakeCacheGet())
+
+    class _FakeSearch:
+        def __init__(self, sym, news_count=8):
+            self.news = [
+                {"title": "Fresh NVDA headline", "summary": "Summary", "link": "https://example.com/1", "providerPublishTime": 1796970000}
+            ]
+
+    monkeypatch.setattr(yf, "Search", _FakeSearch)
+    arts = fetch_latest_us_news("NVDA", count=8)
+    assert len(cleared) == 1
+    assert len(arts) == 1
+    assert arts[0].title == "Fresh NVDA headline"
+
+

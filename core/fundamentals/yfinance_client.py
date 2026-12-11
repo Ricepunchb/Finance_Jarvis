@@ -112,6 +112,10 @@ def fetch_recent_news_yfinance(ticker: str, max_items: int = 5) -> List[Dict[str
     try:
         raw_news = []
         try:
+            from yfinance.data import YfData
+            cache_get = getattr(YfData(), "cache_get", None)
+            if cache_get is not None and hasattr(cache_get, "cache_clear"):
+                cache_get.cache_clear()
             s = yf.Search(clean_ticker, news_count=max_items)
             raw_news = getattr(s, "news", []) or []
         except Exception:

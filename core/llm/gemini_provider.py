@@ -268,6 +268,28 @@ class GeminiProvider(LLMProvider):
         except Exception as rec_err:
             logger.debug(f"LLM 사용량 원장 기록 실패(무시): {rec_err}")
 
+    async def _notify_credit_alert_safe(
+        self,
+        *,
+        alert_kind: str,
+        model: str,
+        task_type: str,
+        detail: str,
+    ) -> None:
+        """크레딧 소진(402) 또는 예산 초과 시 쿨다운 기반 텔레그램 경보를 안전하게 발송한다."""
+        try:
+            from core.us_market.notifier import notify_llm_credit_alert_if_needed
+
+            await notify_llm_credit_alert_if_needed(
+                alert_kind=alert_kind,
+                model=model,
+                task_type=task_type,
+                detail=detail,
+                db_path=self._tracker.db_path,
+            )
+        except Exception as alert_err:
+            logger.debug(f"LLM 크레딧 텔레그램 경보 발송 실패(무시): {alert_err}")
+
     async def generate_structured(
         self,
         prompt: str,
@@ -306,9 +328,15 @@ class GeminiProvider(LLMProvider):
         # 유료 LLM 호출 전 주간/일일 예산 서킷브레이커 검사
         try:
             await self._tracker.assert_budget_allowed(tier=tier.value)
-        except BudgetExceededError:
+        except BudgetExceededError as be:
             await self._record_usage_safe(
                 task_type=task_type, tier=tier, model=models[0], status="budget_blocked"
+            )
+            await self._notify_credit_alert_safe(
+                alert_kind="budget_exceeded",
+                model=models[0],
+                task_type=task_type,
+                detail=str(be),
             )
             raise
 
@@ -351,6 +379,12 @@ class GeminiProvider(LLMProvider):
                     # 402 크레딧 소진은 재시도해도 해결되지 않으므로 즉시 중단/폴백
                     if self._is_credit_exhausted_402(e):
                         logger.error(f"Gemini 모델 '{model}' 402 크레딧 소진 감지 — 재시도 없이 즉시 폴백")
+                        await self._notify_credit_alert_safe(
+                            alert_kind="credit_402",
+                            model=model,
+                            task_type=task_type,
+                            detail=str(e),
+                        )
                         raise
                     # 429 RATE_LIMIT만 백오프 재시도 및 모델 폴백
                     is_429 = getattr(e, "code", None) == 429 or "429" in str(e)

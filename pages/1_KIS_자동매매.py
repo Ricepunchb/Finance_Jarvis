@@ -501,9 +501,16 @@ with tab_settings:
     st.markdown("#### LLM (뉴스 감성분석 · 비중제안) · 밸류에이션")
     l1, l2, l3 = st.columns(3)
     l1.metric("Provider", config["llm_provider"])
-    l2.metric("모델", config["gemini_model"])
+    fast_m = config.get("gemini_fast_model") or config.get("gemini_model") or "-"
+    smart_m = config.get("gemini_smart_model") or "-"
+    l2.metric("Fast / Smart 모델", f"{fast_m} / {smart_m}")
     l3.metric("API Key", "설정됨" if config["gemini_configured"] else "미설정 (감성분석 비활성)")
-    st.caption(f"백업 모델(5xx 발생시): {config['gemini_fallback_model'] or '미설정 (폴백 없음)'}")
+    open_jev_mode = config.get("open_jev_mode", "off")
+    open_jev_model = config.get("open_jev_model", "laya-router")
+    st.caption(
+        f"Tier 1 로컬 SLM: {open_jev_model} ({open_jev_mode}) · "
+        f"백업 모델(429/5xx 시): {config['gemini_fallback_model'] or '미설정 (폴백 없음)'}"
+    )
 
     l4, l5, l6 = st.columns(3)
     l4.metric("뉴스 lookback", f"{config['news_lookback_hours']}시간")

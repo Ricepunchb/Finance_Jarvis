@@ -28,13 +28,16 @@ import requests
 logger = logging.getLogger(__name__)
 KST = ZoneInfo("Asia/Seoul")
 
-# 허용된 텔레그램 알림 이벤트 트리거 4종
+# 허용된 텔레그램 알림 이벤트 트리거 4종 (매매/뉴스 이벤트; 운영 시스템 경보·War Room 브리핑은 별도 경로)
 ALLOWED_TELEGRAM_TRIGGERS: Tuple[str, ...] = (
     "REBALANCE",
     "TRADE_BUY",
     "TRADE_SELL",
     "NEWS_SURPRISE",
 )
+
+# 동일 유형 LLM 크레딧/예산 경보 중복 발송 방지 (프로세스 내 1차 쿨다운)
+_LAST_LLM_CREDIT_ALERT_SENT: Dict[str, float] = {}
 
 # 동일 종목에 대한 동일 시그널 반복 발송 방지 (레거시 테스트 호환 참조용)
 _ALERT_COOLDOWN_SEC = 3600
@@ -667,5 +670,135 @@ async def notify_rebalance_event(
         msg,
         parse_mode="",
     )
+
+
+def format_llm_credit_alert_telegram_message(
+    *,
+    alert_kind: str,
+    model: str,
+    task_type: str = "",
+    profile: Optional[str] = None,
+    detail: str = "",
+    event_ts: Optional[float] = None,
+) -> str:
+    """Gemini 402 크레딧 소진 또는 주간 예산 서킷브레이커 발동 시 이모지 없는 운영 경보 메시지 생성."""
+    now_kst = datetime.fromtimestamp(event_ts or time.time(), tz=KST).strftime("%Y-%m-%d %H:%M KST")
+    prof_label = (profile or getattr(settings, "PROFILE_NAME", "") or "default").upper()
+
+    if alert_kind == "budget_exceeded":
+        header = "[시스템 경보] LLM 주간/일일 예산 서킷브레이커 발동"
+        action_guide = "유료 Gemini 호출이 자동 차단되어 로컬/규칙 폴백으로 전환되었습니다. 예산 한도(LLM_WEEKLY_COST_USD_LIMIT)를 확인하세요."
+    else:
+        header = "[시스템 경보] Gemini API 크레딧 소진 (402)"
+        action_guide = "Google AI Studio(https://ai.studio/projects)에서 선불 크레딧 충전 또는 빌링 한도를 확인하세요. (엔진은 폴백 모드로 계속 동작 중)"
+
+    clean_detail = " ".join(str(detail or "").split())
+    if len(clean_detail) > 220:
+        clean_detail = clean_detail[:220] + "..."
+
+    lines = [
+        header,
+        f"- 프로필: {prof_label}",
+        f"- 모델: {model or 'unknown'}",
+    ]
+    if task_type:
+        lines.append(f"- 작업: {task_type}")
+    if clean_detail:
+        lines.append(f"- 상세: {clean_detail}")
+    lines.extend([
+        f"- 조치: {action_guide}",
+        f"- 시각: {now_kst}",
+    ])
+    return "\n".join(lines)
+
+
+async def notify_llm_credit_alert_if_needed(
+    *,
+    alert_kind: str,
+    model: str,
+    task_type: str = "",
+    profile: Optional[str] = None,
+    detail: str = "",
+    cooldown_sec: Optional[int] = None,
+    db_path: Optional[str] = None,
+    token: Optional[str] = None,
+    chat_id: Optional[str] = None,
+    now_ts: Optional[float] = None,
+) -> Tuple[bool, str]:
+    """Gemini 크레딧 소진(402/Spending Cap) 또는 예산 초과 시 공유 DB 쿨다운을 적용해 텔레그램 경보를 발송한다."""
+    if not getattr(settings, "LLM_CREDIT_ALERT_TELEGRAM_ENABLED", True):
+        return False, "LLM 크레딧 텔레그램 알림 비활성화됨"
+
+    effective_token, effective_chat_id = token, chat_id
+    if not effective_token or not effective_chat_id:
+        env_token, env_chat_id = get_telegram_config()
+        effective_token = effective_token or env_token
+        effective_chat_id = effective_chat_id or env_chat_id
+
+    if not effective_token or not effective_chat_id:
+        logger.debug("텔레그램 미설정으로 LLM 크레딧 경보 생략 (kind=%s)", alert_kind)
+        return False, "텔레그램 토큰 또는 Chat ID 미설정"
+
+    cd = int(
+        cooldown_sec
+        if cooldown_sec is not None
+        else getattr(settings, "LLM_CREDIT_ALERT_COOLDOWN_SEC", 21600)
+    )
+    now = float(now_ts if now_ts is not None else time.time())
+    state_key = f"llm_credit_alert_last_sent:{alert_kind}"
+
+    # 1) 프로세스 내 메모리 쿨다운 확인
+    mem_last = _LAST_LLM_CREDIT_ALERT_SENT.get(alert_kind)
+    if mem_last is not None and (now - mem_last) < cd:
+        return False, f"최근 {int((now - mem_last) / 60)}분 전 발송됨 (메모리 쿨다운)"
+
+    # 2) 다중 데몬 공용 SQLite(jarvis_intel.db) 쿨다운 확인
+    try:
+        from core.intel import db as intel_db
+
+        await intel_db.init_intel_db(db_path)
+        conn = await intel_db.get_intel_connection(db_path)
+        try:
+            raw_last = await intel_db.get_daemon_state(conn, state_key)
+            if raw_last:
+                db_last = float(raw_last)
+                if (now - db_last) < cd:
+                    _LAST_LLM_CREDIT_ALERT_SENT[alert_kind] = db_last
+                    return False, f"최근 {int((now - db_last) / 60)}분 전 발송됨 (공유 DB 쿨다운)"
+        finally:
+            await conn.close()
+    except Exception as db_err:
+        logger.debug(f"LLM 크레딧 알림 공유 DB 쿨다운 조회 실패(무시): {db_err}")
+
+    msg = format_llm_credit_alert_telegram_message(
+        alert_kind=alert_kind,
+        model=model,
+        task_type=task_type,
+        profile=profile,
+        detail=detail,
+        event_ts=now,
+    )
+    ok, desc = await asyncio.to_thread(
+        send_telegram_message_with_result,
+        effective_token,
+        effective_chat_id,
+        msg,
+        parse_mode="",
+    )
+    if ok:
+        _LAST_LLM_CREDIT_ALERT_SENT[alert_kind] = now
+        try:
+            from core.intel import db as intel_db
+
+            await intel_db.init_intel_db(db_path)
+            conn = await intel_db.get_intel_connection(db_path)
+            try:
+                await intel_db.set_daemon_state(conn, state_key, str(now))
+            finally:
+                await conn.close()
+        except Exception as db_err:
+            logger.debug(f"LLM 크레딧 알림 시각 기록 실패(무시): {db_err}")
+    return ok, desc
+
 
 

@@ -401,12 +401,24 @@ async def analyze_news_surprise(
     )
 
 
+def _clear_yfinance_search_cache() -> None:
+    """yfinance YfData.cache_get의 TTL 없는 lru_cache 고착을 방지하기 위해 캐시를 비운다."""
+    try:
+        from yfinance.data import YfData
+        cache_get = getattr(YfData(), "cache_get", None)
+        if cache_get is not None and hasattr(cache_get, "cache_clear"):
+            cache_get.cache_clear()
+    except Exception:
+        pass
+
+
 def fetch_latest_us_news(symbol: str, count: int = 8) -> List[NewsArticle]:
     """yfinance Search API를 통해 종목 관련 최신 외신 뉴스(최대 count편)를 수집하여 NewsArticle 목록으로 반환."""
     import yfinance as yf
     clean_sym = symbol.strip().upper()
     articles: List[NewsArticle] = []
     try:
+        _clear_yfinance_search_cache()
         s = yf.Search(clean_sym, news_count=count)
         raw_news = getattr(s, "news", []) or []
         for item in raw_news:
