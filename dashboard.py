@@ -8,11 +8,12 @@ import streamlit as st
 
 from core.config import settings
 from ui import calendar_tab, dividend_tab, overview, rebalance, replay
-from ui.common import API_BASE, api_get, cached_get, clear_cache, fmt_kst
+from ui.common import API_BASE, account_currency, api_get, cached_get, clear_cache, currency_display_label, fmt_kst
 
 is_meritz = getattr(settings, "BROKER", "kis").lower() == "meritz"
 account_no = getattr(settings, "MERITZ_ACCOUNT_NO", "") if is_meritz else settings.KIS_ACCOUNT_NO
 trading_page_name = "메리츠 해외 자동매매" if is_meritz else "KIS 자동매매"
+acct_currency_label = currency_display_label("USD" if is_meritz else "KRW")
 
 st.set_page_config(layout="wide", page_title="Finance Jarvis 계좌 성과·복기")
 st.markdown(
@@ -28,7 +29,7 @@ st.markdown(
 with st.sidebar:
     st.title("Finance Jarvis")
     st.caption(f"**{settings.PROFILE_DISPLAY_NAME}** (`{account_no}`)")
-    st.caption("계좌 성과·복기")
+    st.caption(f"계좌 성과·복기 · 기준 통화: **{acct_currency_label}**")
     days = st.selectbox("분석 기간", [7, 14, 30, 60, 90], index=2, format_func=lambda d: f"최근 {d}일")
     st.toggle("상승=빨강 · 하락=파랑 (한국식)", value=True, key="korean_colors",
               help="끄면 상승=파랑 · 하락=빨강. 숫자에는 항상 +/− 부호가 함께 표시됩니다.")
@@ -49,8 +50,12 @@ if data is None:
     st.error("분석 데이터를 불러오지 못했습니다. API 로그를 확인하세요.")
     st.stop()
 
+cur_label = currency_display_label(account_currency(data))
 st.title("계좌 성과·복기")
-st.caption(f"계산 시각 {fmt_kst(data['generated_at'], '%Y-%m-%d %H:%M:%S')} · 주문·설정 변경은 '{trading_page_name}' 페이지, 가상 시뮬레이션은 '전략 백테스트' 페이지에서 진행합니다.")
+st.caption(
+    f"기준 통화 {cur_label} · 계산 시각 {fmt_kst(data['generated_at'], '%Y-%m-%d %H:%M:%S')} · "
+    f"주문·설정 변경은 '{trading_page_name}' 페이지, 가상 시뮬레이션은 '전략 백테스트' 페이지에서 진행합니다."
+)
 
 symbols = [r["symbol"] for r in data["symbols"]]
 tab_overview, tab_calendar, tab_replay, tab_rebalance, tab_dividend = st.tabs(

@@ -48,6 +48,10 @@ async def _symbol_infos(conn: aiosqlite.Connection, symbols: List[str], default_
     return out
 
 
+def _is_usd_account() -> bool:
+    return getattr(settings, "BROKER", "kis").lower() == "meritz" or getattr(settings, "PROFILE_NAME", "").lower() == "meritz"
+
+
 async def _load_trade_data(conn: aiosqlite.Connection) -> Dict[str, Any]:
     """전체 기간의 거래/오프닝/실현손익을 계산한다. (원가·오프닝 역산은 전체 이력이 필요하므로 기간 제한 없음)"""
     intents = await db.list_order_intents_since(conn, 0.0)
@@ -55,7 +59,7 @@ async def _load_trade_data(conn: aiosqlite.Connection) -> Dict[str, Any]:
     ctx_rows = await db.list_decision_contexts_with_intent(conn, 0.0)
     ctx_by_intent = {r["intent_id"]: parse_context(r["context_json"]) for r in ctx_rows}
     fx_points, equity_points = pnl.extract_points(await db.list_context_rows(conn, 0.0))
-    is_usd_account = getattr(settings, "BROKER", "kis").lower() == "meritz" or getattr(settings, "PROFILE_NAME", "") == "meritz"
+    is_usd_account = _is_usd_account()
     fx = (lambda ts: 1.0) if is_usd_account else pnl.make_fx(fx_points)
 
     trades, unpriced = pnl.build_trades(intents, fills, ctx_by_intent, fx)
@@ -157,7 +161,7 @@ async def build_overview(
         warnings.append(f"가격을 알 수 없어 제외한 체결 {len(data['unpriced'])}건")
     for sym, missing in active_mismatch.items():
         warnings.append(f"{sym}: 잔고(positions)보다 체결 매수가 {missing:g}주 많음 — 체결 이력 기준으로 계산")
-    is_usd_account = getattr(settings, "BROKER", "kis").lower() == "meritz" or getattr(settings, "PROFILE_NAME", "") == "meritz"
+    is_usd_account = _is_usd_account()
     if not is_usd_account and not data["has_fx"] and any(m == "overseas" for m in markets.values()):
         warnings.append("환율 기록이 없어 해외 종목을 1:1로 환산했습니다")
     failed = [s for s, st in price_status.items() if st in ("failed", "stale")]
@@ -171,6 +175,7 @@ async def build_overview(
 
     return {
         "generated_at": time.time(),
+        "currency": "USD" if is_usd_account else "KRW",
         "range": {"start": start, "end": today, "days": days, "data_start": data_start},
         "kpis": {
             "holdings_value_krw": sum(r["value_krw"] or 0.0 for r in summary),
@@ -228,12 +233,23 @@ async def build_realized(
     for row, t in zip(trade_rows, trades):
         ev = event_by_seq.get(t["seq"]) if t["side"] == "sell" else None
         row["pnl_krw"] = ev["pnl_krw"] if ev else None
+    is_usd_account = _is_usd_account()
+    note = (
+        "미국 현지 거래일 · USD($) 기준, 수수료·세금 미반영"
+        if is_usd_account
+        else (
+            "국내 거래일 · 원화(KRW) 기준, 수수료·세금 미반영"
+            if settings.DOMESTIC_ONLY
+            else "해외 종목은 미국 현지 거래일·원화 환산 기준, 수수료·세금 미반영"
+        )
+    )
     return {
+        "currency": "USD" if is_usd_account else "KRW",
         "range": {"start": start, "end": end},
         "days": _clean_rows(sorted(days.values(), key=lambda x: x["date"])),
         "trades": _clean_rows(trade_rows),
         "month_total_krw": sum(e["pnl_krw"] for e in events),
-        "note": "해외 종목은 미국 현지 거래일 기준, 수수료·세금 미반영",
+        "note": note,
     }
 
 

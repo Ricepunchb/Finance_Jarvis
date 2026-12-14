@@ -140,7 +140,7 @@ def render(names: Dict[str, str]) -> None:
     st.markdown("##### 제안 이후 성과")
     if not with_returns:
         st.caption("승인 시점의 종가부터 최신 종가까지, 이전 포트폴리오와 제안 포트폴리오의 비중가중 수익률을 비교합니다. "
-                   "KIS 일봉을 새로 조회하므로 시간이 걸릴 수 있습니다.")
+                   "일봉을 새로 조회하므로 시간이 걸릴 수 있습니다.")
         if st.button("제안 이후 수익률 계산", key="rb_calc"):
             st.session_state[returns_key] = True
             clear_cache()

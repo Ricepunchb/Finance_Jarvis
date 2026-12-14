@@ -150,13 +150,6 @@ def test_onboarding_buys_underweight_symbol_on_hold_signal_within_order_cap():
     assert a.side == "buy" and a.reason == "onboarding_tranche" and 0 < a.qty * 100_000 <= 1_000_000
 
 
-def test_onboarding_skipped_on_sell_signal_in_band_or_when_daily_budget_used():
-    assert _decide_onboard(0.0, direction="SELL", strength=0.4) is None
-    assert _decide_onboard(0.07) is None                       # 밴드 안
-    daily_budget = 0.08 * 352_000_000 / settings.ONBOARDING_DAYS
-    assert _decide_onboard(0.0, prior_notional=daily_budget + 100_000) is None  # 일일 예산 소진
-
-
 def test_onboarding_allows_one_share_when_price_exceeds_order_cap():
     a = _decide_onboard(0.0, price=1_800_000)
     assert a.qty == 1

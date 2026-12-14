@@ -1,5 +1,5 @@
 # ui/replay.py
-"""🧠 의사결정 복기 — 가격 차트 위에 엔진의 BUY/SELL 판단을 겹쳐 보고, 각 판단의 근거(시그널·비중·원본 스냅샷)를 펼쳐 본다."""
+"""의사결정 복기 — 가격 차트 위에 엔진의 BUY/SELL 판단을 겹쳐 보고, 각 판단의 근거(시그널·비중·원본 스냅샷)를 펼쳐 본다."""
 import bisect
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional
@@ -10,7 +10,21 @@ import streamlit as st
 
 from ui import theme
 from ui.common import (
-    KST, MARKER_LABELS, REASON_LABELS, STATUS_LABELS, cached_get, fmt_kst, fmt_krw, fmt_pct, symbol_label, today_kst,
+    KST,
+    MARKER_LABELS,
+    REASON_LABELS,
+    STATUS_LABELS,
+    account_currency,
+    cached_get,
+    currency_unit,
+    fmt_kst,
+    fmt_money,
+    fmt_pct,
+    number_col_money_format,
+    plotly_money_axis_kwargs,
+    plotly_money_hover,
+    symbol_label,
+    today_kst,
 )
 
 SIGNAL_LABELS = {"tech_signal": "기술(일봉)", "intraday_signal": "장중(30분봉)", "sentiment_signal": "뉴스 감성", "valuation_signal": "밸류에이션"}
@@ -42,11 +56,13 @@ def _price_chart(prices: Dict[str, Any], decisions: List[Dict[str, Any]], show_f
     t = theme.tokens()
     palette = theme.CATEGORICAL[theme.mode()]
     buy_color, sell_color = palette[2], palette[1]
-    currency = "USD" if prices.get("market") == "overseas" else "원"
+    sym_currency = "USD" if prices.get("market") == "overseas" else "KRW"
+    sym_unit = currency_unit(sym_currency)
 
     fig = go.Figure(go.Scatter(
         x=axis["labels"], y=axis["close"], mode="lines", name="종가" if interval == "1d" else "30분봉 종가",
-        line=dict(color=theme.accent(), width=2), hovertemplate="%{x}<br>%{y:,.2f}" + currency + "<extra></extra>",
+        line=dict(color=theme.accent(), width=2),
+        hovertemplate=f"%{{x}}<br>{plotly_money_hover('y', signed=False, currency=sym_currency)}<extra></extra>",
     ))
     groups: Dict[str, Dict[str, list]] = {k: {"x": [], "y": [], "text": []} for k in ("buy", "sell", "failed", "noop")}
     skipped = 0
@@ -71,7 +87,7 @@ def _price_chart(prices: Dict[str, Any], decisions: List[Dict[str, Any]], show_f
         g["y"].append(price)
         status = STATUS_LABELS.get(d.get("intent_status") or "", MARKER_LABELS.get(d["marker"], ""))
         g["text"].append(
-            f"{fmt_kst(d['ts'], '%m-%d %H:%M')} · {d['action']} {d.get('qty') or 0:g}주 @ {price:,.2f}"
+            f"{fmt_kst(d['ts'], '%m-%d %H:%M')} · {d['action']} {d.get('qty') or 0:g}주 @ {fmt_money(price, currency=sym_currency)}"
             f"<br>{status} · {REASON_LABELS.get(d.get('reason') or '', (d.get('reason') or '-')[:40])}"
             f"<br>비중 {fmt_pct(d.get('current_weight'))} → 목표 {fmt_pct(d.get('target_weight'))}"
         )
@@ -90,7 +106,7 @@ def _price_chart(prices: Dict[str, Any], decisions: List[Dict[str, Any]], show_f
             marker=dict(symbol=symbol, size=size, color=color, line=dict(color=t["surface"], width=2)),
         ))
     fig.update_xaxes(type="category", nticks=12, tickangle=-45)
-    fig.update_yaxes(tickformat=",.2f" if currency == "USD" else ",.0f", title=dict(text=f"가격({currency})", font=dict(size=11)))
+    fig.update_yaxes(**plotly_money_axis_kwargs(sym_currency), title=dict(text=f"가격({sym_unit})", font=dict(size=11)))
     return theme.style(fig, height=420), skipped
 
 
@@ -115,10 +131,15 @@ def _render_detail(detail: Dict[str, Any], names: Dict[str, str]) -> None:
     m[1].metric("목표 비중", fmt_pct(detail.get("target_weight")))
     m[2].metric("드리프트", fmt_pct(detail.get("drift"), signed=True))
     m[3].metric("수량", f"{detail.get('qty') or 0:g}주")
-    price = ctx.get("price") or ctx.get("price_foreign")
+    price = ctx.get("price_foreign") if detail.get("market") == "overseas" else (ctx.get("price") or ctx.get("price_foreign"))
     if price:
+        acct_cur = account_currency()
+        price_cur = "USD" if (detail.get("market") == "overseas" or acct_cur == "USD") else "KRW"
         extra = f" · 환율 {ctx['bass_exrt']:,.1f}" if ctx.get("bass_exrt") else ""
-        st.caption(f"판단 시점 가격 {price:,.2f}{extra} · 총자산 {fmt_krw(ctx.get('total_equity'))}")
+        st.caption(
+            f"판단 시점 가격 {fmt_money(price, currency=price_cur)}{extra} · "
+            f"총자산 {fmt_money(ctx.get('total_equity'), currency=acct_cur)}"
+        )
 
     sig = _signal_table(ctx)
     if not sig.empty:
@@ -177,18 +198,21 @@ def render(symbols: List[str], data_start: Optional[str], names: Dict[str, str])
     if not rows:
         st.caption("이 기간에는 표시할 결정이 없습니다.")
         return
+    sym_currency = "USD" if prices.get("market") == "overseas" else "KRW"
+    price_col = f"가격({currency_unit(sym_currency)})"
     rows = list(reversed(rows))
     table = pd.DataFrame([{
         "시각": fmt_kst(d["ts"], "%m-%d %H:%M"), "액션": {"BUY": "BUY", "SELL": "SELL", "NO_OP": "관망"}.get(d["action"], d["action"]),
         "상태": STATUS_LABELS.get(d.get("intent_status") or "", MARKER_LABELS.get(d["marker"], "")),
-        "수량": d.get("qty"), "가격": d.get("price"), "현재비중": (d.get("current_weight") or 0) * 100,
+        "수량": d.get("qty"), price_col: d.get("price"), "현재비중": (d.get("current_weight") or 0) * 100,
         "목표비중": (d.get("target_weight") or 0) * 100, "기술": d.get("tech_signal") or "-",
         "사유": REASON_LABELS.get(d.get("reason") or "", (d.get("reason") or "-")[:60]),
     } for d in rows])
     event = st.dataframe(
         table, width="stretch", hide_index=True, height=300, on_select="rerun", selection_mode="single-row", key=f"rp_table-{symbol}",
         column_config={
-            "수량": st.column_config.NumberColumn(format="%g"), "가격": st.column_config.NumberColumn(format="%,.2f"),
+            "수량": st.column_config.NumberColumn(format="%g"),
+            price_col: st.column_config.NumberColumn(format=number_col_money_format(signed=False, currency=sym_currency)),
             "현재비중": st.column_config.NumberColumn(format="%.2f%%"), "목표비중": st.column_config.NumberColumn(format="%.2f%%"),
         },
     )

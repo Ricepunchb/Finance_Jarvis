@@ -6,6 +6,8 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from core.profile_manager import (
+    _engine_run_cmd,
+    _front_run_cmd,
     get_active_profile,
     get_all_profiles_info,
     parse_env_file,
@@ -82,4 +84,50 @@ def test_set_and_switch_profile():
         finally:
             if temp_path.exists():
                 temp_path.unlink()
+
+
+def test_front_run_cmd_default_and_override(monkeypatch):
+    monkeypatch.delenv("JARVIS_FRONT_ADDRESS", raising=False)
+    cmd_isa = _front_run_cmd(8501, profile_name="isa")
+    assert "JARVIS_PROFILE=isa " in cmd_isa
+    assert "--server.port 8501" in cmd_isa
+    assert "--server.address 127.0.0.1" in cmd_isa
+
+    cmd_master = _front_run_cmd(8500)
+    assert "JARVIS_PROFILE=" not in cmd_master
+    assert "--server.port 8500" in cmd_master
+    assert "--server.address 127.0.0.1" in cmd_master
+
+    monkeypatch.setenv("JARVIS_FRONT_ADDRESS", "0.0.0.0")
+    cmd_override = _front_run_cmd(8502, profile_name="real")
+    assert "--server.address 0.0.0.0" in cmd_override
+
+
+def test_engine_run_cmd_reload_separation_and_host(monkeypatch):
+    monkeypatch.delenv("JARVIS_API_HOST", raising=False)
+    monkeypatch.delenv("JARVIS_ENGINE_RELOAD", raising=False)
+
+    # 실전 프로필: --reload 미포함, 127.0.0.1 고정
+    cmd_live = _engine_run_cmd(8800, profile_name="isa", is_mock=False)
+    assert "JARVIS_PROFILE=isa " in cmd_live
+    assert "--host 127.0.0.1" in cmd_live
+    assert "--port 8800" in cmd_live
+    assert "--reload" not in cmd_live
+
+    # 모의 프로필: 기본 --reload 포함
+    cmd_mock = _engine_run_cmd(8802, profile_name="mock", is_mock=True)
+    assert "--host 127.0.0.1" in cmd_mock
+    assert "--port 8802" in cmd_mock
+    assert "--reload" in cmd_mock
+
+    # 환경변수 강제 오버라이드
+    monkeypatch.setenv("JARVIS_ENGINE_RELOAD", "true")
+    monkeypatch.setenv("JARVIS_API_HOST", "0.0.0.0")
+    cmd_forced_on = _engine_run_cmd(8801, profile_name="real", is_mock=False)
+    assert "--host 0.0.0.0" in cmd_forced_on
+    assert "--reload" in cmd_forced_on
+
+    monkeypatch.setenv("JARVIS_ENGINE_RELOAD", "false")
+    cmd_forced_off = _engine_run_cmd(8802, profile_name="mock", is_mock=True)
+    assert "--reload" not in cmd_forced_off
 

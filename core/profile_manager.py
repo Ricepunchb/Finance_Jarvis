@@ -62,6 +62,42 @@ MASTER_FRONT_PORT = 8500
 MASTER_SESSION_NAME = "master-page"
 INTEL_MASTER_SESSION_NAME = "intel-master"
 
+
+def _engine_run_cmd(port: int, profile_name: str, is_mock: bool = False) -> str:
+    """백엔드 엔진(FastAPI/uvicorn) tmux 실행 커맨드를 생성한다.
+
+    - 기본 바인딩은 127.0.0.1로 고정(JARVIS_API_HOST로 오버라이드 가능).
+    - 실전 프로필은 장중 파일 저장 시 예기치 않은 자동 재시작을 막기 위해 --reload를 끄고,
+      모의투자(is_mock=True)에만 기본 활성화한다(JARVIS_ENGINE_RELOAD로 강제 제어 가능).
+    """
+    bind_host = os.environ.get("JARVIS_API_HOST", "127.0.0.1").strip() or "127.0.0.1"
+    reload_env = os.environ.get("JARVIS_ENGINE_RELOAD", "").strip().lower()
+    if reload_env in ("1", "true", "yes", "on"):
+        use_reload = True
+    elif reload_env in ("0", "false", "no", "off"):
+        use_reload = False
+    else:
+        use_reload = bool(is_mock)
+
+    reload_flag = " --reload" if use_reload else ""
+    return (
+        f"cd {ROOT} && JARVIS_PROFILE={profile_name} "
+        f"uv run uvicorn api.main:app --host {bind_host} --port {port}{reload_flag}"
+    )
+
+
+def _front_run_cmd(port: int, profile_name: Optional[str] = None) -> str:
+    """대시보드(Streamlit) tmux 실행 커맨드를 생성한다.
+
+    tailscale serve 등 리버스 프록시와 0.0.0.0 포트 충돌을 피하기 위해 기본 바인딩은 127.0.0.1로 고정한다.
+    """
+    bind_addr = os.environ.get("JARVIS_FRONT_ADDRESS", "127.0.0.1").strip() or "127.0.0.1"
+    env_prefix = f"JARVIS_PROFILE={profile_name} " if profile_name else ""
+    return (
+        f"cd {ROOT} && {env_prefix}uv run streamlit run app.py "
+        f"--server.port {port} --server.address {bind_addr}"
+    )
+
 # 프로필 전환(.env.{profile} -> .env 동기화) 시 덮어쓰기로 소실되면 안 되는 공통(글로벌) API 키
 SHARED_GLOBAL_ENV_KEYS: tuple[str, ...] = (
     "BOK_ECOS_API_KEY",
@@ -395,7 +431,7 @@ def start_component(name: str, component: str = "both") -> Tuple[bool, str]:
         if engine_sess in tmux_sessions:
             messages.append(f"엔진({engine_sess})은 이미 실행 중입니다.")
         else:
-            cmd = f"cd {ROOT} && JARVIS_PROFILE={name} uv run uvicorn api.main:app --port {api_port} --reload"
+            cmd = _engine_run_cmd(api_port, profile_name=name, is_mock=bool(meta.get("is_mock", False)))
             subprocess.run(["tmux", "new-session", "-d", "-s", engine_sess, cmd])
             messages.append(f"엔진({engine_sess}) 기동 완료 (Port: {api_port})")
 
@@ -404,7 +440,7 @@ def start_component(name: str, component: str = "both") -> Tuple[bool, str]:
         if front_sess in tmux_sessions:
             messages.append(f"대시보드({front_sess})는 이미 실행 중입니다.")
         else:
-            cmd = f"cd {ROOT} && JARVIS_PROFILE={name} uv run streamlit run app.py --server.port {front_port}"
+            cmd = _front_run_cmd(front_port, profile_name=name)
             subprocess.run(["tmux", "new-session", "-d", "-s", front_sess, cmd])
             messages.append(f"대시보드({front_sess}) 기동 완료 (Port: {front_port})")
 
@@ -552,7 +588,7 @@ def start_master_portal() -> Tuple[bool, str]:
     sessions = get_tmux_sessions()
     if MASTER_SESSION_NAME in sessions:
         return True, "마스터 포털 세션이 이미 실행 중입니다."
-    cmd = f"cd {ROOT} && uv run streamlit run app.py --server.port {MASTER_FRONT_PORT}"
+    cmd = _front_run_cmd(MASTER_FRONT_PORT)
     subprocess.run(["tmux", "new-session", "-d", "-s", MASTER_SESSION_NAME, cmd])
     return True, f"마스터 포털 기동 완료 (접속: http://localhost:{MASTER_FRONT_PORT})"
 

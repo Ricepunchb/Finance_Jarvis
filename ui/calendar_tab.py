@@ -1,5 +1,5 @@
 # ui/calendar_tab.py
-"""📅 매매 달력 — 일별 실현손익을 달력으로 보고, 날짜를 누르면 그날의 체결을 본다."""
+"""매매 달력 — 일별 실현손익을 달력으로 보고, 날짜를 누르면 그날의 체결을 본다."""
 import calendar as pycal
 from datetime import date
 from typing import Any, Dict, List, Optional
@@ -9,7 +9,18 @@ import streamlit as st
 from streamlit_calendar import calendar
 
 from ui import theme
-from ui.common import api_get, cached_get, fmt_krw, fmt_kst, symbol_label, REASON_LABELS, today_kst
+from ui.common import (
+    REASON_LABELS,
+    account_currency,
+    api_get,
+    cached_get,
+    currency_unit,
+    fmt_kst,
+    fmt_money,
+    number_col_money_format,
+    symbol_label,
+    today_kst,
+)
 
 
 def _month_options(data_start: Optional[str]) -> List[str]:
@@ -22,7 +33,7 @@ def _month_options(data_start: Optional[str]) -> List[str]:
     return months
 
 
-def _events(days: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def _events(days: List[Dict[str, Any]], currency: str) -> List[Dict[str, Any]]:
     c = theme.gain_loss()
     t = theme.tokens()
     events = []
@@ -31,7 +42,7 @@ def _events(days: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             win = d["pnl_krw"] >= 0
             mark = "≈" if d["estimated"] else ""
             events.append({
-                "title": f"{mark}{d['pnl_krw']:+,.0f}", "start": d["date"], "allDay": True,
+                "title": f"{mark}{fmt_money(d['pnl_krw'], signed=True, currency=currency)}", "start": d["date"], "allDay": True,
                 "backgroundColor": c["gain"] if win else c["loss"], "borderColor": c["gain"] if win else c["loss"],
                 "textColor": "#ffffff",
             })
@@ -75,17 +86,22 @@ def render(data_start: Optional[str], symbols: List[str], names: Dict[str, str])
         st.error("실현손익 데이터를 불러오지 못했습니다.")
         return
 
+    currency = account_currency(data)
+    unit = currency_unit(currency)
+    unsigned_fmt = number_col_money_format(signed=False, currency=currency)
+    signed_fmt = number_col_money_format(signed=True, currency=currency)
+
     days = data["days"]
     sells = sum(d["sells"] for d in days)
     wins = sum(d["wins"] for d in days)
     k = st.columns(4)
-    k[0].metric("월 실현손익", fmt_krw(data["month_total_krw"], signed=True))
+    k[0].metric("월 실현손익", fmt_money(data["month_total_krw"], signed=True, currency=currency))
     k[1].metric("청산 건수", f"{sells}건")
     k[2].metric("승률", f"{wins / sells * 100:.0f}%" if sells else "-")
     k[3].metric("매수 건수", f"{sum(d['buys'] for d in days)}건")
 
     state = calendar(
-        events=_events(days),
+        events=_events(days, currency),
         options={
             "initialView": "dayGridMonth", "initialDate": start, "locale": "ko", "height": 560,
             "headerToolbar": {"left": "", "center": "title", "right": ""},
@@ -111,15 +127,25 @@ def render(data_start: Optional[str], symbols: List[str], names: Dict[str, str])
 
     st.markdown(f"#### {picked} 체결")
     trades = [t for t in data["trades"] if t["date"] == picked]
+    has_overseas = any(t.get("market") == "overseas" for t in trades)
+    if currency == "USD":
+        price_col, price_fmt = "체결가(USD)", "%,.2f"
+    elif has_overseas:
+        price_col, price_fmt = "체결가(현지)", "%,.2f"
+    else:
+        price_col, price_fmt = "체결가(원)", "%,.0f"
+    amt_col = f"금액({unit})"
+    pnl_col = f"실현손익({unit})"
+
     st.dataframe(pd.DataFrame([{
         "시각(KST)": fmt_kst(t["ts"]), "종목": symbol_label(t["symbol"], names), "구분": "매수" if t["side"] == "buy" else "매도",
-        "수량": t["qty"], "체결가(현지)": t["price"], "금액(원)": t["amount_krw"], "실현손익(원)": t["pnl_krw"],
+        "수량": t["qty"], price_col: t["price"], amt_col: t["amount_krw"], pnl_col: t["pnl_krw"],
         "사유": REASON_LABELS.get(t["reason"], t["reason"] or "-"), "비고": "추정" if t["estimated"] else "",
     } for t in trades]), width="stretch", hide_index=True, column_config={
         "수량": st.column_config.NumberColumn(format="%g"),
-        "체결가(현지)": st.column_config.NumberColumn(format="%,.2f"),
-        "금액(원)": st.column_config.NumberColumn(format="%,.0f"),
-        "실현손익(원)": st.column_config.NumberColumn(format="%+,.0f"),
+        price_col: st.column_config.NumberColumn(format=price_fmt),
+        amt_col: st.column_config.NumberColumn(format=unsigned_fmt),
+        pnl_col: st.column_config.NumberColumn(format=signed_fmt),
     })
 
     st.markdown("#### 종목별 월간 합계")
@@ -132,9 +158,10 @@ def render(data_start: Optional[str], symbols: List[str], names: Dict[str, str])
         else:
             row["sells"] += 1
             row["pnl"] += t["pnl_krw"] or 0.0
+    buy_amt_col = f"매수금액({unit})"
     st.dataframe(pd.DataFrame([{
-        "종목": symbol_label(s, names), "매수(건)": r["buys"], "매수금액(원)": r["buy_amt"], "청산(건)": r["sells"], "실현손익(원)": r["pnl"],
+        "종목": symbol_label(s, names), "매수(건)": r["buys"], buy_amt_col: r["buy_amt"], "청산(건)": r["sells"], pnl_col: r["pnl"],
     } for s, r in sorted(by_symbol.items(), key=lambda kv: -kv[1]["pnl"])]), width="stretch", hide_index=True, column_config={
-        "매수금액(원)": st.column_config.NumberColumn(format="%,.0f"),
-        "실현손익(원)": st.column_config.NumberColumn(format="%+,.0f"),
+        buy_amt_col: st.column_config.NumberColumn(format=unsigned_fmt),
+        pnl_col: st.column_config.NumberColumn(format=signed_fmt),
     })

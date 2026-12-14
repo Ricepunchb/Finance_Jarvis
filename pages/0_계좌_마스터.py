@@ -32,6 +32,7 @@ from core.profile_manager import (
     switch_profile,
     trigger_engine_loop,
 )
+from ui.url_utils import build_dashboard_url
 
 st.set_page_config(layout="wide", page_title="계좌 마스터 허브")
 
@@ -177,8 +178,9 @@ with toolbar_col2:
 with toolbar_col3:
     is_master_up = is_master_session_running()
     if is_master_up:
+        master_url = html.escape(build_dashboard_url(8500), quote=True)
         st.markdown(
-            f'<a href="http://localhost:8500" target="_blank" style="text-decoration:none;">'
+            f'<a href="{master_url}" target="_blank" style="text-decoration:none;">'
             f'<button style="width:100%; height:38px; border-radius:8px; background:#4f46e5; color:white; border:none; font-weight:600; cursor:pointer;">'
             f'마스터 포털(:8500) 열기</button></a>',
             unsafe_allow_html=True,
@@ -332,7 +334,7 @@ for p in profiles:
 
             # 대시보드 열기 링크
             with btn_c4:
-                dashboard_url = f"http://localhost:{front_port}"
+                dashboard_url = html.escape(build_dashboard_url(front_port), quote=True)
                 if p["front_running"]:
                     st.markdown(
                         f'<a href="{dashboard_url}" target="_blank" style="text-decoration:none;">'

@@ -12,6 +12,8 @@ LOGS_DIR="$PROJECT_DIR/logs"
 DATA_DIR="$PROJECT_DIR/data"
 API_PID_FILE="$DATA_DIR/service_api.pid"
 UI_PID_FILE="$DATA_DIR/service_ui.pid"
+API_HOST="${JARVIS_API_HOST:-127.0.0.1}"
+FRONT_HOST="${JARVIS_FRONT_ADDRESS:-127.0.0.1}"
 
 mkdir -p "$LOGS_DIR" "$DATA_DIR"
 
@@ -48,7 +50,7 @@ start_service() {
             sleep 1
         fi
 
-        nohup uv run uvicorn api.main:app --port 8800 --host 0.0.0.0 > "$LOGS_DIR/api.log" 2>&1 &
+        nohup uv run uvicorn api.main:app --port 8800 --host "$API_HOST" > "$LOGS_DIR/api.log" 2>&1 &
         api_pid=$!
         disown "$api_pid"
         echo "$api_pid" > "$API_PID_FILE"
@@ -73,7 +75,7 @@ start_service() {
             sleep 1
         fi
 
-        nohup uv run streamlit run app.py --server.port 8501 --server.headless true --server.address 0.0.0.0 > "$LOGS_DIR/ui.log" 2>&1 &
+        nohup uv run streamlit run app.py --server.port 8501 --server.headless true --server.address "$FRONT_HOST" > "$LOGS_DIR/ui.log" 2>&1 &
         ui_pid=$!
         disown "$ui_pid"
         echo "$ui_pid" > "$UI_PID_FILE"
