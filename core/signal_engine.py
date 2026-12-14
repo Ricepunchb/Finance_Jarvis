@@ -157,6 +157,10 @@ async def _onboarding_action(
     onboarding_budget_mult: float = 1.0,
     onboarding_days_override: Optional[int] = None,
     war_room_buy_veto: bool = False,
+    meta_buy_veto: bool = False,
+    meta_size_mult: float = 1.0,
+    meta_apply_to_onboarding: bool = False,
+    risk_size_mult: float = 1.0,
 ) -> Optional[Action]:
     """분할 온보딩 매수. 스윙 시그널 문턱(0.5)은 "언제 비중을 키우느냐"를 정하는 용도라, 신규
     편입/저비중 종목이 목표비중까지 가는 경로가 없었다. 퀀트의 통상 방식대로 목표비중과의 갭을
@@ -233,6 +237,10 @@ async def decide(
     onboarding_budget_mult: float = 1.0,
     onboarding_days_override: Optional[int] = None,
     war_room_buy_veto: bool = False,
+    meta_buy_veto: bool = False,
+    meta_size_mult: float = 1.0,
+    meta_apply_to_onboarding: bool = False,
+    risk_size_mult: float = 1.0,
 ) -> Optional[Action]:
     if price <= 0 or total_equity <= 0:
         return None
@@ -316,19 +324,19 @@ async def decide(
                 current_position_value=current_position_value, total_equity=total_equity, risk=risk,
                 accumulation_mode=is_accumulation, is_downtrend=is_downtrend,
                 news_veto=news_veto, risk_off_block=risk_off_block,
-                onboarding_budget_mult=onboarding_budget_mult,
+                onboarding_budget_mult=onboarding_budget_mult * (max(0.1, float(risk_size_mult)) if not is_accumulation else 1.0),
                 onboarding_days_override=onboarding_days_override,
-                war_room_buy_veto=war_room_buy_veto,
+                war_room_buy_veto=war_room_buy_veto or (meta_buy_veto and meta_apply_to_onboarding and not is_accumulation),
             )
         side = combined["direction"].lower()
         if side == "buy":
-            if news_veto or risk_off_block or war_room_buy_veto:
+            if news_veto or risk_off_block or war_room_buy_veto or (meta_buy_veto and not is_accumulation):
                 return None
             if not is_accumulation and is_downtrend and settings.REQUIRE_SMA20_FOR_BUY:
                 return None
         trade_value = combined["strength"] * SWING_TRADE_MAX_EQUITY_FRACTION * total_equity
         if side == "buy":
-            trade_value *= max(0.0, float(buy_size_mult))
+            trade_value *= max(0.0, float(buy_size_mult)) * max(0.0, float(meta_size_mult)) * max(0.0, float(risk_size_mult))
             # 백테스트(core/backtest/engine.py)와 동일하게 스윙 매수 상한은 target_weight + band까지만 허용.
             # 강제 축소선(ceiling_weight = target + band + buffer)까지 매수하면 직후 소폭 상승 시
             # band_ceiling_forced_trim -> 30분 뒤 swing_signal 재매수 핑퐁이 반복되는 결함을 원천 차단한다.

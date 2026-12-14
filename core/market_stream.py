@@ -261,9 +261,14 @@ class MinuteFlowAggregator:
         tot = buy_sum + sell_sum
         imbalance = ((buy_sum - sell_sum) / tot) if tot > 0 else 0.0
         cttr = next((b.last_cttr for b in reversed(recent) if b.last_cttr is not None), None)
+        vwap_num = sum(b.vwap_num for b in recent)
+        vwap_den = sum(b.vwap_den for b in recent)
+        rolling_vwap = (vwap_num / vwap_den) if vwap_den > 0 else recent[-1].vwap
         return {
             "last_price": recent[-1].close,
             "vwap": recent[-1].vwap,
+            "rolling_vwap": rolling_vwap,
+            "last_minute_epoch": recent[-1].minute_epoch,
             "cttr": cttr,
             "volume_imbalance": round(imbalance, 4),
             "program_net_vol": sum(b.program_net_vol for b in recent),

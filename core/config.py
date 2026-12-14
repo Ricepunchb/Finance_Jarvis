@@ -296,6 +296,33 @@ class Settings(BaseSettings):
     BACKTEST_DEFAULT_TAX_PCT: float = 0.0018              # 매도 시 거래세 0.18%
     BACKTEST_DEFAULT_SLIPPAGE_PCT: float = 0.0005         # 체결 슬리피지 0.05%
 
+    # --- Phase 1: 실행 알파(Execution Alpha) & 미체결 수명주기 관리 ---
+    # "off": 비활성 | "shadow": 스마트 호가/지연 판단만 감사 로그 기록(실주문 기존 유지) | "active": 실전 적용
+    EXECUTION_MODE: str = "shadow"
+    EXECUTION_USE_ORDERBOOK: bool = True                  # 주문 확정 종목에 한해 발주 직전 KIS 1호가(FHKST01010200) 조회
+    EXECUTION_OPENING_AVOID_MIN_KR: int = 10              # KRX 개장 직후(09:00~09:10) 신규 매수 노이즈 회피(분)
+    EXECUTION_OPENING_AVOID_MIN_US: int = 15              # US 개장 직후(09:30~09:45 ET) 신규 매수 노이즈 회피(분)
+    EXECUTION_REVISE_AFTER_SEC: int = 300                 # Passive 미체결 주문 원자적 정정 대기 시간(초)
+    EXECUTION_STALE_CANCEL_SEC: int = 1200                # 장기 미체결 만료 취소 기준(초)
+    EXECUTION_MAX_CHASE_PCT: float = 0.005                # 정정 시 최대 추격 허용폭(0.5% 초과 이탈 시 취소)
+
+    # --- Phase 2: Meta-Labeling(2차 확률 필터) & 횡단면 자본 배분 ---
+    # "off": 비활성 | "shadow": 확률·배수·랭킹만 감사 로그 기록 | "active": 실전 적용
+    META_LABELING_MODE: str = "shadow"
+    META_MIN_PROB: float = 0.42                           # 이 확률 미만 스윙 매수 시그널 차단(거짓 돌파 필터)
+    META_HORIZON_DAYS: int = 15                           # Triple-Barrier 수직 장벽(거래일, Purging 기준)
+    META_RETRAIN_INTERVAL_HOURS: int = 24                 # 라이브 모델 재학습 최소 주기(시간)
+    META_APPLY_TO_ONBOARDING: bool = False                # 분할 온보딩에도 Meta Veto 적용 여부(기본 보수적 False)
+    CROSS_SECTIONAL_RANKING_ENABLED: bool = False         # True 시 Pass 1(매도 우선) -> Pass 2(기대 엣지 순 매수) 활성화
+
+    # --- Phase 3: 공분산·변동성 타겟팅 & HRP 포트폴리오 리스크 엔진 ---
+    # "off": 비활성 | "shadow": 변동성/상관 배수만 감사 로그 기록 | "active": 실전 매수 사이징 적용
+    RISK_SIZING_MODE: str = "shadow"
+    RISK_TARGET_STOCK_VOL: float = 0.28                   # 종목 변동성 정규화 기준치(연율 28%)
+    RISK_CORR_CLUSTER_THRESHOLD: float = 0.70             # 고상관 클러스터 판정 상관계수 임계값
+    RISK_MAX_CORR_CLUSTER_PCT: float = 0.45               # 고상관 클러스터 합산 비중 경고/감쇠 기준(45%)
+    AI_REBALANCE_HRP_CONTEXT_ENABLED: bool = True         # AI 리밸런싱 프롬프트에 HRP·상관관계 리스크 진단 주입
+
     @property
     def kis_domain(self) -> str:
         # 모의투자 및 실전투자 도메인 분리

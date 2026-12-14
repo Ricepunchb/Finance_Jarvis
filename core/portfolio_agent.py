@@ -17,7 +17,7 @@ import aiosqlite
 import pandas as pd
 
 from core import (
-    db, discovery, indicators, kis_domestic, meritz_overseas, macro, proxy_mapping, quant_metrics,
+    db, discovery, indicators, kis_domestic, meritz_overseas, macro, portfolio_risk, proxy_mapping, quant_metrics,
 )
 from core.ai_rebalance_guard import (
     compute_effective_add_weight_cap,
@@ -41,6 +41,7 @@ async def _build_current_positions(
     active_weights: Dict[str, float],
     positions: Dict[str, Dict[str, Any]],
     benchmark_returns: Optional[pd.Series],
+    returns_out: Optional[Dict[str, pd.Series]] = None,
 ) -> List[Dict[str, Any]]:
     today = datetime.now(tz=KST)
     start_date = (today - timedelta(days=CHART_LOOKBACK_DAYS)).strftime("%Y%m%d")
@@ -73,6 +74,10 @@ async def _build_current_positions(
                     df = indicators.chart_rows_to_dataframe(chart_rows)
                 entry.update(quant_metrics.compute_price_based_metrics(df, benchmark_returns))
                 entry.update(indicators.compute_technical_detail(df))
+                if returns_out is not None and not df.empty and "close" in df.columns and "date" in df.columns:
+                    s_ret = df.set_index("date")["close"].astype(float).pct_change().dropna()
+                    if len(s_ret) >= 5:
+                        returns_out[symbol] = s_ret
                 if not df.empty:
                     current_price = float(df["close"].iloc[-1])
                     if current_price > 0:
@@ -213,7 +218,10 @@ async def propose_rebalance(
     # 공유해 재사용한다 (종목마다 다시 조회하면 그만큼 KIS 호출이 늘어남).
     benchmark_returns = await quant_metrics.fetch_benchmark_return_series(client) if client is not None else None
 
-    current_positions = await _build_current_positions(client, active_weights, positions, benchmark_returns)
+    returns_by_symbol: Dict[str, pd.Series] = {}
+    current_positions = await _build_current_positions(
+        client, active_weights, positions, benchmark_returns, returns_out=returns_by_symbol
+    )
     cur = await conn.execute(
         "SELECT symbol, name FROM candidate_universe WHERE name IS NOT NULL AND name != '' "
         "UNION "
@@ -298,6 +306,22 @@ async def propose_rebalance(
 
     macro_context = await macro.get_fear_greed_context(conn)
     latest_digest = await db.get_latest_insight_digest(conn)
+
+    # [Phase 3] 공분산·HRP 포트폴리오 리스크 진단을 AI 리밸런싱 컨텍스트에 주입 (추가 API 호출 0회)
+    if getattr(settings, "AI_REBALANCE_HRP_CONTEXT_ENABLED", True) and len(returns_by_symbol) >= 2:
+        try:
+            cov_est = portfolio_risk.estimate_shrunk_covariance(returns_by_symbol, lookback=60)
+            risk_summary = portfolio_risk.compute_portfolio_risk_summary(
+                active_weights,
+                cov_est,
+                high_corr_th=getattr(settings, "RISK_CORR_CLUSTER_THRESHOLD", 0.70),
+                min_weight=settings.AI_REBALANCE_MIN_SYMBOL_WEIGHT_PCT,
+                max_weight=settings.MAX_POSITION_PCT,
+            )
+            hrp_text = portfolio_risk.format_risk_context_for_llm(risk_summary, name_map=name_map)
+            macro_context = f"{macro_context}\n\n{hrp_text}" if macro_context else hrp_text
+        except Exception:
+            logger.debug("HRP 리스크 컨텍스트 생성 실패 - 기본 컨텍스트 유지", exc_info=True)
 
     # [모드 2] 미래전략실 거시 브리핑·총노출 상한 정책 로드
     from core import market_regime

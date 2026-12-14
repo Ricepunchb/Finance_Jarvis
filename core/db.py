@@ -77,6 +77,9 @@ CREATE TABLE IF NOT EXISTS order_intents (
     kis_order_no TEXT,
     client_match_key TEXT NOT NULL,
     reason TEXT,
+    arrival_price REAL,
+    execution_style TEXT,
+    revise_count INTEGER NOT NULL DEFAULT 0,
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL,
     UNIQUE (symbol, cycle_id)
@@ -462,6 +465,15 @@ async def _migrate_add_missing_columns(conn: aiosqlite.Connection) -> None:
         await conn.execute("ALTER TABLE us_watchlist ADD COLUMN last_alert_key TEXT")
     if "last_alert_ts" not in columns:
         await conn.execute("ALTER TABLE us_watchlist ADD COLUMN last_alert_ts REAL")
+
+    cur = await conn.execute("PRAGMA table_info(order_intents)")
+    columns = {row["name"] for row in await cur.fetchall()}
+    if "arrival_price" not in columns:
+        await conn.execute("ALTER TABLE order_intents ADD COLUMN arrival_price REAL")
+    if "execution_style" not in columns:
+        await conn.execute("ALTER TABLE order_intents ADD COLUMN execution_style TEXT")
+    if "revise_count" not in columns:
+        await conn.execute("ALTER TABLE order_intents ADD COLUMN revise_count INTEGER NOT NULL DEFAULT 0")
 
 
 # --- engine_state (singleton key-value) ---
@@ -1199,6 +1211,9 @@ async def create_order_intent(
     price: Optional[float],
     reason: str,
     market: str = "domestic",
+    *,
+    arrival_price: Optional[float] = None,
+    execution_style: Optional[str] = None,
 ) -> str:
     """주문 요청을 KIS에 보내기 *전에* 반드시 호출해 커밋까지 완료해야 한다.
 
@@ -1211,13 +1226,31 @@ async def create_order_intent(
     client_match_key = make_client_match_key(symbol, side, qty, price)
     await conn.execute(
         "INSERT INTO order_intents(intent_id, cycle_id, symbol, market, side, qty, order_type, "
-        "price, status, kis_order_no, client_match_key, reason, created_at, updated_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', NULL, ?, ?, ?, ?)",
+        "price, status, kis_order_no, client_match_key, reason, arrival_price, execution_style, "
+        "revise_count, created_at, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', NULL, ?, ?, ?, ?, 0, ?, ?)",
         (intent_id, cycle_id, symbol, market, side, qty, order_type, price,
-         client_match_key, reason, now, now),
+         client_match_key, reason, arrival_price, execution_style, now, now),
     )
     await conn.commit()
     return intent_id
+
+
+async def record_order_revision(
+    conn: aiosqlite.Connection,
+    intent_id: str,
+    new_price: float,
+    new_order_no: Optional[str] = None,
+) -> None:
+    """거래소 원자적 정정 성공 후 동일 order_intent의 가격·정정횟수를 갱신한다."""
+    await conn.execute(
+        "UPDATE order_intents SET price = ?, "
+        "kis_order_no = COALESCE(?, kis_order_no), "
+        "revise_count = COALESCE(revise_count, 0) + 1, "
+        "updated_at = ? WHERE intent_id = ?",
+        (new_price, new_order_no, time.time(), intent_id),
+    )
+    await conn.commit()
 
 
 async def record_rest_fill(conn: aiosqlite.Connection, intent_id: str, total_qty: float, price: float) -> float:

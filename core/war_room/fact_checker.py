@@ -9,8 +9,47 @@
 from __future__ import annotations
 
 from typing import Any, Dict, List, Tuple
+import re
 
 from core.war_room.models import RegimeAssessment, ShockEventItem
+
+# 일반 행정 공지·호재성 공식 발표를 STRUCTURAL_SHOCK으로 오분류하는 것을 막기 위한 제외 패턴
+_BENIGN_OR_POSITIVE_PATTERNS: Tuple[re.Pattern[str], ...] = (
+    re.compile(r"approval of application|approves application|former employee of", re.IGNORECASE),
+    re.compile(r"modernize the regulatory|maintain the strength of the banking", re.IGNORECASE),
+    re.compile(r"requires immediate patching|security update|patch tuesday", re.IGNORECASE),
+    re.compile(r"하도급대금|수출입인증|혜택|업무협약|표창|시상|세미나|설명회|모집|공모"),
+    re.compile(r"수출.{0,24}(늘어|증가|급증|호조|최대|↑)|무역수지.{0,15}흑자"),
+)
+
+# 실제 STRUCTURAL_SHOCK 승격을 위해 최소 1개 이상 포함되어야 하는 실질적 위기/악재 키워드
+_ADVERSE_CRISIS_KEYWORDS: Tuple[str, ...] = (
+    # 영문 거시·지정학·금융·공급망·사이버 충격
+    "blockade", "war", "invasion", "missile", "airstrike", "strike", "attack", "conflict",
+    "tariff", "sanction", "embargo", "export control", "export ban", "import ban", "blacklist",
+    "default", "bankruptcy", "insolvency", "bank run", "liquidity crisis", "credit crunch",
+    "contagion", "collapse", "crash", "selloff", "panic", "emergency rate", "emergency hike",
+    "shock", "outage", "ransomware", "data breach", "shutdown", "halt", "earthquake", "typhoon",
+    # 한국어 실질적 위기·악재
+    "봉쇄", "전쟁", "침공", "미사일", "공습", "무력", "교전",
+    "관세", "수출통제", "수출규제", "수출금지", "수입금지", "금수", "블랙리스트",
+    "파산", "디폴트", "부도", "뱅크런", "신용경색", "유동성 위기", "금융위기", "긴급 인상",
+    "급락", "폭락", "쇼크", "충격", "가동 중단", "전면 중단", "마비", "랜섬웨어", "대규모 해킹", "강진",
+)
+
+
+def _is_benign_or_positive_notice(title: str, summary: str) -> bool:
+    """일반 행정 공지(개별 은행 승인·전 직원 징계·하도급·인증 혜택) 또는 호재성 속보인지 판별한다."""
+    text = f"{title} {summary}".strip()
+    if not text:
+        return False
+    return any(p.search(text) for p in _BENIGN_OR_POSITIVE_PATTERNS)
+
+
+def _has_adverse_crisis_signal(title: str, summary: str) -> bool:
+    """제목/요약에 실질적 거시·시스템·공급망 악재/충격 키워드가 존재하는지 판별한다."""
+    text = f"{title} {summary}".lower()
+    return any(kw in text for kw in _ADVERSE_CRISIS_KEYWORDS)
 
 # 7대 쇼크 도메인별 교차검증 대상 Tier 0 시장 자산 및 위험(Risk-Off) 방향 (+1: 상승이 위험, -1: 하락이 위험)
 DOMAIN_VERIFY_SERIES: Dict[str, Tuple[Tuple[str, int], ...]] = {
@@ -69,12 +108,21 @@ def verify_shock_events(
         market_z, z_notes = _max_stress_z_for_series(m_map, watch_specs)
         ev.market_z_score = market_z
 
-        if ev.source_tier == 0 and ev.severity_score >= 70:
-            ev.verdict = "STRUCTURAL_SHOCK" if market_z >= 1.8 else "FACT_ALIGNED"
+        is_benign = _is_benign_or_positive_notice(ev.title, ev.summary)
+        has_crisis = _has_adverse_crisis_signal(ev.title, ev.summary)
+
+        if is_benign:
+            ev.verdict = "FACT_ALIGNED" if ev.source_tier <= 1 else "UNVERIFIED"
+            ev.severity_score = min(ev.severity_score, 45)
+            ev.verdict_reason = "일반 행정 공지 또는 호재성 보도 — 구조적 쇼크(Veto) 대상 제외"
+        elif ev.source_tier == 0 and ev.severity_score >= 70:
+            ev.verdict = "STRUCTURAL_SHOCK" if (market_z >= 1.8 and has_crisis) else "FACT_ALIGNED"
             ev.verdict_reason = (
                 f"Tier 0 공식 출처 확인 ({', '.join(z_notes) or '시장 스트레스 반응 미미'})"
+                if has_crisis
+                else "Tier 0 공식 보도 확인 (실질적 시스템 악재 키워드 미확인 — 구조 쇼크 제외)"
             )
-        elif market_z >= 2.0 and ev.severity_score >= 65:
+        elif market_z >= 2.0 and ev.severity_score >= 65 and has_crisis:
             ev.verdict = "STRUCTURAL_SHOCK"
             ev.verdict_reason = f"실제 시장 위험 방향 이상 반응 동반 (스트레스 Z={market_z:.2f}: {', '.join(z_notes[:2])})"
             ev.severity_score = min(98, ev.severity_score + 12)

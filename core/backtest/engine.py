@@ -12,7 +12,7 @@ from typing import Any, Dict, List, Optional
 
 import pandas as pd
 
-from core import exit_guard, flow_signals, indicators, market_regime, signal_engine
+from core import exit_guard, flow_signals, indicators, market_regime, meta_labeling, portfolio_risk, signal_engine
 from core.config import settings
 
 
@@ -92,6 +92,16 @@ class BacktestEngine:
         macro_signals_by_date: Optional[Dict[str, Dict[str, Any]]] = None,
         base_uptrend_sell_ratio: float = 0.5,
         base_swing_threshold: float = signal_engine.SWING_SIGNAL_THRESHOLD,
+        use_meta_labeling: bool = False,
+        use_cross_sectional_ranking: bool = False,
+        meta_retrain_days: int = 20,
+        meta_min_prob: float = settings.META_MIN_PROB,
+        meta_horizon_days: int = settings.META_HORIZON_DAYS,
+        use_vol_targeting: bool = False,
+        use_corr_guard: bool = False,
+        target_stock_vol: float = settings.RISK_TARGET_STOCK_VOL,
+        corr_cluster_threshold: float = settings.RISK_CORR_CLUSTER_THRESHOLD,
+        max_corr_cluster_pct: float = settings.RISK_MAX_CORR_CLUSTER_PCT,
     ):
         self.symbols = symbols
         self.data = data_by_symbol
@@ -118,6 +128,22 @@ class BacktestEngine:
         self.base_uptrend_sell_ratio = float(base_uptrend_sell_ratio)
         self.base_swing_threshold = float(base_swing_threshold)
         self.strategy_mode = (strategy_mode or "auto").strip().lower()
+        self.use_meta_labeling = bool(use_meta_labeling)
+        self.use_cross_sectional_ranking = bool(use_cross_sectional_ranking)
+        self.meta_retrain_days = max(5, int(meta_retrain_days))
+        self.meta_min_prob = float(meta_min_prob)
+        self.meta_horizon_days = max(5, int(meta_horizon_days))
+        self._meta_model: Optional[meta_labeling.MetaModelArtifact] = None
+        self._meta_last_train_idx: int = -10_000
+        self._meta_precomputed_records: Optional[List[Any]] = None
+        self._trading_day_idx: int = 0
+        self.use_vol_targeting = bool(use_vol_targeting)
+        self.use_corr_guard = bool(use_corr_guard)
+        self.target_stock_vol = float(target_stock_vol)
+        self.corr_cluster_threshold = float(corr_cluster_threshold)
+        self.max_corr_cluster_pct = float(max_corr_cluster_pct)
+        self._cov_cache_date: str = ""
+        self._cov_cache_est: Optional[portfolio_risk.CovarianceEstimate] = None
 
         # 균등 비중 기본값
         if target_weights is None or not target_weights:
@@ -190,7 +216,10 @@ class BacktestEngine:
 
         prev_equity = self.initial_cash
 
-        for cur_date in trading_dates:
+        for day_idx, cur_date in enumerate(trading_dates):
+            self._trading_day_idx = day_idx
+            if self.use_meta_labeling:
+                self._maybe_refresh_meta_model(cur_date, day_idx)
             # 1. 포지션 손절 및 ATR 트레일링 익절 최우선 평가
             self._evaluate_exits(cur_date)
 
@@ -317,11 +346,153 @@ class BacktestEngine:
                             self.positions[symbol].partial_tp_taken = True
                         continue
 
+    def _maybe_refresh_meta_model(self, cur_date: str, day_idx: int) -> None:
+        """Purged Walk-Forward 방식으로 주기적 Meta-Labeling 모델을 재학습한다 (미래 누수 0)."""
+        if (day_idx - self._meta_last_train_idx) < self.meta_retrain_days:
+            return
+        self._meta_last_train_idx = day_idx
+        if self._meta_precomputed_records is None:
+            self._meta_precomputed_records = meta_labeling.precompute_universe_records(
+                self.data,
+                benchmark_df=self.benchmark_df,
+                horizon_days=self.meta_horizon_days,
+                stop_loss_pct=self.stop_loss_pct,
+                flow_weight=self.flow_weight,
+            )
+        X, y, _ = meta_labeling.filter_purged_records(
+            self._meta_precomputed_records, cutoff_date=cur_date
+        )
+        self._meta_model = meta_labeling.fit_meta_model(
+            X, y, cutoff_date=cur_date,
+        )
+
+    def _get_daily_cov_estimate(self, cur_date: str) -> Optional[portfolio_risk.CovarianceEstimate]:
+        if self._cov_cache_date == cur_date and self._cov_cache_est is not None:
+            return self._cov_cache_est
+        rets: Dict[str, pd.Series] = {}
+        for sym in self.symbols:
+            hist = self._get_historical_slice(sym, cur_date)
+            if len(hist) >= 6:
+                ser = hist.set_index("date")["close"].astype(float).pct_change().dropna()
+                if len(ser) >= 5:
+                    rets[sym] = ser
+        est = portfolio_risk.estimate_shrunk_covariance(rets, lookback=60) if len(rets) >= 2 else None
+        self._cov_cache_date = cur_date
+        self._cov_cache_est = est
+        return est
+
+    def _compute_risk_multiplier(
+        self, symbol: str, cur_date: str, cur_total_equity: float
+    ) -> float:
+        """Phase 3 변동성 타겟팅·상관 클러스터 스로틀링 통합 배수."""
+        mult = 1.0
+        if self.use_vol_targeting:
+            hist = self._get_historical_slice(symbol, cur_date)
+            if len(hist) >= 6:
+                sym_vol = portfolio_risk.compute_ewma_volatility(hist["close"])
+                mult *= portfolio_risk.compute_vol_target_multiplier(
+                    sym_vol, target_vol=self.target_stock_vol
+                )
+
+        if self.use_corr_guard and cur_total_equity > 0:
+            cov_est = self._get_daily_cov_estimate(cur_date)
+            held_weights: Dict[str, float] = {}
+            for s, pos in self.positions.items():
+                bar = self._get_bar_at(s, cur_date)
+                p = float(bar["close"]) if bar is not None else pos.avg_price
+                held_weights[s] = (pos.qty * p) / cur_total_equity
+            res = portfolio_risk.compute_correlation_throttle(
+                symbol,
+                held_weights,
+                cov_est,
+                cluster_corr_th=self.corr_cluster_threshold,
+                max_cluster_weight=self.max_corr_cluster_pct,
+                is_defensive=market_regime.is_defensive_asset(symbol),
+            )
+            mult *= res.multiplier
+        return float(max(0.25, min(1.50, mult)))
+
+    def _execute_buy_plan(
+        self,
+        *,
+        symbol: str,
+        cur_date: str,
+        close_p: float,
+        cur_pos_val: float,
+        cur_weight: float,
+        target_weight: float,
+        cur_total_equity: float,
+        direction: str,
+        strength: float,
+        is_downtrend: bool,
+        allow_buy: bool,
+        eff_buy_th: float,
+        eff_buy_size_mult: float,
+        macro_row: Dict[str, Any],
+        meta_dec: Optional[meta_labeling.MetaDecision],
+        risk_mult: float,
+    ) -> None:
+        if not allow_buy or target_weight <= 0:
+            return
+
+        meta_allow = True if meta_dec is None else meta_dec.allow_buy
+        meta_mult = 1.0 if meta_dec is None else meta_dec.size_mult
+
+        # 3. 분할 온보딩 매수 (하락 추세 종목은 물타기 방지를 위해 유예)
+        if settings.ONBOARDING_ENABLED and cur_weight < (target_weight - settings.REBALANCE_BAND_PCT):
+            if direction != "SELL" and not is_downtrend:
+                gap_val = (target_weight - cur_weight) * cur_total_equity
+                eff_ob_mult = float(macro_row.get("onboarding_budget_mult", 1.0)) * max(0.1, risk_mult)
+                daily_budget = ((target_weight * cur_total_equity) / max(1, self.onboarding_days)) * eff_ob_mult
+                buy_val = min(gap_val, daily_budget, self.max_order_notional)
+                max_allowed_val = (self.max_position_pct * cur_total_equity) - cur_pos_val
+                buy_val = min(buy_val, max_allowed_val, self.cash)
+
+                buy_qty = float(int(buy_val / close_p))
+                if buy_qty <= 0 and self.allow_expensive_stock_single_share:
+                    if self.cash >= close_p and (cur_pos_val + close_p) <= (self.max_position_pct * cur_total_equity):
+                        if gap_val >= close_p * 0.5:
+                            buy_qty = 1.0
+
+                if buy_qty > 0:
+                    self._execute_buy(symbol, buy_qty, close_p, cur_date, "onboarding_tranche")
+                    return
+
+        # 4. 스윙 시그널 매수
+        if direction == "BUY" and strength >= eff_buy_th:
+            if not meta_allow:
+                return
+            ceiling_weight = min(self.max_position_pct, target_weight + settings.REBALANCE_BAND_PCT)
+            max_allowed_val = max(0.0, (ceiling_weight * cur_total_equity) - cur_pos_val)
+            if max_allowed_val <= 0:
+                return
+            swing_budget = (
+                cur_total_equity
+                * signal_engine.SWING_TRADE_MAX_EQUITY_FRACTION
+                * strength
+                * max(0.0, eff_buy_size_mult)
+                * max(0.0, meta_mult)
+                * max(0.0, risk_mult)
+            )
+            swing_budget = min(swing_budget, self.max_order_notional)
+            buy_val = min(swing_budget, max_allowed_val, self.cash)
+
+            buy_qty = float(int(buy_val / close_p))
+            if buy_qty <= 0 and self.allow_expensive_stock_single_share:
+                if self.cash >= close_p and (cur_pos_val + close_p) <= (ceiling_weight * cur_total_equity):
+                    if swing_budget >= close_p * 0.5:
+                        buy_qty = 1.0
+
+            if buy_qty > 0:
+                self._execute_buy(symbol, buy_qty, close_p, cur_date, f"swing_signal_buy (str={strength:.2f})")
+
     def _evaluate_signals_and_weights(self, cur_date: str) -> None:
-        """기술적 시그널, 밴드 상한 강제축소, 분할 온보딩 매수 평가."""
+        """기술적 시그널, 밴드 상한 강제축소, 분할 온보딩 매수 평가 (2-Pass 횡단면 랭킹 지원)."""
         cur_total_equity = self._calculate_current_equity(cur_date)
         if cur_total_equity <= 0:
             return
+
+        deferred_buys: List[meta_labeling.BuyCandidate[Dict[str, Any]]] = []
 
         for symbol in self.symbols:
             bar = self._get_bar_at(symbol, cur_date)
@@ -362,18 +533,16 @@ class BacktestEngine:
                 days_since_sl = (cur_d - last_d).days
                 if days_since_sl < self.stop_loss_cooldown_days:
                     continue
-                # 쿨다운 일수가 지났더라도 최소 단기 이평선(SMA20) 회복 전까지는 매수 보류
                 if close_p < sma20:
                     continue
 
-            # 매수 필터 (하락 추세 및 단기 역추세 시 진입 차단)
             allow_buy = True
             if self.require_sma20_for_buy and close_p < sma20:
                 allow_buy = False
             if self.require_uptrend_for_onboarding and is_structural_downtrend:
                 allow_buy = False
 
-            # 1. 밴드 상한 강제 축소 (상승 추세 시 버퍼 여유 + 목표비중 상대 상한 + 손실 보호 가드)
+            # 1. 밴드 상한 강제 축소 (Pass 1 즉시 집행)
             band_ceiling = signal_engine.compute_ceiling_weight(
                 target_weight, settings.REBALANCE_BAND_PCT, is_uptrend
             )
@@ -409,8 +578,10 @@ class BacktestEngine:
             direction = combined.get("direction", "HOLD")
             strength = float(combined.get("strength", 0.0))
 
+            regime_lbl = None
             if self.use_market_regime and bench_hist is not None and len(bench_hist) >= 2:
                 regime = market_regime.evaluate_market_regime(bench_hist, benchmark_symbol="BENCH")
+                regime_lbl = regime.regime
                 if regime.regime == "RISK_OFF" and not market_regime.is_defensive_asset(symbol):
                     allow_buy = False
 
@@ -420,63 +591,89 @@ class BacktestEngine:
             eff_buy_th = float(macro_row.get("swing_buy_threshold", self.base_swing_threshold))
             eff_buy_size_mult = float(macro_row.get("buy_size_mult", 1.0))
 
-            # 3. 분할 온보딩 매수 (하락 추세 종목은 물타기 방지를 위해 유예)
-            if settings.ONBOARDING_ENABLED and target_weight > 0 and cur_weight < (target_weight - settings.REBALANCE_BAND_PCT):
-                if direction != "SELL" and not is_downtrend and allow_buy:
-                    gap_val = (target_weight - cur_weight) * cur_total_equity
-                    eff_ob_mult = float(macro_row.get("onboarding_budget_mult", 1.0))
-                    daily_budget = ((target_weight * cur_total_equity) / max(1, self.onboarding_days)) * eff_ob_mult
-                    buy_val = min(gap_val, daily_budget, self.max_order_notional)
-                    # 종목당 최대 비중 캡
-                    max_allowed_val = (self.max_position_pct * cur_total_equity) - cur_pos_val
-                    buy_val = min(buy_val, max_allowed_val, self.cash)
-
-                    buy_qty = float(int(buy_val / close_p))
-                    # 1주가 1회 주문한도나 일일예산보다 비싼 고가주(예: SK하이닉스) 편입 보장
-                    if buy_qty <= 0 and self.allow_expensive_stock_single_share:
-                        if self.cash >= close_p and (cur_pos_val + close_p) <= (self.max_position_pct * cur_total_equity):
-                            if gap_val >= close_p * 0.5:
-                                buy_qty = 1.0
-
-                    if buy_qty > 0:
-                        self._execute_buy(symbol, buy_qty, close_p, cur_date, "onboarding_tranche")
-                        continue
-
-            # 4. 스윙 시그널 매수/매도
-            if (direction == "BUY" and strength >= eff_buy_th) or (direction == "SELL" and strength >= signal_engine.SWING_SIGNAL_THRESHOLD):
-                if direction == "BUY" and allow_buy and target_weight > 0:
-                    # 목표 비중 상한(target_weight + band)까지만 매수 허용
-                    ceiling_weight = min(self.max_position_pct, target_weight + settings.REBALANCE_BAND_PCT)
-                    max_allowed_val = max(0.0, (ceiling_weight * cur_total_equity) - cur_pos_val)
-                    if max_allowed_val <= 0:
-                        continue
-                    # 신호 강도에 비례한 매수 금액 (최대 자산의 15%) * 미래전략실 크기 배수
-                    swing_budget = cur_total_equity * signal_engine.SWING_TRADE_MAX_EQUITY_FRACTION * strength * max(0.0, eff_buy_size_mult)
-                    swing_budget = min(swing_budget, self.max_order_notional)
-                    buy_val = min(swing_budget, max_allowed_val, self.cash)
-
-                    buy_qty = float(int(buy_val / close_p))
-                    if buy_qty <= 0 and self.allow_expensive_stock_single_share:
-                        if self.cash >= close_p and (cur_pos_val + close_p) <= (ceiling_weight * cur_total_equity):
-                            if swing_budget >= close_p * 0.5:
-                                buy_qty = 1.0
-
-                    if buy_qty > 0:
-                        self._execute_buy(symbol, buy_qty, close_p, cur_date, f"swing_signal_buy (str={strength:.2f})")
-                elif direction == "SELL" and cur_qty > 0:
-                    if target_weight > 0:
-                        # 목표 비중이 있는 코어 종목은 전술적 초과분(swing overlay)만 분할 매도
-                        excess_swing_val = max(0.0, cur_pos_val - (target_weight * cur_total_equity))
-                        if excess_swing_val > 0:
-                            sell_budget = excess_swing_val * strength
-                            sell_qty = min(cur_qty, float(int(sell_budget / close_p)))
-                            if sell_qty > 0:
-                                self._execute_sell(symbol, sell_qty, close_p, cur_date, f"swing_signal_sell (str={strength:.2f})")
-                    else:
-                        sell_budget = cur_pos_val * strength
+            # 매도는 Pass 1에서 즉시 집행 (현금 확보 우선)
+            if direction == "SELL" and strength >= signal_engine.SWING_SIGNAL_THRESHOLD and cur_qty > 0:
+                if target_weight > 0:
+                    excess_swing_val = max(0.0, cur_pos_val - (target_weight * cur_total_equity))
+                    if excess_swing_val > 0:
+                        sell_budget = excess_swing_val * strength
                         sell_qty = min(cur_qty, float(int(sell_budget / close_p)))
                         if sell_qty > 0:
                             self._execute_sell(symbol, sell_qty, close_p, cur_date, f"swing_signal_sell (str={strength:.2f})")
+                else:
+                    sell_budget = cur_pos_val * strength
+                    sell_qty = min(cur_qty, float(int(sell_budget / close_p)))
+                    if sell_qty > 0:
+                        self._execute_sell(symbol, sell_qty, close_p, cur_date, f"swing_signal_sell (str={strength:.2f})")
+                continue
+
+            # Meta-Labeling 평가 (활성화 시)
+            flow_score = float(flow_sig.get("score", 0.0)) if flow_sig else 0.0
+            meta_dec = None
+            if self.use_meta_labeling and direction == "BUY":
+                feat = meta_labeling.extract_signal_features(
+                    hist,
+                    combined_strength=strength,
+                    flow_score=flow_score,
+                    benchmark_df=bench_hist,
+                    regime_label=regime_lbl,
+                )
+                meta_dec = meta_labeling.evaluate_meta_decision(
+                    self._meta_model, feat, min_prob=self.meta_min_prob,
+                )
+
+            buy_payload = {
+                "symbol": symbol,
+                "close_p": close_p,
+                "cur_pos_val": cur_pos_val,
+                "cur_weight": cur_weight,
+                "target_weight": target_weight,
+                "direction": direction,
+                "strength": strength,
+                "is_downtrend": is_downtrend,
+                "allow_buy": allow_buy,
+                "eff_buy_th": eff_buy_th,
+                "eff_buy_size_mult": eff_buy_size_mult,
+                "macro_row": macro_row,
+                "meta_dec": meta_dec,
+            }
+
+            if self.use_cross_sectional_ranking:
+                if allow_buy and target_weight > 0:
+                    rel_20d = meta_labeling.compute_relative_strength_20d(hist, bench_hist)
+                    deferred_buys.append(
+                        meta_labeling.BuyCandidate(
+                            symbol=symbol,
+                            combined_strength=strength if direction == "BUY" else 0.0,
+                            flow_score=flow_score,
+                            rel_strength_20d=rel_20d,
+                            meta_prob=meta_dec.prob if meta_dec is not None else None,
+                            payload=buy_payload,
+                        )
+                    )
+            else:
+                risk_mult = self._compute_risk_multiplier(symbol, cur_date, cur_total_equity)
+                self._execute_buy_plan(
+                    cur_date=cur_date,
+                    cur_total_equity=cur_total_equity,
+                    risk_mult=risk_mult,
+                    **buy_payload,
+                )
+
+        # Pass 2: 횡단면 기대 엣지 순으로 정렬 후 상위 후보부터 가용 현금 배분
+        if self.use_cross_sectional_ranking and deferred_buys:
+            ranked = meta_labeling.rank_buy_candidates(deferred_buys)
+            for cand, _score in ranked:
+                if self.cash <= 0:
+                    break
+                p = cand.payload
+                risk_mult = self._compute_risk_multiplier(cand.symbol, cur_date, cur_total_equity)
+                self._execute_buy_plan(
+                    cur_date=cur_date,
+                    cur_total_equity=cur_total_equity,
+                    risk_mult=risk_mult,
+                    **p,
+                )
 
     def _execute_buy(self, symbol: str, qty: float, price: float, cur_date: str, reason: str) -> None:
         exec_price = price * (1.0 + self.slippage_pct)

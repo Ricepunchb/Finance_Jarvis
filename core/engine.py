@@ -20,8 +20,8 @@ from zoneinfo import ZoneInfo
 import aiosqlite
 
 from core import (
-    db, exit_guard, flow_signals, indicators, intraday, kis_domestic, market_regime,
-    market_stream, meritz_overseas, proxy_mapping, reconciliation, signal_engine,
+    db, execution, exit_guard, flow_signals, indicators, intraday, kis_domestic, market_regime,
+    market_stream, meritz_overseas, meta_labeling, order_manager, portfolio_risk, proxy_mapping, reconciliation, signal_engine,
 )
 from core.config import get_effective_domestic_only, get_effective_proxy_trading, settings
 from core.fundamentals import valuation as fundamental_valuation
@@ -47,6 +47,38 @@ CHART_LOOKBACK_DAYS = 90
 # 미국 거래소(NASD/NYSE/AMEX) 정규장. America/New_York 시간대로 판정하므로 서머타임 전환은
 # 자동 반영된다.
 _US_EXCHANGES = {"NASD", "NYSE", "AMEX"}
+
+
+def _format_shadow_action_diff(
+    baseline_action: Optional[signal_engine.Action],
+    shadow_action: Optional[signal_engine.Action],
+) -> Optional[tuple[str, str]]:
+    """Baseline과 War Room Shadow 결정에 실질적 차이가 있을 때만 (base_desc, shadow_desc)를 반환한다.
+
+    둘 다 행동이 없는 경우(`None` vs `None`)는 차이가 없으므로 `None`을 반환해
+    `NO_OP -> NO_OP(차단)` 허위 섀도 로그 오염을 원천 차단한다.
+    """
+    if baseline_action is None and shadow_action is None:
+        return None
+    if (
+        baseline_action is not None
+        and shadow_action is not None
+        and baseline_action.side == shadow_action.side
+        and int(baseline_action.qty) == int(shadow_action.qty)
+        and baseline_action.reason == shadow_action.reason
+    ):
+        return None
+    base_desc = (
+        f"{baseline_action.side.upper()} {int(baseline_action.qty)}주 ({baseline_action.reason})"
+        if baseline_action is not None
+        else "NO_OP"
+    )
+    sh_desc = (
+        f"{shadow_action.side.upper()} {int(shadow_action.qty)}주 ({shadow_action.reason})"
+        if shadow_action is not None
+        else "NO_OP(차단)"
+    )
+    return base_desc, sh_desc
 
 
 def _is_krx_open_now() -> bool:
@@ -96,6 +128,11 @@ class TradingEngine:
         self._current_domestic_bench_df = None
         self._symbol_names_cache: dict = {}
         self._overseas_tr_cache: dict = {}  # symbol -> (fetched_ts, yf_df)
+        self._meta_model: Optional[meta_labeling.MetaModelArtifact] = None
+        self._meta_model_checked_at: float = 0.0
+        self._cycle_domestic_dfs: dict = {}
+        self._cycle_cov_est: Optional[portfolio_risk.CovarianceEstimate] = None
+        self._cycle_held_weights: dict = {}
 
     @property
     def is_running(self) -> bool:
@@ -439,6 +476,15 @@ class TradingEngine:
             await reconciliation.reconcile_unresolved_intents(self.client, self.conn, min_age_sec=60)
         except Exception:
             logger.exception("주기 체결 대조 실패 - 다음 사이클에 재시도")
+        if getattr(settings, "EXECUTION_MODE", "off").lower() == "active":
+            try:
+                om_summary = await order_manager.manage_open_orders(
+                    self.client, self.conn, is_meritz=self.is_meritz
+                )
+                if om_summary.get("revised") or om_summary.get("cancelled"):
+                    logger.info(f"[OrderManager] 사이클 미체결 정리: {om_summary}")
+            except Exception:
+                logger.exception("미체결 주문 수명주기 관리 중 예외 - 다음 사이클에 재시도")
         self._intraday_backfill_budget = intraday.BackfillBudget(settings.INTRADAY_BACKFILL_SYMBOLS_PER_CYCLE)
         self._orders_submitted_in_cycle = 0
 
@@ -531,6 +577,23 @@ class TradingEngine:
             except Exception:
                 pass
 
+            self._cycle_domestic_dfs = {}
+            self._cycle_cov_est = None
+            self._cycle_held_weights = {
+                s: (float(h.get("evlu_amt") or (float(h.get("hldg_qty") or 0) * float(h.get("prpr") or h.get("pchs_avg_pric") or 0))) / total_equity)
+                for s, h in holdings_by_symbol.items()
+                if total_equity > 0 and float(h.get("hldg_qty") or 0) > 0
+            }
+            if getattr(settings, "RISK_SIZING_MODE", "off").lower() in ("shadow", "active"):
+                await self._build_cycle_covariance(domestic_subs, datetime.now(tz=KST))
+            if getattr(settings, "META_LABELING_MODE", "off").lower() in ("shadow", "active"):
+                await self._ensure_meta_model(domestic_subs, datetime.now(tz=KST))
+
+            if getattr(settings, "CROSS_SECTIONAL_RANKING_ENABLED", False) and len(all_symbols) > 1:
+                all_symbols = await self._order_domestic_symbols_cross_sectionally(
+                    all_symbols, symbol_info, holdings_by_symbol, active_weights
+                )
+
         for symbol in all_symbols:
             info = symbol_info.get(symbol) or {}
             if symbol not in symbol_info:
@@ -622,6 +685,206 @@ class TradingEngine:
             self.conn, cycle_id, symbol, None, target_weight, None, "N/A", "N/A", "NO_OP", None,
             reason, context=context,
         )
+
+    async def _build_cycle_covariance(self, domestic_symbols: list[str], today_dt: datetime) -> None:
+        """사이클 시작 시 로컬 daily_bars/backtest_bars로 60일 Ledoit-Wolf 축소 공분산을 1회 계산한다."""
+        assert self.conn is not None
+        if len(domestic_symbols) < 2:
+            self._cycle_cov_est = None
+            return
+        try:
+            import pandas as pd
+            since_str = (today_dt - timedelta(days=110)).strftime("%Y-%m-%d")
+            end_str = today_dt.strftime("%Y-%m-%d")
+            rets: dict = {}
+            for sym in domestic_symbols:
+                rows = await db.get_daily_bars(self.conn, sym, "domestic", since_str)
+                if not rows or len(rows) < 10:
+                    rows = await db.get_backtest_bars(self.conn, sym, "domestic", since_str, end_str)
+                if rows and len(rows) >= 6:
+                    df_c = pd.DataFrame(rows)
+                    ser = df_c.set_index("date")["close"].astype(float).pct_change().dropna()
+                    if len(ser) >= 5:
+                        rets[sym] = ser
+            self._cycle_cov_est = (
+                portfolio_risk.estimate_shrunk_covariance(rets, lookback=60) if len(rets) >= 2 else None
+            )
+        except Exception:
+            logger.debug("[PortfolioRisk] 사이클 공분산 추정 실패 - 중립 폴백", exc_info=True)
+            self._cycle_cov_est = None
+
+    async def _ensure_meta_model(self, domestic_symbols: list[str], today_dt: datetime) -> None:
+        """일 1회(또는 캐시 만료 시) 로컬 backtest_bars로 Purged Meta-Labeling 모델을 갱신한다."""
+        assert self.conn is not None
+        now = time.time()
+        retrain_sec = max(3600, int(getattr(settings, "META_RETRAIN_INTERVAL_HOURS", 24)) * 3600)
+        if self._meta_model is not None and (now - self._meta_model_checked_at) < retrain_sec:
+            return
+        self._meta_model_checked_at = now
+
+        try:
+            cached_raw = await db.get_state(self.conn, "meta_model_artifact_v1")
+            cached_ts_raw = await db.get_state(self.conn, "meta_model_trained_at")
+            if cached_raw and cached_ts_raw and (now - float(cached_ts_raw)) < retrain_sec:
+                self._meta_model = meta_labeling.MetaModelArtifact.from_dict(json.loads(cached_raw))
+                return
+        except Exception:
+            logger.debug("캐시된 Meta-Labeling 모델 복원 실패 - 재학습 시도", exc_info=True)
+
+        try:
+            import pandas as pd
+            end_str = today_dt.strftime("%Y-%m-%d")
+            start_str = (today_dt - timedelta(days=540)).strftime("%Y-%m-%d")
+            data_by_symbol = {}
+            for sym in domestic_symbols:
+                rows = await db.get_backtest_bars(self.conn, sym, "domestic", start_str, end_str)
+                if rows:
+                    df_sym = pd.DataFrame(rows)
+                    df_sym["date"] = pd.to_datetime(df_sym["date"])
+                    data_by_symbol[sym] = df_sym
+            if not data_by_symbol:
+                return
+            X, y, _ = meta_labeling.build_triple_barrier_dataset(
+                data_by_symbol,
+                cutoff_date=end_str,
+                benchmark_df=self._current_domestic_bench_df,
+                horizon_days=getattr(settings, "META_HORIZON_DAYS", 15),
+                stop_loss_pct=settings.STOP_LOSS_PCT,
+                flow_weight=settings.SIGNAL_WEIGHT_FLOW,
+            )
+            artifact = meta_labeling.fit_meta_model(X, y, cutoff_date=end_str)
+            self._meta_model = artifact
+            await db.set_state(self.conn, "meta_model_artifact_v1", json.dumps(artifact.to_dict()))
+            await db.set_state(self.conn, "meta_model_trained_at", str(now))
+            logger.info(
+                f"[MetaLabeling] 모델 갱신 완료 (valid={artifact.is_valid}, n={artifact.sample_count}, "
+                f"auc={artifact.val_auc:.3f}, brier={artifact.val_brier:.3f})"
+            )
+        except Exception:
+            logger.exception("[MetaLabeling] 모델 재학습 중 예외 - 기존 규칙 엔진으로 폴백")
+
+    async def _order_domestic_symbols_cross_sectionally(
+        self,
+        all_symbols: list[str],
+        symbol_info: dict,
+        holdings_by_symbol: dict,
+        active_weights: dict,
+    ) -> list[str]:
+        """Pass 1(보유·정리 종목 매도 현금 회수 우선) -> Pass 2(상대강도 순 매수 후보) 정렬."""
+        assert self.conn is not None
+        pass1_exits: list[str] = []
+        pass2_buys: list[str] = []
+        others: list[str] = []
+
+        for s in all_symbols:
+            info = symbol_info.get(s) or {}
+            if (info.get("market") or "domestic") == "overseas":
+                others.append(s)
+                continue
+            held = holdings_by_symbol.get(s)
+            held_qty = float(held.get("hldg_qty") or 0) if held else 0.0
+            if held_qty > 0 or info.get("winding_down_at") or active_weights.get(s, 0.0) <= 0:
+                pass1_exits.append(s)
+            else:
+                pass2_buys.append(s)
+
+        if len(pass2_buys) <= 1:
+            return pass1_exits + pass2_buys + others
+
+        try:
+            import pandas as pd
+            since_str = (datetime.now(tz=KST) - timedelta(days=45)).strftime("%Y-%m-%d")
+            candidates = []
+            for sym in pass2_buys:
+                rows = await db.get_daily_bars(self.conn, sym, "domestic", since_str)
+                rel_20d = 0.0
+                if rows and len(rows) >= 21:
+                    df_c = pd.DataFrame(rows)
+                    rel_20d = meta_labeling.compute_relative_strength_20d(df_c, self._current_domestic_bench_df)
+                candidates.append(
+                    meta_labeling.BuyCandidate(
+                        symbol=sym,
+                        combined_strength=0.5,
+                        flow_score=0.0,
+                        rel_strength_20d=rel_20d,
+                        meta_prob=None,
+                        payload=sym,
+                    )
+                )
+            ranked = [c.symbol for c, _ in meta_labeling.rank_buy_candidates(candidates)]
+            return pass1_exits + ranked + others
+        except Exception:
+            logger.debug("횡단면 종목 우선순위 정렬 폴백", exc_info=True)
+            return pass1_exits + pass2_buys + others
+
+    async def _plan_domestic_execution(
+        self,
+        *,
+        symbol: str,
+        side: str,
+        reason: str,
+        arrival_price: float,
+        signal_strength: float,
+        ws_snapshot: Optional[dict],
+        context: dict,
+    ) -> Optional[execution.ExecutionPlan]:
+        """실행 알파 모드가 off가 아닐 때만 호가/미시구조 기반 ExecutionPlan을 산출한다."""
+        mode = getattr(settings, "EXECUTION_MODE", "off").lower()
+        if mode not in ("shadow", "active"):
+            return None
+
+        quote = None
+        if getattr(settings, "EXECUTION_USE_ORDERBOOK", True) and not execution.is_emergency_reason(reason):
+            try:
+                raw_ask = await kis_domestic.get_asking_price(self.client, symbol)
+                quote = execution.parse_kis_asking_price(raw_ask)
+            except Exception:
+                logger.debug(f"'{symbol}' KIS 호가 조회 실패 - WS/현재가 폴백", exc_info=True)
+
+        plan = execution.plan_domestic_order(
+            symbol=symbol,
+            side=side,  # type: ignore[arg-type]
+            reason=reason,
+            arrival_price=arrival_price,
+            signal_strength=signal_strength,
+            quote=quote,
+            ws_snapshot=ws_snapshot,
+            now_dt=datetime.now(tz=KST),
+            now_ts=time.time(),
+            opening_avoid_min=getattr(settings, "EXECUTION_OPENING_AVOID_MIN_KR", 10),
+            max_chase_pct=getattr(settings, "EXECUTION_MAX_CHASE_PCT", 0.005),
+        )
+        context["execution_mode"] = mode
+        context["execution_plan"] = plan.to_audit_dict()
+        return plan
+
+    def _plan_overseas_execution(
+        self,
+        *,
+        side: str,
+        reason: str,
+        arrival_price: float,
+        atr_pct: Optional[float],
+        context: dict,
+        is_exit_order: bool = False,
+    ) -> Optional[execution.ExecutionPlan]:
+        """해외 주문 실행 알파 계획 산출(순수 계산 + 컨텍스트 감사 기록)."""
+        mode = getattr(settings, "EXECUTION_MODE", "off").lower()
+        if mode not in ("shadow", "active"):
+            return None
+
+        plan = execution.plan_overseas_order(
+            side=side,  # type: ignore[arg-type]
+            reason=reason,
+            arrival_price=arrival_price,
+            atr_pct=atr_pct,
+            now_dt=datetime.now(tz=NY),
+            opening_avoid_min=getattr(settings, "EXECUTION_OPENING_AVOID_MIN_US", 15),
+            is_exit_order=is_exit_order,
+        )
+        context["execution_mode"] = mode
+        context["execution_plan"] = plan.to_audit_dict()
+        return plan
 
     async def _submit_exit_order(
         self, cycle_id: int, symbol: str, target_weight: float, current_weight: float,
@@ -898,6 +1161,64 @@ class TradingEngine:
             avg_price=avg_price,
         )
 
+        # [Phase 2] Meta-Labeling 2차 확률 게이트 & 연속 사이징 (shadow / active)
+        meta_mode = getattr(settings, "META_LABELING_MODE", "off").lower()
+        if meta_mode in ("shadow", "active") and df is not None and not df.empty:
+            self._cycle_domestic_dfs[symbol] = df
+            combined_preview = signal_engine.combine_signals(
+                tech_signal, intraday_signal, sentiment_signal, valuation_signal, flow=flow_signal
+            )
+            meta_feat = meta_labeling.extract_signal_features(
+                df,
+                combined_strength=float(combined_preview.get("strength", 0.0)),
+                flow_score=float(flow_signal.get("score", 0.0)) if isinstance(flow_signal, dict) else 0.0,
+                benchmark_df=self._current_domestic_bench_df,
+                regime_label=regime_label,
+            )
+            meta_dec = meta_labeling.evaluate_meta_decision(
+                self._meta_model,
+                meta_feat,
+                min_prob=getattr(settings, "META_MIN_PROB", 0.42),
+                is_accumulation=is_accumulation,
+            )
+            context["meta_labeling"] = {
+                "mode": meta_mode,
+                **meta_dec.to_audit_dict(),
+                "features": meta_feat.to_dict(),
+            }
+            if meta_mode == "active":
+                common_decide_kwargs["meta_buy_veto"] = not meta_dec.allow_buy
+                common_decide_kwargs["meta_size_mult"] = meta_dec.size_mult
+                common_decide_kwargs["meta_apply_to_onboarding"] = getattr(
+                    settings, "META_APPLY_TO_ONBOARDING", False
+                )
+
+        # [Phase 3] 변동성 타겟팅 & 상관 클러스터 스로틀링 (shadow / active)
+        risk_mode = getattr(settings, "RISK_SIZING_MODE", "off").lower()
+        if risk_mode in ("shadow", "active") and df is not None and not df.empty:
+            sym_vol = portfolio_risk.compute_ewma_volatility(df["close"])
+            vol_mult = portfolio_risk.compute_vol_target_multiplier(
+                sym_vol, target_vol=getattr(settings, "RISK_TARGET_STOCK_VOL", 0.28)
+            )
+            corr_res = portfolio_risk.compute_correlation_throttle(
+                symbol,
+                self._cycle_held_weights,
+                self._cycle_cov_est,
+                cluster_corr_th=getattr(settings, "RISK_CORR_CLUSTER_THRESHOLD", 0.70),
+                max_cluster_weight=getattr(settings, "RISK_MAX_CORR_CLUSTER_PCT", 0.45),
+                is_defensive=is_defensive,
+            )
+            combined_risk_mult = max(0.25, min(1.50, vol_mult * corr_res.multiplier))
+            context["portfolio_risk"] = {
+                "mode": risk_mode,
+                "ewma_vol_pct": round(sym_vol * 100.0, 2),
+                "vol_mult": round(vol_mult, 4),
+                "corr_throttle": corr_res.to_audit_dict(),
+                "combined_risk_mult": round(combined_risk_mult, 4),
+            }
+            if risk_mode == "active":
+                common_decide_kwargs["risk_size_mult"] = combined_risk_mult
+
         if wr_policy.is_active_mode3 and not wr_policy.is_stale:
             action = await signal_engine.decide(
                 **common_decide_kwargs,
@@ -919,9 +1240,9 @@ class TradingEngine:
                     onboarding_days_override=wr_days_override,
                     war_room_buy_veto=wr_vetoed,
                 )
-                base_desc = f"{action.side.upper()} {int(action.qty)}주 ({action.reason})" if action else "NO_OP"
-                sh_desc = f"{shadow_action.side.upper()} {int(shadow_action.qty)}주 ({shadow_action.reason})" if shadow_action else "NO_OP(차단)"
-                if base_desc != sh_desc:
+                diff_pair = _format_shadow_action_diff(action, shadow_action)
+                if diff_pair is not None:
+                    base_desc, sh_desc = diff_pair
                     rule_tag = (
                         wr_veto_rule if (action and action.side == "buy" and shadow_action is None and wr_vetoed)
                         else "FALSE_PANIC_ACCEL" if (wr_policy.hype_divergence_label == "FALSE_PANIC" and shadow_action and action and shadow_action.qty > action.qty)
@@ -980,10 +1301,36 @@ class TradingEngine:
             await self._log_no_op(cycle_id, symbol, target_weight, "주문가능수량 0", context)
             return False
 
+        exec_mode = getattr(settings, "EXECUTION_MODE", "off").lower()
+        sig_strength = float(tech_signal.get("strength") or 0.5) if isinstance(tech_signal, dict) else 0.5
+        exec_plan = await self._plan_domestic_execution(
+            symbol=symbol,
+            side=action.side,
+            reason=action.reason,
+            arrival_price=price,
+            signal_strength=sig_strength,
+            ws_snapshot=ws_snap,
+            context=context,
+        )
+        if exec_plan is not None and exec_mode == "active" and exec_plan.should_defer:
+            await self._log_no_op(cycle_id, symbol, target_weight, exec_plan.defer_reason, context)
+            return False
+
+        effective_order_type = action.order_type
+        effective_price = action.price
+        exec_style = exec_plan.urgency if exec_plan is not None else None
+        if exec_plan is not None and exec_mode == "active":
+            effective_order_type = exec_plan.order_type
+            if exec_plan.order_type == "limit" and exec_plan.limit_price is not None and exec_plan.limit_price > 0:
+                effective_price = exec_plan.limit_price
+            elif exec_plan.order_type == "market":
+                effective_price = None
+
         try:
             intent_id = await db.create_order_intent(
-                self.conn, cycle_id, symbol, action.side, action.qty, action.order_type,
-                action.price, action.reason,
+                self.conn, cycle_id, symbol, action.side, action.qty, effective_order_type,
+                effective_price, action.reason,
+                arrival_price=price, execution_style=exec_style,
             )
         except aiosqlite.IntegrityError:
             # (symbol, cycle_id) UNIQUE 위반 — 이번 사이클에 이미 이 종목 intent 존재. 이중주문 방지.
@@ -993,9 +1340,9 @@ class TradingEngine:
         try:
             # KRX 호가 단위(Tick size) 보정: 유효 호가 단위(5원, 10원 등)로 정규화
             clean_price = None
-            if action.price is not None and action.price > 0:
+            if effective_price is not None and effective_price > 0:
                 clean_price = adjust_to_tick_size(
-                    action.price, market="domestic", is_etf=is_krx_etf(symbol), side=action.side
+                    effective_price, market="domestic", is_etf=is_krx_etf(symbol), side=action.side
                 )
             result = await kis_domestic.order_cash(
                 self.client, symbol, action.side, int(action.qty), clean_price,
@@ -1027,16 +1374,29 @@ class TradingEngine:
     async def _submit_exit_order_overseas(
         self, cycle_id: int, symbol: str, exchange: str, target_weight: float, current_weight: float,
         qty: float, price_foreign: float, price_krw: float, avg_price_krw: float,
-        exit_reason: str, context: dict,
+        exit_reason: str, context: dict, atr_pct: Optional[float] = None,
     ) -> bool:
         """해외 손절/트레일링익절 강제매도. 해외는 시장가를 지원하지 않으므로(FX 리스크로
-        의도적 배제) 직전가 대비 2% 할인된 지정가로 체결확률을 확보한다."""
+        의도적 배제) 지정가 할인을 적용한다(active 모드: ATR 적응형, off/shadow: 기존 -2%)."""
         qty = float(int(qty))
         discounted_price = round(price_foreign * 0.98, 2)
+        exec_mode = getattr(settings, "EXECUTION_MODE", "off").lower()
+        exec_plan = self._plan_overseas_execution(
+            side="sell",
+            reason=exit_reason,
+            arrival_price=price_foreign,
+            atr_pct=atr_pct,
+            context=context,
+            is_exit_order=True,
+        )
+        if exec_plan is not None and exec_mode == "active" and exec_plan.limit_price and exec_plan.limit_price > 0:
+            discounted_price = float(exec_plan.limit_price)
         try:
             intent_id = await db.create_order_intent(
                 self.conn, cycle_id, symbol, "sell", qty, "limit", discounted_price, exit_reason,
                 market="overseas",
+                arrival_price=price_foreign,
+                execution_style=exec_plan.urgency if exec_plan is not None else None,
             )
         except aiosqlite.IntegrityError:
             logger.warning(f"'{symbol}' 이번 사이클에 이미 intent 존재 — 손절/익절 주문 스킵")
@@ -1372,6 +1732,7 @@ class TradingEngine:
                 submitted = await self._submit_exit_order_overseas(
                     cycle_id, symbol, exchange, target_weight, current_weight, sell_qty,
                     price_foreign, price_krw, avg_price_krw, exit_decision.reason, context,
+                    atr_pct=atr_pct,
                 )
                 if submitted and income_exit_cooldown:
                     await db.set_state(
@@ -1516,14 +1877,19 @@ class TradingEngine:
                     buy_size_mult=wr_us_policy.buy_size_mult,
                     war_room_buy_veto=wr_us_vetoed,
                 )
-                base_d = f"{action.side.upper()} {int(action.qty)}주 ({action.reason})" if action else "NO_OP"
-                sh_d = f"{sh_ovs.side.upper()} {int(sh_ovs.qty)}주 ({sh_ovs.reason})" if sh_ovs else "NO_OP(차단)"
-                if base_d != sh_d:
+                diff_ovs = _format_shadow_action_diff(action, sh_ovs)
+                if diff_ovs is not None:
+                    base_d, sh_d = diff_ovs
+                    rule_tag_ovs = (
+                        wr_us_rule
+                        if (action and action.side == "buy" and sh_ovs is None and wr_us_vetoed and wr_us_rule)
+                        else "HYPE_THRESHOLD_OR_SIZE"
+                    )
                     await log_war_room_shadow_event(
                         profile=settings.PROFILE_NAME,
                         integration_mode="shadow",
                         stage="MODE3_SIGNAL",
-                        rule_name=wr_us_rule or "HYPE_THRESHOLD_OR_SIZE",
+                        rule_name=rule_tag_ovs,
                         symbol=symbol,
                         market="US",
                         baseline_action=base_d,
@@ -1676,11 +2042,28 @@ class TradingEngine:
             return
 
         clean_overseas_price = float(adjust_to_tick_size(price_foreign, market="overseas"))
+        exec_mode_ovs = getattr(settings, "EXECUTION_MODE", "off").lower()
+        ovs_atr = indicators.compute_atr_pct(df, settings.ATR_LENGTH) if df is not None else None
+        exec_plan_ovs = self._plan_overseas_execution(
+            side=action.side,
+            reason=action.reason,
+            arrival_price=price_foreign,
+            atr_pct=ovs_atr,
+            context=context,
+            is_exit_order=False,
+        )
+        if exec_plan_ovs is not None and exec_mode_ovs == "active" and exec_plan_ovs.should_defer:
+            await self._log_no_op(cycle_id, symbol, target_weight, exec_plan_ovs.defer_reason, context)
+            return
+        if exec_plan_ovs is not None and exec_mode_ovs == "active" and exec_plan_ovs.limit_price and exec_plan_ovs.limit_price > 0:
+            clean_overseas_price = float(exec_plan_ovs.limit_price)
 
         try:
             intent_id = await db.create_order_intent(
                 self.conn, cycle_id, symbol, action.side, action.qty, "limit", clean_overseas_price,
                 action.reason, market="overseas",
+                arrival_price=price_foreign,
+                execution_style=exec_plan_ovs.urgency if exec_plan_ovs is not None else None,
             )
         except aiosqlite.IntegrityError:
             logger.warning(f"'{symbol}' 이번 사이클에 이미 intent 존재 — 주문 스킵")

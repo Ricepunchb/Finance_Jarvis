@@ -285,3 +285,93 @@ def test_shadow_audit_ledger_dedupe_and_summary(tmp_path):
             await conn.close()
 
     asyncio.run(_run())
+
+
+def test_shadow_action_diff_ignores_both_noop_and_identical_actions():
+    from core.engine import _format_shadow_action_diff
+    from core.signal_engine import Action
+
+    assert _format_shadow_action_diff(None, None) is None
+
+    a1 = Action(side="buy", qty=5.0, order_type="limit", price=70000.0, reason="swing_signal")
+    a2 = Action(side="buy", qty=5.0, order_type="limit", price=70000.0, reason="swing_signal")
+    assert _format_shadow_action_diff(a1, a2) is None
+
+    # 실제 차단(BUY -> None)만 정상 기록
+    blocked = _format_shadow_action_diff(a1, None)
+    assert blocked == ("BUY 5주 (swing_signal)", "NO_OP(차단)")
+
+    # 실제 수량 축소(5주 -> 2주) 정상 기록
+    a_small = Action(side="buy", qty=2.0, order_type="limit", price=70000.0, reason="swing_signal")
+    sized = _format_shadow_action_diff(a1, a_small)
+    assert sized == ("BUY 5주 (swing_signal)", "BUY 2주 (swing_signal)")
+
+
+def test_structural_shock_rejects_benign_notices_and_bullish_exports_but_catches_real_crisis():
+    from core.war_room.fact_checker import verify_shock_events
+    from core.war_room.models import RegimeAssessment, ShockEventItem
+    from core.war_room.strategist import enrich_shock_butterfly_effects
+
+    stress_metrics = [
+        {"series_id": "YF_USDKRW", "name": "원/달러", "value": 1460.0, "unit": "원", "z_score": 2.4},
+        {"series_id": "YF_US10Y", "name": "미 10년물", "value": 4.9, "unit": "%", "z_score": 2.3},
+        {"series_id": "YF_SOX", "name": "필라델피아 반도체", "value": 4800.0, "unit": "pt", "z_score": -2.2},
+    ]
+    regime = RegimeAssessment(
+        current_regime="REFLATION",
+        predicted_regime="GOLDILOCKS",
+        transition_probability=0.58,
+        growth_score=10.0,
+        inflation_score=20.0,
+        liquidity_score=-10.0,
+        credit_stress_score=30.0,
+        hard_data_health=60.0,
+        leading_score=10.0,
+        coincident_score=5.0,
+        lagging_score=0.0,
+        defcon_base=4,
+    )
+
+    now = time.time()
+    false_positives = [
+        ShockEventItem(
+            event_id="fp1", domain="SANCTIONS_TRADE",
+            title="[속보] 12월 1~10일 수출 377억달러, 83.4% 늘어…일평균 83.4%↑",
+            summary="관세청 잠정치 수출 급증", source="관세청", source_tier=0, url="", published_at=now, severity_score=83,
+        ),
+        ShockEventItem(
+            event_id="fp2", domain="SANCTIONS_TRADE",
+            title="하도급대금 1억5천만원 안 준 마이스터건설, 공정위 제재",
+            summary="공정거래위원회 하도급법 위반 시정명령", source="공정위", source_tier=0, url="", published_at=now, severity_score=83,
+        ),
+        ShockEventItem(
+            event_id="fp3", domain="POLITICS_POLICY",
+            title="Federal Reserve Board announces approval of application by First Bancorp",
+            summary="Routine banking application approval", source="Fed", source_tier=0, url="", published_at=now, severity_score=80,
+        ),
+        ShockEventItem(
+            event_id="fp4", domain="CYBER_OUTAGE",
+            title="Critical Vulnerability Impacting ASP.NET Requires Immediate Patching",
+            summary="Routine software patch advisory", source="CISA", source_tier=0, url="", published_at=now, severity_score=74,
+        ),
+    ]
+    real_crisis = ShockEventItem(
+        event_id="real1", domain="SANCTIONS_TRADE",
+        title="US imposes sweeping semiconductor export ban and 60% emergency tariff",
+        summary="Export control shock hits chipmakers", source="Commerce Dept", source_tier=0, url="", published_at=now, severity_score=85,
+    )
+
+    verified = verify_shock_events(false_positives + [real_crisis], stress_metrics, regime)
+    enriched = enrich_shock_butterfly_effects(verified, portfolio_symbols=(["NVDA", "SGOV"], ["005930"]))
+    by_id = {e.event_id: e for e in enriched}
+
+    for fp_id in ("fp1", "fp2", "fp3", "fp4"):
+        assert by_id[fp_id].verdict != "STRUCTURAL_SHOCK", f"{fp_id} must not be STRUCTURAL_SHOCK"
+        assert by_id[fp_id].severity_score <= 45
+        assert by_id[fp_id].affected_symbols == []
+
+    assert by_id["real1"].verdict == "STRUCTURAL_SHOCK"
+    assert "005930" in by_id["real1"].affected_symbols
+    assert "NVDA" in by_id["real1"].affected_symbols
+    assert "SGOV" not in by_id["real1"].affected_symbols
+

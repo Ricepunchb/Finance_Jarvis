@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 
 from core.config import settings
 from core.intel.daemon import discover_union_symbols
+from core.war_room.fact_checker import _has_adverse_crisis_signal, _is_benign_or_positive_notice
 from core.war_room.models import (
     DEFCON_LABELS_KO,
     REGIME_LABELS_KO,
@@ -86,13 +87,13 @@ DOMAIN_BUTTERFLY_TEMPLATES: Dict[str, Dict[str, Any]] = {
     },
 }
 
-# 보유 종목 매핑 힌트 (도메인/키워드 -> 포트폴리오 종목 영향 연결)
+# 보유 종목 매핑 힌트 (검증된 STRUCTURAL_SHOCK 전용 — 방어자산 SGOV/GLD/TLT/SCHD는 Veto 힌트에서 제외)
 _SYMBOL_EXPOSURE_HINTS: Dict[str, Tuple[str, ...]] = {
-    "GEOPOLITICS": ("XOM", "CVX", "ITA", "LMT", "GLD", "SGOV", "012450", "079550"),
+    "GEOPOLITICS": ("XOM", "CVX", "ITA", "LMT", "012450", "079550"),
     "SANCTIONS_TRADE": ("NVDA", "AMD", "AVGO", "TSM", "AMZN", "AAPL", "005930", "000660", "005380"),
-    "POLITICS_POLICY": ("SPY", "QQQ", "SCHD", "SGOV", "TLT", "NVDA", "WMT", "069500", "360750"),
+    "POLITICS_POLICY": ("QQQ", "NVDA", "069500"),
     "CYBER_OUTAGE": ("MSFT", "AMZN", "GOOGL", "CRWD", "PANW"),
-    "SYSTEMIC_CREDIT": ("SGOV", "TLT", "SCHD", "QQQ", "NVDA", "CHPY", "NVDY", "006800"),
+    "SYSTEMIC_CREDIT": ("QQQ", "NVDA", "CHPY", "NVDY", "006800"),
     "FORCE_MAJEURE": ("NVDA", "TSM", "AVGO", "005930", "000660"),
 }
 
@@ -125,15 +126,22 @@ def enrich_shock_butterfly_effects(
         if not ev.affected_sectors:
             ev.affected_sectors = list(tpl["sectors"])
 
-        # 제목에 직접 언급된 보유 종목 + 도메인 민감 보유 종목 교집합
+        # 제목에 직접 언급된 보유 종목 우선 매핑.
+        # 도메인 일괄 힌트(_SYMBOL_EXPOSURE_HINTS)는 일반 행정 공지·호재가 아닌 실질적 악재 이벤트
+        # (severity>=60 & 위기 키워드 포함)에만 부착해 무관한 뉴스의 핵심 보유주 오탐 매핑을 차단한다.
         matched_syms = set(ev.affected_symbols or [])
         upper_text = f"{ev.title} {ev.summary}".upper()
         for sym in all_held:
             if len(sym) >= 3 and sym in upper_text:
                 matched_syms.add(sym)
-        for hint_sym in _SYMBOL_EXPOSURE_HINTS.get(ev.domain, ()):
-            if hint_sym in all_held:
-                matched_syms.add(hint_sym)
+        if (
+            ev.severity_score >= 60
+            and not _is_benign_or_positive_notice(ev.title, ev.summary)
+            and _has_adverse_crisis_signal(ev.title, ev.summary)
+        ):
+            for hint_sym in _SYMBOL_EXPOSURE_HINTS.get(ev.domain, ()):
+                if hint_sym in all_held:
+                    matched_syms.add(hint_sym)
         ev.affected_symbols = sorted(matched_syms)[:8]
     return events
 

@@ -29,6 +29,17 @@ async def get_price(client: AsyncKISClient, symbol: str) -> Dict[str, Any]:
     return _ensure_ok(response).get("output", {})
 
 
+async def get_asking_price(client: AsyncKISClient, symbol: str) -> Dict[str, Any]:
+    """주식 현재가 호가/예상체결 조회 (최우선 매도/매수 호가 askp1/bidp1 산출용)."""
+    response = await client.request(
+        method="GET",
+        path="/uapi/domestic-stock/v1/quotations/inquire-asking-price-exp-ccn",
+        tr_id=tr_ids.INQUIRE_ASKING_PRICE_TR_ID,
+        params={"FID_COND_MRKT_DIV_CODE": "J", "FID_INPUT_ISCD": symbol},
+    )
+    return _ensure_ok(response).get("output1", {})
+
+
 async def get_daily_chart(
     client: AsyncKISClient,
     symbol: str,
@@ -368,6 +379,34 @@ async def cancel_order(
             "ORD_QTY": "0",
             "ORD_UNPR": "0",
             "QTY_ALL_ORD_YN": "Y",  # 잔량 전부 취소
+            "EXCG_ID_DVSN_CD": "KRX",
+        },
+    )
+    return _ensure_ok(response).get("output", {})
+
+
+async def revise_order(
+    client: AsyncKISClient,
+    symbol: str,
+    krx_fwdg_ord_orgno: str,
+    orgn_odno: str,
+    new_price: int,
+) -> Dict[str, Any]:
+    """미체결 잔량 전량에 대한 거래소 원자적 가격 정정(RVSE_CNCL_DVSN_CD='01')."""
+    response = await client.request(
+        method="POST",
+        path="/uapi/domestic-stock/v1/trading/order-rvsecncl",
+        tr_id=tr_ids.order_rvsecncl_tr_id(),
+        data={
+            "CANO": settings.cano,
+            "ACNT_PRDT_CD": settings.acnt_prdt_cd,
+            "KRX_FWDG_ORD_ORGNO": krx_fwdg_ord_orgno,
+            "ORGN_ODNO": orgn_odno,
+            "ORD_DVSN": "00",
+            "RVSE_CNCL_DVSN_CD": "01",  # 01: 정정
+            "ORD_QTY": "0",
+            "ORD_UNPR": str(int(new_price)),
+            "QTY_ALL_ORD_YN": "Y",  # 잔량 전부 정정
             "EXCG_ID_DVSN_CD": "KRX",
         },
     )
