@@ -18,7 +18,7 @@ from pydantic import BaseModel, Field
 
 from core import (
     analytics, db, discovery, discovery_signals, discovery_sources, kis_domestic, portfolio_agent,
-    reconciliation, signal_engine,
+    kr_sell_shadow, reconciliation, signal_engine,
 )
 from core.config import (
     get_effective_domestic_only, get_effective_proxy_trading, set_effective_proxy_trading, settings,
@@ -365,7 +365,7 @@ async def propose_weights_via_llm():
     (core/portfolio_agent.py — 비중/평단 등 실제 맥락을 넘겨 propose_portfolio_changes를 호출).
 
     응답은 rebalance_events에 감사로그로 남고, 검증을 통과한 경우에만 PROPOSED 상태의
-    target_weights 행이 생성된다. 사람이 /portfolio/weights/proposals/{id}/decide로
+    target_weights 행이 생성된다. 사람이 /portfolio/rebalance-events/{id}/decide로
     승인해야만 active_target_weights에 반영되어 실제 매매에 쓰인다 (approval_gated 고정).
     """
     if not settings.GEMINI_API_KEY:
@@ -388,6 +388,15 @@ async def propose_weights_via_llm():
         await conn.close()
 
 
+@app.get("/decisions/kr-sell-shadow")
+async def kr_sell_shadow_report(limit: int = 50):
+    conn = await db.get_connection()
+    try:
+        return await kr_sell_shadow.report(conn, limit=max(1, min(limit, 200)))
+    finally:
+        await conn.close()
+
+
 @app.get("/portfolio/rebalance-events")
 async def list_rebalance_events(limit: int = 50):
     """AI 포트폴리오 에이전트의 리밸런싱 제안 이력 (감사로그 — 승인/거부와 무관하게 전부 기록됨)."""
@@ -406,7 +415,9 @@ async def decide_rebalance_event(event_id: int, req: DecideProposalRequest):
     conn = await db.get_connection()
     try:
         try:
-            await db.apply_rebalance_event(conn, event_id, req.approve, decided_by="human")
+            await db.apply_rebalance_event(conn, event_id, req.approve, decided_by="human", client=engine.client)
+        except db.RebalanceConflict as e:
+            raise HTTPException(status_code=409, detail=str(e)) from e
         except ValueError as e:
             raise HTTPException(status_code=404, detail=str(e))
     finally:
@@ -428,6 +439,8 @@ async def decide_weight_proposal(proposal_id: int, req: DecideProposalRequest):
     conn = await db.get_connection()
     try:
         await db.decide_target_weight(conn, proposal_id, req.approve)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     finally:
         await conn.close()
     return {"status": "approved" if req.approve else "rejected", "proposal_id": proposal_id}

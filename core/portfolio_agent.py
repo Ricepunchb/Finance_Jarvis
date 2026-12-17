@@ -3,9 +3,7 @@
 
 현재 승인된 포트폴리오(active_target_weights)의 맥락과 종목 발굴 후보 숏리스트를 모아
 LLM에게 재비중/편입/제외를 제안받고, 안전 범위를 통과하면 PROPOSED target_weights
-행으로만 저장한다. 사람이 /portfolio/rebalance-events/{id}/decide로 승인해야만 실제로
-반영된다 (approval_gated 고정 — 스케줄러가 자동으로 이 함수를 호출해도 마지막 승인은
-항상 사람 몫이다. full-auto는 이후 단계).
+행으로 저장한다. 자동·수동 승인 모두 적용 직전에 편출 주문과 잔고를 다시 검증한다.
 """
 import json
 import logging
@@ -108,6 +106,7 @@ async def _resolve_total_equity(
     conn: aiosqlite.Connection,
     client: Optional[AsyncKISClient],
     is_meritz: bool,
+    positions: Dict[str, Dict[str, Any]],
 ) -> Optional[float]:
     """계좌 총자산(KRW)을 조회한다. 실계좌 조회 실패 시 최근 decision_log의 total_equity로 폴백."""
     if client is None:
@@ -119,9 +118,16 @@ async def _resolve_total_equity(
             if isinstance(present, dict):
                 total_equity = float(((present.get("totals") or {}).get("tot_asst_amt")) or 0)
         else:
-            balance = await kis_domestic.get_balance(client)
-            if isinstance(balance, dict):
-                total_equity = float(((balance.get("summary") or {}).get("nass_amt")) or 0)
+            from core.rebalance_check import holdings
+            balance = await kis_domestic.get_balance(client, strict=True)
+            total_equity = float((balance.get("summary") or {}).get("nass_amt") or 0)
+            # AI 입력용 사본만 갱신한다. 엔진의 평단·고점 추적에는 쓰지 않는다.
+            live = holdings(balance)
+            for symbol in set(positions) | set(live):
+                if positions.get(symbol, {}).get("currency", "KRW") != "KRW":
+                    continue
+                qty, avg = live.get(symbol, (0.0, 0.0))
+                positions.setdefault(symbol, {}).update(qty=qty, avg_price=avg)
     except Exception:
         logger.debug("리밸런싱용 총자산 실시간 조회 실패 - decision_log 폴백 시도", exc_info=True)
 
@@ -214,6 +220,9 @@ async def propose_rebalance(
         await db.finish_rebalance_event(conn, event_id, status="SKIPPED", error="관찰 중인 종목 없음")
         return {"event_id": event_id, "status": "SKIPPED", "reason": "관찰 중인 종목 없음"}
 
+    is_meritz = getattr(settings, "BROKER", "kis").lower() == "meritz"
+    total_equity = await _resolve_total_equity(conn, client, is_meritz, positions)
+
     # 벤치마크(KODEX 200) 수익률 시계열은 베타 계산에 쓰이며, 보유종목/후보종목 전체에서
     # 공유해 재사용한다 (종목마다 다시 조회하면 그만큼 KIS 호출이 늘어남).
     benchmark_returns = await quant_metrics.fetch_benchmark_return_series(client) if client is not None else None
@@ -249,8 +258,6 @@ async def propose_rebalance(
             current_signals[sym] = " / ".join(parts)
 
     candidate_pool: List[Dict[str, Any]] = []
-    is_meritz = getattr(settings, "BROKER", "kis").lower() == "meritz"
-    total_equity = await _resolve_total_equity(conn, client, is_meritz)
     effective_max_symbols = compute_effective_max_symbols(
         settings.AI_REBALANCE_MAX_PORTFOLIO_SYMBOLS,
         total_equity,
@@ -441,7 +448,7 @@ async def propose_rebalance(
         s: round(w / scale, 4) for s, w in raw_weights.items() if s in allowed_symbols
     }
     for symbol in remove_symbols:
-        proposed_weights[symbol] = 0.0  # 제외 = 목표비중 0 (기존 ceiling 로직으로 점진 청산)
+        proposed_weights[symbol] = 0.0  # 제외 = 목표비중 0
 
     symbol_prices: Dict[str, float] = {}
     for p in current_positions:

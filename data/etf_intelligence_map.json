@@ -366,5 +366,11 @@
     "underlying": "ANT",
     "name": "YieldMax ANT Option Income Stra",
     "auto_discovered": true
+  },
+  "438560": {
+    "type": "BROAD_INDEX",
+    "macro_driven": true,
+    "name": "SOL 국고채3년",
+    "dynamic": true
   }
 }

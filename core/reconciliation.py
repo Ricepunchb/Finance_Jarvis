@@ -60,7 +60,7 @@ def _resolve_status(row: Dict[str, Any], market: str = "domestic") -> str:
     if market == "domestic":
         rjct_qty = float(row.get("rjct_qty") or 0)
         cncl_yn = row.get("cncl_yn") == "Y"
-        if cncl_yn and ccld_qty == 0:
+        if cncl_yn:  # 부분 체결 후 잔량 취소도 종결. 체결분은 별도로 기록한다.
             return "CANCELLED"
         if rjct_qty > 0 and ccld_qty == 0:
             return "REJECTED"
@@ -202,6 +202,8 @@ async def reconcile_unresolved_intents(
         rows = overseas_rows if intent.get("market") == "overseas" else domestic_rows
         candidates = await _find_candidates(rows, intent)
         if len(candidates) == 0:
+            if intent["status"] == "PARTIALLY_FILLED":
+                continue  # 조회 실패나 페이지 누락으로 잔량을 추정하지 않는다.
             if intent.get("kis_order_no"):
                 # 주문 생성 후 24시간 이상 경과한 과거 주문인데 당일 체결내역에 없는 경우:
                 # 잔고에 이미 수량이 반영되어 있는지 확인하여 FILLED 종결 또는 CANCELLED 처리

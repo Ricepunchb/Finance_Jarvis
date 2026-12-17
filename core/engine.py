@@ -20,7 +20,7 @@ from zoneinfo import ZoneInfo
 import aiosqlite
 
 from core import (
-    db, execution, exit_guard, flow_signals, indicators, intraday, kis_domestic, market_regime,
+    db, execution, exit_guard, flow_signals, indicators, intraday, kis_domestic, kr_sell_shadow, market_regime,
     market_stream, meritz_overseas, meta_labeling, order_manager, portfolio_risk, proxy_mapping, reconciliation, signal_engine,
 )
 from core.config import get_effective_domestic_only, get_effective_proxy_trading, settings
@@ -399,12 +399,23 @@ class TradingEngine:
             except ValueError:
                 cntg_qty, cntg_price = 0.0, 0.0
             fill_ts = time.time()
-            await self.conn.execute(
-                "INSERT INTO fills(intent_id, qty, price, filled_at, source) VALUES (?, ?, ?, ?, 'WS')",
-                (intent["intent_id"], cntg_qty, cntg_price, fill_ts),
+            if cntg_qty <= 0 or cntg_price <= 0:
+                return
+            # REST 대조 직후 늦게 온 통보로 주문 수량을 초과해 기록하지 않는다.
+            inserted = await self.conn.execute(
+                "INSERT INTO fills(intent_id, qty, price, filled_at, source) "
+                "SELECT ?, ?, ?, ?, 'WS' WHERE "
+                "(SELECT COALESCE(SUM(qty), 0) FROM fills WHERE intent_id=?) + ? <= ?",
+                (intent["intent_id"], cntg_qty, cntg_price, fill_ts,
+                 intent["intent_id"], cntg_qty, float(intent["qty"])),
             )
             await self.conn.commit()
-            status = "FILLED" if cntg_qty >= float(intent["qty"]) else "PARTIALLY_FILLED"
+            if not inserted.rowcount:
+                return
+            total = await self.conn.execute(
+                "SELECT SUM(qty) AS filled FROM fills WHERE intent_id=?", (intent["intent_id"],)
+            )
+            status = "FILLED" if (await total.fetchone())["filled"] >= float(intent["qty"]) else "PARTIALLY_FILLED"
             await db.update_order_intent(self.conn, intent["intent_id"], status=status)
 
             # 실제 매수/매도 체결 텔레그램 알림 발송
@@ -488,6 +499,7 @@ class TradingEngine:
         self._intraday_backfill_budget = intraday.BackfillBudget(settings.INTRADAY_BACKFILL_SYMBOLS_PER_CYCLE)
         self._orders_submitted_in_cycle = 0
 
+        balance_started_at = time.time()
         if self.is_meritz:
             balance = {"holdings": [], "summary": {}}
             holdings_by_symbol = {}
@@ -633,8 +645,11 @@ class TradingEngine:
                 if not held or float(held.get("hldg_qty") or held.get("cblc_qty13") or 0) <= 0:
                     if (winddown_liquidating is not None or (symbol in active_weights and active_weights[symbol] <= 0)) and (market != "overseas" or overseas_balance_ok):
                         # 잔고 조회가 성공했는데 보유가 없다 — 정리/청산 완료, 포트폴리오에서 완전히 제거한다.
-                        await db.finish_symbol_removal(self.conn, symbol)
-                        logger.info(f"'{symbol}' 정리/청산 완료 - 포트폴리오에서 제거")
+                        auto_exit = market == "domestic" and winddown_liquidating is None
+                        if await db.finish_symbol_removal(
+                            self.conn, symbol, zero_since=balance_started_at if auto_exit else None,
+                        ):
+                            logger.info(f"'{symbol}' 정리/청산 완료 - 포트폴리오에서 제거")
                     continue  # 제외 종목이고 잔여 보유도 없음 — 청산 완료, 매매 루프에서 빠진다(발굴/후보 쪽에서만 관찰)
 
             try:
@@ -733,7 +748,8 @@ class TradingEngine:
 
         try:
             import pandas as pd
-            end_str = today_dt.strftime("%Y-%m-%d")
+            # 장중 미완성 일봉은 학습·검증에 쓰지 않는다.
+            end_str = (today_dt - timedelta(days=1)).strftime("%Y-%m-%d")
             start_str = (today_dt - timedelta(days=540)).strftime("%Y-%m-%d")
             data_by_symbol = {}
             for sym in domestic_symbols:
@@ -742,12 +758,17 @@ class TradingEngine:
                     df_sym = pd.DataFrame(rows)
                     df_sym["date"] = pd.to_datetime(df_sym["date"])
                     data_by_symbol[sym] = df_sym
-            if not data_by_symbol:
-                return
-            X, y, _ = meta_labeling.build_triple_barrier_dataset(
-                data_by_symbol,
+            benchmark = self._current_domestic_bench_df
+            bench_rows = await db.get_backtest_bars(
+                self.conn, settings.MARKET_REGIME_DOMESTIC_BENCHMARK, "domestic", start_str, end_str
+            )
+            if bench_rows and (benchmark is None or len(bench_rows) > len(benchmark)):
+                benchmark = pd.DataFrame(bench_rows)
+                benchmark["date"] = pd.to_datetime(benchmark["date"])
+            X, y, _ = await asyncio.to_thread(
+                meta_labeling.build_triple_barrier_dataset, data_by_symbol,
                 cutoff_date=end_str,
-                benchmark_df=self._current_domestic_bench_df,
+                benchmark_df=benchmark,
                 horizon_days=getattr(settings, "META_HORIZON_DAYS", 15),
                 stop_loss_pct=settings.STOP_LOSS_PCT,
                 flow_weight=settings.SIGNAL_WEIGHT_FLOW,
@@ -1161,13 +1182,16 @@ class TradingEngine:
             avg_price=avg_price,
         )
 
+        combined_preview = signal_engine.combine_signals(
+            tech_signal, intraday_signal, sentiment_signal, valuation_signal, flow=flow_signal
+        )
+        if settings.KR_SELL_SHADOW_ENABLED:
+            context["kr_combined"] = combined_preview
+
         # [Phase 2] Meta-Labeling 2차 확률 게이트 & 연속 사이징 (shadow / active)
         meta_mode = getattr(settings, "META_LABELING_MODE", "off").lower()
         if meta_mode in ("shadow", "active") and df is not None and not df.empty:
             self._cycle_domestic_dfs[symbol] = df
-            combined_preview = signal_engine.combine_signals(
-                tech_signal, intraday_signal, sentiment_signal, valuation_signal, flow=flow_signal
-            )
             meta_feat = meta_labeling.extract_signal_features(
                 df,
                 combined_strength=float(combined_preview.get("strength", 0.0)),
@@ -1330,8 +1354,11 @@ class TradingEngine:
             intent_id = await db.create_order_intent(
                 self.conn, cycle_id, symbol, action.side, action.qty, effective_order_type,
                 effective_price, action.reason,
-                arrival_price=price, execution_style=exec_style,
+                arrival_price=price, execution_style=exec_style, expected_target=target_weight,
             )
+        except db.StaleTargetError as exc:
+            await self._log_no_op(cycle_id, symbol, target_weight, str(exc), context)
+            return False
         except aiosqlite.IntegrityError:
             # (symbol, cycle_id) UNIQUE 위반 — 이번 사이클에 이미 이 종목 intent 존재. 이중주문 방지.
             logger.warning(f"'{symbol}' 이번 사이클에 이미 intent 존재 — 주문 스킵")
@@ -1362,6 +1389,17 @@ class TradingEngine:
                 context=context,
             )
             return False
+
+        # 접수 완료 후에만 비교한다. 섀도 계산 오류는 실제 주문·감사 로그에 영향을 주지 않는다.
+        if settings.KR_SELL_SHADOW_ENABLED:
+            try:
+                alternative = await kr_sell_shadow.evaluate(
+                    self.conn, symbol, cycle_id, action, context, combined_preview, datetime.now(KST)
+                )
+                if alternative:
+                    context["kr_sell_shadow"] = alternative
+            except Exception:
+                logger.warning("%s 매도 섀도 비교 실패", symbol, exc_info=True)
 
         await db.log_decision(
             self.conn, cycle_id, symbol, current_weight, target_weight,

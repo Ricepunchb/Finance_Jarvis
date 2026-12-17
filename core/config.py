@@ -296,6 +296,10 @@ class Settings(BaseSettings):
     BACKTEST_DEFAULT_TAX_PCT: float = 0.0018              # 매도 시 거래세 0.18%
     BACKTEST_DEFAULT_SLIPPAGE_PCT: float = 0.0005         # 체결 슬리피지 0.05%
 
+    # 국내 손실 매도·재진입 비교 전용. 실주문을 바꾸는 모드는 제공하지 않는다.
+    KR_SELL_SHADOW_ENABLED: bool = True
+    KR_SELL_STRONG_THRESHOLD: float = 0.65
+
     # --- Phase 1: 실행 알파(Execution Alpha) & 미체결 수명주기 관리 ---
     # "off": 비활성 | "shadow": 스마트 호가/지연 판단만 감사 로그 기록(실주문 기존 유지) | "active": 실전 적용
     EXECUTION_MODE: str = "shadow"

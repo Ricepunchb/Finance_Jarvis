@@ -16,13 +16,14 @@ import asyncio
 import json
 import logging
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
 from core import db, discovery, discovery_sources, kis_domestic, portfolio_agent, proxy_mapping, rebalancer
 from core.config import settings
 from core.kis_client import AsyncKISClient
+from core.utils.krx_calendar import is_krx_trading_day
 
 logger = logging.getLogger(__name__)
 KST = ZoneInfo("Asia/Seoul")
@@ -36,6 +37,8 @@ class PortfolioScheduler:
     def __init__(self, client: Any):
         self.client = client
         self.is_meritz = getattr(settings, "BROKER", "kis").lower() == "meritz"
+        self._shadow_cache_day = None
+        self._shadow_attempts = {}
         self._stopped = True
         self._task: Optional[asyncio.Task] = None
 
@@ -73,6 +76,10 @@ class PortfolioScheduler:
         conn = await db.get_connection()
         try:
             refreshed = await self._maybe_refresh_discovery(conn)
+            try:
+                await self._warm_shadow_cache(conn, datetime.now(KST))
+            except Exception:
+                logger.warning("섀도 일봉 캐시 갱신 실패", exc_info=True)
 
             # 리밸런싱 트리거(드리프트/뉴스/발굴) 검사는 1시간(3600초) 간격으로만 실행하여 불필요한 KIS 잔고 조회 방지.
             # 단, 방금 발굴 갱신이 실행된 직후(refreshed=True)에는 신규 고득점 발굴 종목을 즉시 평가하도록 스로틀을 건너뛴다.
@@ -86,6 +93,17 @@ class PortfolioScheduler:
 
             if await db.get_state(conn, "ai_rebalance_scheduler_enabled") != "1":
                 return
+            retry = await db.get_state(conn, "ai_rebalance_recheck")
+            if retry:
+                # 충돌한 제안은 폐기하고 다음 정규 점검에서 한 번만 새로 평가한다.
+                await db.set_state(conn, "ai_rebalance_recheck", "")
+                if await self._auto_enabled(conn):
+                    res = await portfolio_agent.propose_rebalance(
+                        conn, client=self.client, trigger_type="RECHECK", trigger_detail=retry,
+                    )
+                    await self._maybe_auto_apply(conn, res, retry=False)
+                    await self._mark_decision(conn)
+                    return
             if await self._cooldown_active(conn):
                 return
 
@@ -142,18 +160,79 @@ class PortfolioScheduler:
         finally:
             await conn.close()
 
-    async def _maybe_auto_apply(self, conn, res: Optional[dict]) -> None:
-        if not res or res.get("status") != "PROPOSED":
+    async def _warm_shadow_cache(self, conn, now: datetime) -> None:
+        """장 종료 후 점검당 한 종목씩 학습·매도 사후 비교용 확정 일봉을 채운다."""
+        if self.is_meritz or 8 <= now.hour < 16:
             return
-        is_auto = settings.AI_REBALANCE_AUTO_APPLY
-        state_val = await db.get_state(conn, "ai_rebalance_auto_apply")
-        if state_val is not None:
-            is_auto = (state_val == "1")
-        if is_auto:
-            event_id = res.get("event_id")
-            if event_id:
-                logger.info(f"AI 포트폴리오 에이전트: auto_apply 활성 — 이벤트 #{event_id} 자동 승인 및 포트폴리오 반영")
-                await db.apply_rebalance_event(conn, event_id, approve=True, decided_by="auto_apply")
+        train = settings.META_LABELING_MODE.lower() == "shadow"
+        compare = settings.KR_SELL_SHADOW_ENABLED
+        if not train and not compare:
+            return
+        day = now.date() - timedelta(days=int(now.hour < 8))
+        while not is_krx_trading_day(day):
+            day -= timedelta(days=1)
+        if self._shadow_cache_day == day or await db.get_state(conn, "engine_running") != "1":
+            return
+        if await db.get_state(conn, "kill_switch_active") == "1":
+            return
+
+        from core.backtest.data import HistoricalDataManager
+
+        symbols = set()
+        if train:
+            info = await db.get_portfolio_symbol_info(conn)
+            symbols.update(s for s, w in (await db.get_active_target_weights(conn)).items()
+                           if w > 0 and info.get(s, {}).get("market") == "domestic")
+            if symbols:
+                symbols.add(settings.MARKET_REGIME_DOMESTIC_BENCHMARK)
+        training = symbols.copy()
+        if compare:
+            rows = await conn.execute(
+                "SELECT symbol,context_json FROM decision_log WHERE ts>=? AND intent_id IS NOT NULL "
+                "AND context_json LIKE '%kr_sell_shadow%'", ((now - timedelta(days=16)).timestamp(),),
+            )
+            for row in await rows.fetchall():
+                symbols.add(row["symbol"])
+                symbols.update(json.loads(row["context_json"])["kr_sell_shadow"].get("candidates", []))
+
+        for symbol in sorted(symbols):
+            key = f"kr_shadow_cache:{symbol}"
+            if await db.get_state(conn, key) == day.isoformat():
+                continue
+            # 실패 종목은 뒤로 미루고 하루 최대 두 번만 조회한다.
+            attempts, last = self._shadow_attempts.get((day, symbol), (0, 0))
+            if attempts >= 2 or now.timestamp() - last < 1800:
+                continue
+            self._shadow_attempts[(day, symbol)] = attempts + 1, now.timestamp()
+            lookback = 540 if symbol in training else 20
+            start = (day - timedelta(days=lookback)).isoformat()
+            cached = await db.get_backtest_bars(conn, symbol, "domestic", start, day.isoformat())
+            if cached and (len(cached) >= 200 or symbol not in training):
+                start = cached[-1]["date"]
+            manager = HistoricalDataManager(conn, self.client)
+            if await manager.refresh_domestic_closes(symbol, start, day.isoformat()):
+                await db.set_state(conn, key, day.isoformat())
+                self._shadow_attempts.pop((day, symbol), None)
+            return
+        self._shadow_attempts = {k: v for k, v in self._shadow_attempts.items() if k[0] == day}
+        if all(n >= 2 for n, _ in self._shadow_attempts.values()):
+            self._shadow_cache_day = day
+
+    async def _auto_enabled(self, conn) -> bool:
+        state = await db.get_state(conn, "ai_rebalance_auto_apply")
+        return settings.AI_REBALANCE_AUTO_APPLY if state is None else state == "1"
+
+    async def _maybe_auto_apply(self, conn, res: Optional[dict], *, retry: bool = True) -> None:
+        if not res or res.get("status") != "PROPOSED" or not await self._auto_enabled(conn):
+            return
+        event_id = res["event_id"]
+        try:
+            await db.apply_rebalance_event(conn, event_id, True, "auto_apply", client=self.client)
+        except db.RebalanceConflict as exc:
+            logger.warning("AI 리밸런싱 #%s 승인 보류 (%s)", event_id, exc)
+            event = await db.get_rebalance_event(conn, event_id)
+            if retry and event and event["status"] == "BLOCKED":
+                await db.set_state(conn, "ai_rebalance_recheck", f"#{event_id} 승인 충돌. {exc}")
 
     async def _maybe_refresh_discovery(self, conn) -> bool:
         """AI 인사이트 및 종목 발굴을 정기 스케줄(아침 9시, 오후 12시, 오후 3시, 오후 9시 KST)에 맞춰 자동 실행한다."""

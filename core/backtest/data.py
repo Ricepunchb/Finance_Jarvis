@@ -29,6 +29,15 @@ class HistoricalDataManager:
         self.conn = conn
         self.client = client
 
+    async def refresh_domestic_closes(self, symbol: str, start: str, end: str) -> bool:
+        """완료된 거래일만 증분 저장한다. 사후 평가에는 4일 허용 오차를 두지 않는다."""
+        bars = await self._fetch_domestic_chunks(symbol, start, end)
+        bars = [b for b in bars if b["close"] > 0 and b["high"] >= b["low"] > 0 and b["open"] > 0]
+        if not bars:
+            return False
+        await db.save_backtest_bars(self.conn, symbol, "domestic", bars)
+        return bars[-1]["date"] == end
+
     async def get_ohlcv(
         self,
         symbol: str,

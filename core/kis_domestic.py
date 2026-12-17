@@ -247,7 +247,15 @@ async def get_news_titles(
     return _ensure_ok(response).get("output", [])
 
 
-async def get_balance(client: AsyncKISClient) -> Dict[str, Any]:
+def _require_complete(body: dict, key: str) -> None:
+    """승인 검증에는 누락된 응답이나 첫 페이지만 사용하지 않는다."""
+    headers = body.get("_resp_headers") or {}
+    more = any(k.lower() == "tr_cont" and v in ("M", "F") for k, v in headers.items())
+    if more or not isinstance(body.get(key), list):
+        raise ValueError("KIS 응답 누락 또는 연속 조회 필요")
+
+
+async def get_balance(client: AsyncKISClient, *, strict: bool = False) -> Dict[str, Any]:
     """계좌 잔고조회. {"holdings": [...], "summary": {...}} 형태로 반환한다."""
     response = await client.request(
         method="GET",
@@ -268,6 +276,10 @@ async def get_balance(client: AsyncKISClient) -> Dict[str, Any]:
         },
     )
     body = _ensure_ok(response)
+    if strict:
+        _require_complete(body, "output1")
+        if not body.get("output2"):
+            raise ValueError("KIS 잔고 요약 누락")
     return {"holdings": body.get("output1", []), "summary": (body.get("output2") or [{}])[0]}
 
 
@@ -340,7 +352,7 @@ async def order_cash(
     return _ensure_ok(response).get("output", {})
 
 
-async def get_cancelable_orders(client: AsyncKISClient) -> List[Dict[str, Any]]:
+async def get_cancelable_orders(client: AsyncKISClient, *, strict: bool = False) -> List[Dict[str, Any]]:
     """정정취소가능주문조회. 긴급정지(전량취소) 시 취소 대상 목록을 얻는 데 사용."""
     response = await client.request(
         method="GET",
@@ -355,7 +367,10 @@ async def get_cancelable_orders(client: AsyncKISClient) -> List[Dict[str, Any]]:
             "CTX_AREA_NK100": "",
         },
     )
-    return _ensure_ok(response).get("output", [])
+    body = _ensure_ok(response)
+    if strict:
+        _require_complete(body, "output")
+    return body.get("output", [])
 
 
 async def cancel_order(
@@ -417,7 +432,7 @@ async def get_daily_ccld(
     client: AsyncKISClient,
     start_date: str,
     end_date: str,
-    symbol: str = "",
+    symbol: str = "", *, strict: bool = False,
 ) -> List[Dict[str, Any]]:
     """일별주문체결조회 (3개월 이내). 재기동 시 order_intents 대조(reconciliation)에 사용.
 
@@ -444,7 +459,10 @@ async def get_daily_ccld(
             "CTX_AREA_NK100": "",
         },
     )
-    return _ensure_ok(response).get("output1", [])
+    body = _ensure_ok(response)
+    if strict:
+        _require_complete(body, "output1")
+    return body.get("output1", [])
 
 
 async def get_period_rights(

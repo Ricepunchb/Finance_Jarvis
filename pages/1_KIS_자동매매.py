@@ -732,8 +732,8 @@ with tab_ai:
                 pc1, pc2, _ = st.columns([1, 1, 4])
                 if event_id is not None:
                     if pc1.button("전체 승인", key=f"approve_event_{event_id}"):
-                        api_post(f"/portfolio/rebalance-events/{event_id}/decide", {"approve": True})
-                        st.rerun()
+                        if api_post(f"/portfolio/rebalance-events/{event_id}/decide", {"approve": True}):
+                            st.rerun()
                     if pc2.button("전체 거부", key=f"reject_event_{event_id}"):
                         api_post(f"/portfolio/rebalance-events/{event_id}/decide", {"approve": False})
                         st.rerun()
@@ -947,6 +947,40 @@ with tab_ai:
 # 매매 로그
 # =========================================================================
 with tab_log:
+    with st.expander("국장 매도·재진입 섀도 비교"):
+        st.caption(
+            "실제 주문은 그대로 유지합니다. 차이는 가상으로 미룬 체결 수량 기준이며 양수면 기다리는 쪽이 유리합니다. "
+            "1·3·5거래일은 일봉 캐시 기준입니다. 미체결, 미도래, 시세 누락은 비워 둡니다."
+        )
+        if st.checkbox("최근 비교 내역 불러오기", key="kr_sell_shadow_report"):
+            comparisons = api_get("/decisions/kr-sell-shadow", limit=100)
+            rules = {
+                "WAIT_SELL": "매도 재확인", "HALF_SELL": "절반 매도", "WAIT_BUY": "재매수 보류",
+                "STRONG_SELL": "강한 매도 유지", "CONFIRMED_SELL": "연속 매도 유지",
+                "DEFER_EXIT": "편출 유예", "IMMEDIATE": "편출 유지",
+            }
+            if comparisons:
+                st.dataframe(pd.DataFrame([{
+                    "시각": fmt_kst(r["ts"]), "종목": label(r["symbol"]),
+                    "비교안": rules.get(r["rule"], r["rule"]), "분류": r.get("exit_type"),
+                    "상태": r["status"], "실주문": r["ordered"], "체결": r["filled"], "가상 주문": r["qty"],
+                    "다음 사이클(원)": r.get("next_cycle"), "유예 기한": r.get("due"),
+                    "1일(원)": r.get("d1"), "3일(원)": r.get("d3"), "5일(원)": r.get("d5"),
+                    "5일 최대 불리한 차이(원)": r.get("worst_5d"),
+                    "유예 만기 수수료 반영(원)": r.get("due_after_fee"),
+                    "교체 후보(원)": r.get("replacement_delta"), "재매수 비용(원)": r.get("round_trip"),
+                    **{f"스윙 {name} {days}일(원)": r.get(f"{key}_d{days}")
+                       for days in (1, 3, 5) for name, key in (("전량 보류", "wait"), ("절반 매도", "half"))},
+                } for r in comparisons]), hide_index=True, width="stretch")
+                st.caption(
+                    "스윙 두 대안은 각 주문을 기준으로 따로 계산합니다. 유예 만기 수수료 반영액과 재매수 비용 외에는 비용 전입니다. "
+                    "교체 후보는 하나일 때만 같은 금액을 당일 종가에 투자한 가정입니다. "
+                    "재매수 비용은 이전 손실 매도가 대비 가격 차이와 백테스트 기본 왕복 수수료 추정치입니다. 거래세는 제외합니다."
+                )
+            elif comparisons is None:
+                st.warning("섀도 기록을 조회하지 못했습니다.")
+            else:
+                st.caption("아직 비교할 주문이 없습니다.")
     limit = st.slider("표시 개수", 10, 200, 50, step=10)
     decisions = api_get("/decisions/recent", limit=limit)
 
@@ -971,6 +1005,7 @@ with tab_log:
                 "TRAILING_TAKE_PROFIT": "트레일링익절",
                 "TRAILING_BREAKEVEN_EXIT": "트레일링본전보호",
                 "swing_signal": "스윙시그널",
+                "excluded_liquidation": "목표 0% 편출",
                 "band_ceiling_forced_trim": "밴드상한 강제축소",
             }.get(reason, reason)
             sentiment = parse_sentiment(d.get("sentiment_signal"))

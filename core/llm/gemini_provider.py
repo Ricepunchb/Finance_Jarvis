@@ -8,7 +8,7 @@
 import asyncio
 import logging
 import time
-from typing import Any, Dict, List, Optional, Type, TypeVar
+from typing import Any, Dict, List, Literal, Optional, Type, TypeVar
 
 from google import genai
 from google.genai import errors as genai_errors
@@ -53,6 +53,10 @@ class _AddItem(BaseModel):
 class _RemoveItem(BaseModel):
     symbol: str = Field(description="제외할 기존 보유 종목코드")
     rationale: str = Field(description="한국어 1문장 제외 근거")
+    exit_type: Literal["THESIS_BREAK", "RISK", "ROTATION", "CAPACITY", "UNKNOWN"] = Field(
+        default="UNKNOWN",
+        description="투자 근거 훼손 THESIS_BREAK, 위험 축소 RISK, 후보 교체 ROTATION, 종목 수 조정 CAPACITY. 불명확하면 UNKNOWN",
+    )
 
 
 class _PortfolioChangeSchema(BaseModel):
@@ -527,6 +531,7 @@ class GeminiProvider(LLMProvider):
             "손절 및 ATR 트레일링 익절)은 하위 퀀트 트레이딩 엔진이 보수적으로 엄격히 통제한다. 따라서 너는 단기 노이즈에 "
             "위축되어 현금만 쌓아두지 말고, 현재 국면과 인텔리전스 다이제스트에 부합하는 수혜 후보 종목들에 목표 비중(Target Weight)을 전략적으로 배분하라.",
             "4. [기존 보유 종목 평가 및 제외(removes) 신중 원칙 - 손실 확정 및 배당 가치 종합 고려]:",
+            "   - 각 제외 사유를 exit_type으로 분류하라. 위험과 단순 교체가 겹치면 위험을 우선하라.",
             "   - 보유 종목을 제외(removes)하거나 비중을 축소할 때는 각 종목의 '평단가'와 '내 평단가 대비 ROI'를 반드시 대조하라.",
             "   - 평단가 대비 손실이 경미하거나(-5% 이내) 횡보 중인 종목을 단순한 단기 보조지표(RSI/MACD 데드크로스) 일시 둔화만으로 섣불리 손절·교체 매매하지 마라.",
             "   - 특히 고배당 인프라(맥쿼리인프라 등), 배당금융, 필수 소비/방어 자산은 배당 수익률과 현금흐름 방어력이 있으므로, 펀더멘털의 치명적 훼손이나 거시 국면의 명백한 역풍이 아니라면 잦은 손절을 지양하고 비중을 유지하라.",
@@ -677,7 +682,7 @@ class GeminiProvider(LLMProvider):
                 if a.symbol.strip().upper() in {s.strip().upper() for s in candidate_symbols}
             ]
             removes = [
-                {"symbol": r.symbol.strip().upper(), "rationale": r.rationale}
+                {"symbol": r.symbol.strip().upper(), "rationale": r.rationale, "exit_type": r.exit_type}
                 for r in parsed.removes
                 if r.symbol.strip().upper() in {s.strip().upper() for s in current_weights}
             ]

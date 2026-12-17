@@ -117,6 +117,10 @@ CREATE TABLE IF NOT EXISTS decision_log (
     context_json TEXT               -- 원시 입력 스냅샷(JSON, 재현/디버깅용) - 사후 복구 불가하므로 항상 채울 것
 );
 
+CREATE INDEX IF NOT EXISTS idx_decision_symbol_cycle ON decision_log(symbol, cycle_id);
+CREATE INDEX IF NOT EXISTS idx_intents_symbol_time ON order_intents(symbol, created_at);
+CREATE INDEX IF NOT EXISTS idx_fills_intent ON fills(intent_id);
+
 -- 30분봉 캐시(국내는 1분봉을 리샘플링, 해외는 KIS가 30분봉을 직접 반환) — 매 사이클
 -- KIS를 다시 때리지 않도록 재사용한다.
 CREATE TABLE IF NOT EXISTS intraday_bars (
@@ -496,7 +500,8 @@ async def get_state(conn: aiosqlite.Connection, key: str) -> Optional[str]:
 # --- portfolio_symbols ---
 
 async def add_portfolio_symbol(
-    conn: aiosqlite.Connection, symbol: str, market: str = "domestic", exchange: Optional[str] = None
+    conn: aiosqlite.Connection, symbol: str, market: str = "domestic", exchange: Optional[str] = None,
+    *, commit: bool = True,
 ) -> None:
     now = time.time()
     clean_sym = symbol.strip().upper() if str(market or "").lower() == "overseas" else symbol.strip()
@@ -519,7 +524,8 @@ async def add_portfolio_symbol(
             """,
             (clean_sym, clean_sym, now, now),
         )
-    await conn.commit()
+    if commit:
+        await conn.commit()
 
 
 async def start_symbol_winddown(conn: aiosqlite.Connection, symbol: str) -> bool:
@@ -544,19 +550,34 @@ async def mark_winddown_sell_started(conn: aiosqlite.Connection, symbol: str) ->
     await conn.commit()
 
 
-async def finish_symbol_removal(conn: aiosqlite.Connection, symbol: str) -> None:
+async def finish_symbol_removal(
+    conn: aiosqlite.Connection, symbol: str, *, zero_since: Optional[float] = None,
+) -> bool:
     """포트폴리오에서 완전히 제거: 비활성화 + 목표비중 삭제. 이력(target_weights/decision_log)은 보존."""
+    if zero_since is not None:
+        # 잔고 조회 이후 새 승인·주문·체결이 있었다면 다음 사이클의 잔고로 다시 판단한다.
+        cur = await conn.execute(
+            "DELETE FROM active_target_weights WHERE symbol=? AND weight=0 AND approved_at<=? "
+            "AND NOT EXISTS (SELECT 1 FROM order_intents WHERE symbol=? AND market='domestic' "
+            "AND (status IN ('PENDING','SUBMITTED','PARTIALLY_FILLED','UNKNOWN') OR updated_at>=?))",
+            (symbol, zero_since, symbol, zero_since),
+        )
+        if not cur.rowcount:
+            await conn.commit()
+            return False
+    else:
+        await conn.execute("DELETE FROM active_target_weights WHERE symbol = ?", (symbol,))
     await conn.execute(
         "UPDATE portfolio_symbols SET enabled = 0, disabled_at = ?, winding_down_at = NULL, "
         "winddown_sell_started_at = NULL WHERE symbol = ?", (time.time(), symbol),
     )
-    await conn.execute("DELETE FROM active_target_weights WHERE symbol = ?", (symbol,))
     # 포트폴리오 자동 등록으로 추가된 뉴스 모니터링 항목도 함께 정리 (수동 추가 항목은 유지)
     await conn.execute(
         "DELETE FROM us_news_watchlist WHERE symbol = ? AND source = 'portfolio'",
         (symbol.strip().upper(),),
     )
     await conn.commit()
+    return True
 
 
 async def list_recently_removed_symbols(conn: aiosqlite.Connection, within_days: int) -> List[str]:
@@ -825,24 +846,32 @@ async def get_pending_weight_proposals(conn: aiosqlite.Connection) -> List[Dict[
 
 
 async def decide_target_weight(conn: aiosqlite.Connection, proposal_id: int, approve: bool) -> None:
-    now = time.time()
-    await conn.execute(
-        "UPDATE target_weights SET status = ?, decided_at = ? WHERE id = ?",
-        ("APPROVED" if approve else "REJECTED", now, proposal_id),
+    cur = await conn.execute(
+        "UPDATE target_weights SET status = ?, decided_at = ? WHERE id = ? "
+        "AND status = 'PROPOSED' AND rebalance_event_id IS NULL",
+        ("APPROVED" if approve else "REJECTED", time.time(), proposal_id),
     )
-    if approve:
-        cur = await conn.execute(
-            "SELECT symbol, weight FROM target_weights WHERE id = ?", (proposal_id,)
-        )
-        row = await cur.fetchone()
-        await conn.execute(
-            "INSERT INTO active_target_weights(symbol, weight, approved_at, source_proposal_id) "
-            "VALUES (?, ?, ?, ?) "
-            "ON CONFLICT(symbol) DO UPDATE SET weight=excluded.weight, "
-            "approved_at=excluded.approved_at, source_proposal_id=excluded.source_proposal_id",
-            (row["symbol"], row["weight"], now, proposal_id),
-        )
-    await conn.commit()
+    if cur.rowcount != 1:
+        await conn.rollback()
+        raise ValueError("대기 중인 단독 제안만 처리할 수 있습니다. AI 제안은 이벤트 전체를 승인하세요.")
+    try:
+        if approve:
+            await _activate_weights(conn, "id", proposal_id)
+        await conn.commit()
+    except BaseException:
+        await conn.rollback()
+        raise
+
+
+async def _activate_weights(conn, column: str, value: int) -> None:
+    assert column in ("id", "rebalance_event_id")
+    await conn.execute(
+        "INSERT INTO active_target_weights(symbol, weight, approved_at, source_proposal_id) "
+        f"SELECT symbol, weight, decided_at, id FROM target_weights WHERE {column}=? AND status='APPROVED' "
+        "ON CONFLICT(symbol) DO UPDATE SET weight=excluded.weight, "
+        "approved_at=excluded.approved_at, source_proposal_id=excluded.source_proposal_id",
+        (value,),
+    )
 
 
 # --- rebalance_events (AI 포트폴리오 에이전트 감사로그) ---
@@ -897,46 +926,78 @@ async def list_rebalance_events(conn: aiosqlite.Connection, limit: int = 50) -> 
     return [dict(row) for row in rows]
 
 
-async def apply_rebalance_event(
-    conn: aiosqlite.Connection, event_id: int, approve: bool, decided_by: str
-) -> None:
-    """이벤트에 묶인 모든 target_weights 행을 한 트랜잭션 개념으로 일괄 승인/거부한다.
+class RebalanceConflict(ValueError):
+    """제안 이후 포트폴리오 또는 주문 상태가 변경되어 재평가가 필요하다."""
 
-    승인 시에만 symbols_added를 portfolio_symbols(+thesis)에 반영한다 - 사람이 거부하면
-    아무것도 실제 포트폴리오에 닿지 않는다. symbols_removed는 별도 처리가 필요 없다 —
-    "제외"는 항상 target_weight=0 제안으로 표현되고(core/portfolio_agent.py), 그 비중이
-    decide_target_weight를 통해 active_target_weights에 그대로 반영되면 기존
-    signal_engine의 ceiling 로직이 초과분을 밴드 경계까지 강제 축소한다. portfolio_symbols
-    자체를 여기서 비활성화하지 않는 이유: 해외종목의 market/exchange 메타데이터가
-    get_portfolio_symbol_info()에서 사라지면 엔진이 국내로 잘못 취급할 위험이 있다 —
-    잔여 포지션이 있는 한 계속 정확한 메타데이터로 관리되어야 한다.
-    """
+
+async def apply_rebalance_event(
+    conn: aiosqlite.Connection, event_id: int, approve: bool, decided_by: str, *, client=None,
+) -> None:
+    """개별 요청 전용 연결에서 검증 후 종목·논거·비중·이벤트를 한 번에 확정한다."""
+    from core import rebalance_check
+
     event = await get_rebalance_event(conn, event_id)
     if event is None:
         raise ValueError(f"rebalance_event {event_id}를 찾을 수 없음")
+    if event["status"] != "PROPOSED":
+        raise RebalanceConflict("이미 처리되었거나 승인할 수 없는 제안입니다.")
 
-    cur = await conn.execute(
-        "SELECT id FROM target_weights WHERE rebalance_event_id = ? AND status = 'PROPOSED'", (event_id,)
-    )
-    weight_ids = [row["id"] for row in await cur.fetchall()]
+    # 네트워크 조회 중에는 DB 쓰기 잠금을 잡지 않는다.
+    checked_at = time.time()
+    conflict = None
+    exits = set()
+    if approve and settings.BROKER.lower() != "meritz":
+        cur = await conn.execute(
+            "SELECT symbol FROM target_weights WHERE rebalance_event_id=? AND weight<=0", (event_id,)
+        )
+        exits = {row["symbol"] for row in await cur.fetchall()}
+        if exits:
+            conflict = await rebalance_check.check_broker(conn, event, exits, client)
 
-    if approve and event["symbols_added"]:
-        for add in json.loads(event["symbols_added"]):
-            await add_portfolio_symbol(conn, add["symbol"], market="domestic")
-            await upsert_symbol_thesis(
-                conn, add["symbol"], added_reason=add.get("rationale", ""), added_by="llm",
-                source_event_id=event_id,
-            )
+    await conn.execute("BEGIN IMMEDIATE")
+    try:
+        current = await get_rebalance_event(conn, event_id)
+        if current != event:
+            raise RebalanceConflict("검증 중 제안이 변경되었습니다.")
+        cur = await conn.execute(
+            "SELECT symbol,weight,status FROM target_weights WHERE rebalance_event_id=?", (event_id,)
+        )
+        rows = await cur.fetchall()
+        if approve:
+            proposed = json.loads(event["proposed_snapshot_json"] or "{}").get("weights")
+            if (not rows or any(r["status"] != "PROPOSED" for r in rows)
+                    or proposed != {r["symbol"]: r["weight"] for r in rows}):
+                conflict = "승인 대상 비중이 원래 제안과 다릅니다."
+            elif not conflict and exits:
+                conflict = await rebalance_check.check_local(conn, event, exits, checked_at)
 
-    for wid in weight_ids:
-        await decide_target_weight(conn, wid, approve)
-
-    now = time.time()
-    await conn.execute(
-        "UPDATE rebalance_events SET status = ?, decided_at = ?, decided_by = ? WHERE id = ?",
-        ("APPROVED" if approve else "REJECTED", now, decided_by, event_id),
-    )
-    await conn.commit()
+        applied = approve and not conflict
+        now = time.time()
+        if applied:
+            for add in json.loads(event["symbols_added"] or "[]"):
+                await add_portfolio_symbol(conn, add["symbol"], market="domestic", commit=False)
+                await upsert_symbol_thesis(
+                    conn, add["symbol"], added_reason=add.get("rationale", ""), added_by="llm",
+                    source_event_id=event_id, commit=False,
+                )
+        await conn.execute(
+            "UPDATE target_weights SET status=?, decided_at=? "
+            "WHERE rebalance_event_id=? AND status='PROPOSED'",
+            ("APPROVED" if applied else "REJECTED", now, event_id),
+        )
+        if applied:
+            await _activate_weights(conn, "rebalance_event_id", event_id)
+        status = "BLOCKED" if conflict else ("APPROVED" if applied else "REJECTED")
+        await conn.execute(
+            "UPDATE rebalance_events SET status=?, decided_at=?, decided_by=?, error=? WHERE id=?",
+            (status, now, decided_by, conflict, event_id),
+        )
+        await conn.commit()
+    except BaseException:
+        await conn.rollback()
+        raise
+    if conflict:
+        raise RebalanceConflict(conflict)
 
     if approve:
         try:
@@ -1067,7 +1128,7 @@ async def get_theme_memberships(conn: aiosqlite.Connection) -> List[Dict[str, An
 
 async def upsert_symbol_thesis(
     conn: aiosqlite.Connection, symbol: str, added_reason: str, added_by: str,
-    thesis_json: Optional[str] = None, source_event_id: Optional[int] = None,
+    thesis_json: Optional[str] = None, source_event_id: Optional[int] = None, *, commit: bool = True,
 ) -> None:
     now = time.time()
     await conn.execute(
@@ -1077,7 +1138,8 @@ async def upsert_symbol_thesis(
         "thesis_json=excluded.thesis_json, source_event_id=excluded.source_event_id, updated_at=excluded.updated_at",
         (symbol, added_reason, added_by, thesis_json, source_event_id, now, now),
     )
-    await conn.commit()
+    if commit:
+        await conn.commit()
 
 
 async def get_symbol_thesis(conn: aiosqlite.Connection, symbol: str) -> Optional[Dict[str, Any]]:
@@ -1201,6 +1263,10 @@ def make_client_match_key(symbol: str, side: str, qty: float, price: Optional[fl
     return f"{symbol}:{side}:{qty}:{price_part}"
 
 
+class StaleTargetError(ValueError):
+    """사이클 도중 비중이 변경된 주문."""
+
+
 async def create_order_intent(
     conn: aiosqlite.Connection,
     cycle_id: int,
@@ -1214,6 +1280,7 @@ async def create_order_intent(
     *,
     arrival_price: Optional[float] = None,
     execution_style: Optional[str] = None,
+    expected_target: Optional[float] = None,
 ) -> str:
     """주문 요청을 KIS에 보내기 *전에* 반드시 호출해 커밋까지 완료해야 한다.
 
@@ -1224,15 +1291,19 @@ async def create_order_intent(
     intent_id = str(uuid.uuid4())
     now = time.time()
     client_match_key = make_client_match_key(symbol, side, qty, price)
-    await conn.execute(
+    cur = await conn.execute(
         "INSERT INTO order_intents(intent_id, cycle_id, symbol, market, side, qty, order_type, "
         "price, status, kis_order_no, client_match_key, reason, arrival_price, execution_style, "
         "revise_count, created_at, updated_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', NULL, ?, ?, ?, ?, 0, ?, ?)",
+        "SELECT ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', NULL, ?, ?, ?, ?, 0, ?, ? "
+        "WHERE ? IS NULL OR COALESCE((SELECT weight FROM active_target_weights WHERE symbol=?), 0)=?",
         (intent_id, cycle_id, symbol, market, side, qty, order_type, price,
-         client_match_key, reason, arrival_price, execution_style, now, now),
+         client_match_key, reason, arrival_price, execution_style, now, now,
+         expected_target, symbol, expected_target),
     )
     await conn.commit()
+    if not cur.rowcount:
+        raise StaleTargetError(f"{symbol} 목표 비중 변경으로 주문 보류")
     return intent_id
 
 
@@ -1258,16 +1329,28 @@ async def record_rest_fill(conn: aiosqlite.Connection, intent_id: str, total_qty
     이미 기록된 수량(WS 포함)을 넘는 증분만 넣어 중복 기록을 피하며, 새로 기록된 증분 수량을 반환한다."""
     if total_qty <= 0 or price <= 0:
         return 0.0
-    cur = await conn.execute("SELECT COALESCE(SUM(qty), 0) AS q FROM fills WHERE intent_id = ?", (intent_id,))
-    recorded = float((await cur.fetchone())["q"])
+    cur = await conn.execute(
+        "SELECT COALESCE(SUM(qty), 0) AS q, COALESCE(SUM(qty*price), 0) AS amount "
+        "FROM fills WHERE intent_id = ?", (intent_id,),
+    )
+    prior = await cur.fetchone()
+    recorded = float(prior["q"])
     if total_qty <= recorded:
         return 0.0
     delta_qty = total_qty - recorded
-    await conn.execute(
-        "INSERT INTO fills(intent_id, qty, price, filled_at, source) VALUES (?, ?, ?, ?, 'REST_POLL')",
-        (intent_id, delta_qty, price, time.time()),
+    # 누적 평단을 증분 체결가로 그대로 쓰면 앞선 부분 체결이 이중 가중된다.
+    delta_price = (total_qty * price - float(prior["amount"])) / delta_qty
+    if delta_price <= 0:
+        raise ValueError("누적 체결금액이 기존 기록과 맞지 않습니다.")
+    cur = await conn.execute(
+        "INSERT INTO fills(intent_id, qty, price, filled_at, source) "
+        "SELECT ?, ?, ?, ?, 'REST_POLL' WHERE "
+        "(SELECT COALESCE(SUM(qty), 0) FROM fills WHERE intent_id=?)=?",
+        (intent_id, delta_qty, delta_price, time.time(), intent_id, recorded),
     )
     await conn.commit()
+    if not cur.rowcount:
+        return await record_rest_fill(conn, intent_id, total_qty, price)
     return delta_qty
 
 
@@ -1286,10 +1369,10 @@ async def update_order_intent(
 
 
 async def get_unresolved_intents(conn: aiosqlite.Connection, min_age_sec: float = 0.0) -> List[Dict[str, Any]]:
-    """reconciliation 대상: 아직 최종 상태가 아닌 intent들. min_age_sec>0이면 방금 낸 주문
+    """reconciliation 대상: 아직 최종 상태가 아닌 intent들(국장 부분체결 포함). min_age_sec>0이면 방금 낸 주문
     (브로커 체결내역에 아직 안 잡혔을 수 있음)은 제외한다 — 사이클 중 주기 대조용."""
     cur = await conn.execute(
-        "SELECT * FROM order_intents WHERE status IN ('PENDING', 'SUBMITTED') AND created_at <= ?",
+        "SELECT * FROM order_intents WHERE (status IN ('PENDING', 'SUBMITTED') OR (market='domestic' AND status='PARTIALLY_FILLED')) AND created_at <= ?",
         (time.time() - min_age_sec,),
     )
     rows = await cur.fetchall()
