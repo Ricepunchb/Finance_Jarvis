@@ -123,3 +123,71 @@ def test_reconciliation_resolves_shadow_intents():
 
         await conn.close()
     asyncio.run(run())
+
+
+def test_reconciliation_24h_unfilled_buy_does_not_create_phantom_fill_when_position_matches_existing_fills():
+    """기존 보유분(12주)과 기록된 체결(12주)이 이미 일치하면 24시간 지난 미체결 매수는 CANCELLED 처리되어야 한다."""
+    import time as _time
+
+    async def run():
+        conn = await aiosqlite.connect(":memory:")
+        conn.row_factory = aiosqlite.Row
+        await conn.executescript(db.SCHEMA)
+        await db._migrate_add_missing_columns(conn)
+
+        # 이미 12주 체결 기록 + 실잔고 12주 일치 상태
+        id_prev = await db.create_order_intent(conn, 1, "OZEM", "buy", 12.0, "limit", 31.35, "swing_signal", market="overseas")
+        await db.update_order_intent(conn, id_prev, status="FILLED", kis_order_no="1769504")
+        await db.record_rest_fill(conn, id_prev, 12.0, 31.35)
+        await db.sync_positions_from_balance(conn, {"OZEM": (12.0, 31.35, "USD")}, overseas=True)
+
+        # 25시간 전 미체결 만료된 1주 매수 주문 (브로커 get_ccnl에 없음)
+        id_stale = await db.create_order_intent(conn, 2, "OZEM", "buy", 1.0, "limit", 31.38, "swing_signal", market="overseas")
+        await db.update_order_intent(conn, id_stale, status="SUBMITTED", kis_order_no="1776195")
+        await conn.execute("UPDATE order_intents SET created_at = ? WHERE intent_id = ?", (_time.time() - 90000, id_stale))
+        await conn.commit()
+
+        with patch.object(settings, "BROKER", "meritz"), \
+             patch.object(settings, "SHADOW_MODE", False), \
+             patch.object(reconciliation.meritz_overseas, "get_ccnl", AsyncMock(return_value=[])):
+            await reconciliation.reconcile_unresolved_intents(AsyncMock(), conn, min_age_sec=0)
+
+        row = await (await conn.execute("SELECT status FROM order_intents WHERE intent_id = ?", (id_stale,))).fetchone()
+        assert row["status"] == "CANCELLED"
+        fills = await (await conn.execute("SELECT * FROM fills WHERE intent_id = ?", (id_stale,))).fetchall()
+        assert len(fills) == 0
+        await conn.close()
+
+    asyncio.run(run())
+
+
+def test_daily_prices_overseas_falls_back_to_correct_exchange_and_updates_db():
+    """잘못된 거래소(NASD)로 저장된 해외 ETF(NVDY)가 AMEX 폴백 조회에 성공하면 DB 거래소도 자동 교정된다."""
+    from core import daily_prices
+
+    async def run():
+        conn = await aiosqlite.connect(":memory:")
+        conn.row_factory = aiosqlite.Row
+        await conn.executescript(db.SCHEMA)
+        await db._migrate_add_missing_columns(conn)
+        await db.add_portfolio_symbol(conn, "NVDY", market="overseas", exchange="NASD")
+
+        async def fake_chart(_client, exch, _sym, base_date=""):
+            if exch == "AMEX" and not base_date:
+                return [{"date": "20261216", "oprc": "8.4", "hprc": "8.5", "lprc": "8.3", "prpr": "8.45", "acml_vol": "1000"}]
+            return []
+
+        with patch.object(settings, "DOMESTIC_ONLY", False), \
+             patch.object(daily_prices.meritz_overseas, "get_daily_chart", AsyncMock(side_effect=fake_chart)):
+            st = await daily_prices.ensure_daily_bars(
+                conn, AsyncMock(), {"NVDY": {"market": "overseas", "exchange": "NASD"}}, "2026-12-01", force=True
+            )
+            assert st["NVDY"] == "fetched"
+
+        row = await (await conn.execute("SELECT exchange FROM portfolio_symbols WHERE symbol = 'NVDY'")).fetchone()
+        assert row["exchange"] == "AMEX"
+        bars = await db.get_daily_bars(conn, "NVDY", "overseas", "2026-12-01")
+        assert len(bars) == 1 and bars[0]["close"] == 8.45
+        await conn.close()
+
+    asyncio.run(run())

@@ -210,15 +210,31 @@ async def reconcile_unresolved_intents(
                 age_hours = (time.time() - float(intent.get("created_at") or time.time())) / 3600.0
                 if age_hours > 24.0:
                     pos = await db.get_position(conn, intent["symbol"])
-                    if pos and float(pos.get("qty") or 0) >= float(intent["qty"]):
+                    pos_qty = float(pos.get("qty") or 0.0) if pos else 0.0
+                    # 이미 fills에 기록된 순체결수량과 현재 잔고의 차이(delta)로만 미기록 체결을 판정한다.
+                    # 단순 `pos_qty >= intent_qty` 비교는 기존 보유분 때문에 미체결 만료 매수를 유령 체결로 오판한다.
+                    cur_net = await conn.execute(
+                        "SELECT COALESCE(SUM(CASE WHEN oi.side = 'buy' THEN f.qty ELSE -f.qty END), 0.0) AS net_qty "
+                        "FROM fills f JOIN order_intents oi ON oi.intent_id = f.intent_id "
+                        "WHERE oi.symbol = ?",
+                        (intent["symbol"],),
+                    )
+                    recorded_net_qty = float((await cur_net.fetchone())["net_qty"] or 0.0)
+                    intent_qty = float(intent["qty"])
+                    side = str(intent.get("side") or "").lower()
+                    inferred_filled = (
+                        (side == "buy" and (pos_qty - recorded_net_qty) >= intent_qty - 1e-6)
+                        or (side == "sell" and (recorded_net_qty - pos_qty) >= intent_qty - 1e-6)
+                    )
+                    if inferred_filled:
                         logger.info(
                             f"과거 주문(intent={intent['intent_id']}, odno={intent['kis_order_no']})은 당일 내역에 없으나 "
-                            f"계좌 잔고({pos['qty']}주)에 체결 반영되어 있어 FILLED로 확정 처리합니다."
+                            f"계좌 잔고({pos_qty}주)와 기록 순체결({recorded_net_qty}주) 차이로 체결 반영이 확인되어 FILLED 확정합니다."
                         )
                         await db.update_order_intent(conn, intent["intent_id"], status="FILLED")
                         fill_price = float(intent.get("price") or 0.0)
                         delta_qty = await db.record_rest_fill(
-                            conn, intent["intent_id"], float(intent["qty"]), fill_price
+                            conn, intent["intent_id"], intent_qty, fill_price
                         )
                         if delta_qty > 0:
                             try:
@@ -237,7 +253,7 @@ async def reconcile_unresolved_intents(
                     else:
                         logger.warning(
                             f"과거 주문(intent={intent['intent_id']}, odno={intent['kis_order_no']})이 24시간 이상 경과하고 "
-                            f"체결내역 및 잔고에 미반영 상태이므로 CANCELLED로 종결합니다."
+                            f"체결내역 및 잔고 증감(pos={pos_qty}, recorded_net={recorded_net_qty})에 미반영이므로 CANCELLED로 종결합니다."
                         )
                         await db.update_order_intent(conn, intent["intent_id"], status="CANCELLED")
                     continue

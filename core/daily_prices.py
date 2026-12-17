@@ -53,8 +53,13 @@ async def _fetch_domestic(client: AsyncKISClient, symbol: str, since: str) -> Li
     return bars
 
 
-async def _fetch_overseas(client: Any, exchange: str, symbol: str, since: str) -> List[Dict[str, Any]]:
-    """해외 일봉은 base_date(to)를 커서로 과거로 페이징한다."""
+_US_EXCHANGE_FALLBACKS = ("NASD", "NYSE", "AMEX")
+
+
+async def _fetch_overseas(
+    client: Any, exchange: str, symbol: str, since: str
+) -> List[Dict[str, Any]]:
+    """단일 거래소 코드로 해외 일봉을 과거로 페이징 조회한다."""
     bars: List[Dict[str, Any]] = []
     base_date = ""
     for _ in range(OVERSEAS_MAX_PAGES):
@@ -62,13 +67,35 @@ async def _fetch_overseas(client: Any, exchange: str, symbol: str, since: str) -
         df = indicators.chart_rows_to_dataframe_overseas(rows)
         if df.empty:
             break
-        bars.extend({"date": d.strftime("%Y-%m-%d"), "close": float(c)} for d, c in zip(df["date"], df["close"])
-                    if c == c and c > 0)
+        bars.extend(
+            {"date": d.strftime("%Y-%m-%d"), "close": float(c)}
+            for d, c in zip(df["date"], df["close"])
+            if c == c and c > 0
+        )
         oldest = df["date"].min()
         if oldest.strftime("%Y-%m-%d") <= since:
             break
         base_date = (oldest - timedelta(days=1)).strftime("%Y%m%d")
     return bars
+
+
+async def _fetch_overseas_with_fallback(
+    client: Any, exchange: str, symbol: str, since: str
+) -> tuple[List[Dict[str, Any]], str]:
+    """지정 거래소 조회 실패/빈 응답 시 나머지 미국 거래소(NASD/NYSE/AMEX)로 자동 폴백한다."""
+    primary = (exchange or "").strip().upper()
+    candidates = ([primary] if primary else []) + [ex for ex in _US_EXCHANGE_FALLBACKS if ex != primary]
+    last_err: Optional[Exception] = None
+    for ex in candidates:
+        try:
+            bars = await _fetch_overseas(client, ex, symbol, since)
+            if bars:
+                return bars, ex
+        except Exception as exc:
+            last_err = exc
+    if last_err is not None:
+        raise last_err
+    return [], primary
 
 
 async def daily_from_intraday(
@@ -115,9 +142,19 @@ async def ensure_daily_bars(
         if client is not None and not skip_kis:
             try:
                 if market == "overseas":
-                    if not info.get("exchange"):
-                        raise RuntimeError("해외 종목의 거래소 코드 없음")
-                    bars = await _fetch_overseas(client, info["exchange"], symbol, fetch_since)
+                    bars, resolved_ex = await _fetch_overseas_with_fallback(
+                        client, info.get("exchange") or "", symbol, fetch_since
+                    )
+                    if bars and resolved_ex and resolved_ex != (info.get("exchange") or "").upper():
+                        try:
+                            await conn.execute(
+                                "UPDATE portfolio_symbols SET exchange = ? WHERE symbol = ? AND market = 'overseas'",
+                                (resolved_ex, symbol),
+                            )
+                            await conn.commit()
+                            logger.info(f"'{symbol}' 해외 거래소 코드 자동 보정: {info.get('exchange')} -> {resolved_ex}")
+                        except Exception:
+                            logger.debug(f"'{symbol}' 거래소 코드 보정 저장 실패", exc_info=True)
                 else:
                     bars = await _fetch_domestic(client, symbol, fetch_since)
                 state = "fetched"
