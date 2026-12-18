@@ -649,6 +649,17 @@ async def upsert_calendar_events(conn: aiosqlite.Connection, events: List[Dict[s
     now = time.time()
     count = 0
     for ev in events:
+        legacy_key = ev.get("legacy_event_key")
+        if legacy_key and legacy_key != ev["event_key"]:
+            await conn.execute(
+                """
+                UPDATE war_room_calendar_events AS old
+                SET event_key = ?
+                WHERE old.event_key = ? AND old.title = ? AND old.source = 'finnhub'
+                    AND NOT EXISTS (SELECT 1 FROM war_room_calendar_events WHERE event_key = ?)
+                """,
+                (ev["event_key"], legacy_key, ev["title"], ev["event_key"]),
+            )
         await conn.execute(
             """
             INSERT INTO war_room_calendar_events (
@@ -658,6 +669,8 @@ async def upsert_calendar_events(conn: aiosqlite.Connection, events: List[Dict[s
             ON CONFLICT(event_key) DO UPDATE SET
                 event_date=excluded.event_date,
                 event_time_kst=excluded.event_time_kst,
+                category=excluded.category,
+                importance=excluded.importance,
                 consensus_value=CASE WHEN excluded.consensus_value != '' THEN excluded.consensus_value ELSE war_room_calendar_events.consensus_value END,
                 previous_value=CASE WHEN excluded.previous_value != '' THEN excluded.previous_value ELSE war_room_calendar_events.previous_value END,
                 actual_value=CASE WHEN excluded.actual_value != '' THEN excluded.actual_value ELSE war_room_calendar_events.actual_value END,

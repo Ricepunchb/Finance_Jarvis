@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import time
@@ -17,10 +18,13 @@ from zoneinfo import ZoneInfo
 from core.config import settings
 from core.intel import db as intel_db
 from core.war_room import db as wr_db
+from core.war_room.collectors.alt_macro import collect_alt_macro_resilient
 from core.war_room.collectors.calendar_feed import collect_calendar_events
 from core.war_room.collectors.global_events import collect_global_shock_events
 from core.war_room.collectors.kr_macro import collect_dart_corporate_events, collect_kr_macro_resilient
 from core.war_room.collectors.market_macro import collect_us_and_market_resilient
+from core.war_room.collectors.plumbing import collect_plumbing_resilient
+from core.war_room.collectors.positioning import collect_positioning_resilient
 from core.war_room.collectors.youtube_monitor import collect_youtube_whitelist_claims
 from core.war_room.fact_checker import verify_shock_events, verify_youtube_claims
 from core.war_room.models import (
@@ -104,25 +108,57 @@ async def send_war_room_telegram_briefing(briefing: Dict[str, Any]) -> bool:
 
 
 _EARNINGS_CACHE_TTL_SEC = 86400  # 어닝 브레드스·실적 캘린더는 24시간 캐시
+_SLOW_ALT_CACHE_TTL_SEC = 21600  # 주간·월간 대체데이터(CFTC·GSCPI·GPR)는 6시간 캐시
 
 
-async def run_macro_cycle(db_path: Optional[str] = None, *, force_earnings: bool = False) -> Dict[str, Any]:
-    """Tier 0 거시·시장 스트레스 지표 및 이벤트 캘린더를 갱신하고 만기 예측을 채점한다."""
+async def run_macro_cycle(
+    db_path: Optional[str] = None,
+    *,
+    force_earnings: bool = False,
+    force_alt: bool = False,
+) -> Dict[str, Any]:
+    """Tier 0 거시·자금시장(Plumbing)·포지셔닝·한국 특화 지표 및 이벤트 캘린더를 병렬 갱신하고 만기 예측을 채점한다."""
     await wr_db.init_war_room_db(db_path)
 
     now = time.time()
     conn = await intel_db.get_intel_connection(db_path)
     try:
         last_earn = float((await intel_db.get_daemon_state(conn, "war_room_last_earnings_at")) or 0.0)
+        last_slow_alt = float((await intel_db.get_daemon_state(conn, "war_room_last_slow_alt_at")) or 0.0)
     finally:
         await conn.close()
     include_earnings = force_earnings or ((now - last_earn) >= _EARNINGS_CACHE_TTL_SEC)
+    include_slow_alt = force_alt or ((now - last_slow_alt) >= _SLOW_ALT_CACHE_TTL_SEC)
 
-    us_market_pts, us_chains = await collect_us_and_market_resilient(include_earnings=include_earnings)
-    kr_pts, kr_chains = await collect_kr_macro_resilient()
-    all_pts = [p.to_dict() for p in (us_market_pts + kr_pts)]
-    cal_events = await collect_calendar_events(include_earnings=include_earnings)
-    chain_lineage = [c.to_lineage_dict() for c in (us_chains + kr_chains)]
+    tasks: List[Any] = [
+        collect_us_and_market_resilient(include_earnings=include_earnings),
+        collect_kr_macro_resilient(),
+        collect_plumbing_resilient(),
+        collect_positioning_resilient(include_weekly=include_slow_alt),
+        collect_calendar_events(include_earnings=include_earnings),
+    ]
+    if include_slow_alt:
+        tasks.append(collect_alt_macro_resilient())
+
+    results = await asyncio.gather(*tasks, return_exceptions=True)
+
+    us_market_pts, us_chains = (
+        results[0] if isinstance(results[0], tuple) else ([], [])
+    )
+    kr_pts, kr_chains = results[1] if isinstance(results[1], tuple) else ([], [])
+    plumb_pts, plumb_chains = results[2] if isinstance(results[2], tuple) else ([], [])
+    pos_pts, pos_chains = results[3] if isinstance(results[3], tuple) else ([], [])
+    cal_events = results[4] if isinstance(results[4], list) else []
+    alt_pts, alt_chains = (
+        results[5]
+        if (include_slow_alt and len(results) > 5 and isinstance(results[5], tuple))
+        else ([], [])
+    )
+
+    all_pts = [p.to_dict() for p in (us_market_pts + kr_pts + plumb_pts + pos_pts + alt_pts)]
+    chain_lineage = [
+        c.to_lineage_dict() for c in (us_chains + kr_chains + plumb_chains + pos_chains + alt_chains)
+    ]
 
     conn = await intel_db.get_intel_connection(db_path)
     try:
@@ -138,6 +174,8 @@ async def run_macro_cycle(db_path: Optional[str] = None, *, force_earnings: bool
         )
         if include_earnings:
             await intel_db.set_daemon_state(conn, "war_room_last_earnings_at", str(now))
+        if include_slow_alt:
+            await intel_db.set_daemon_state(conn, "war_room_last_slow_alt_at", str(now))
     finally:
         await conn.close()
 
@@ -145,6 +183,7 @@ async def run_macro_cycle(db_path: Optional[str] = None, *, force_earnings: bool
         "metrics_saved": saved_metrics,
         "calendar_saved": saved_cal,
         "earnings_refreshed": include_earnings,
+        "slow_alt_refreshed": include_slow_alt,
         "forecasts_evaluated": evaluated_forecasts,
         "shadows_evaluated": evaluated_shadows,
         "provider_chains": chain_lineage,

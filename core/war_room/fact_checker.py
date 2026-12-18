@@ -53,13 +53,17 @@ def _has_adverse_crisis_signal(title: str, summary: str) -> bool:
 
 # 7대 쇼크 도메인별 교차검증 대상 Tier 0 시장 자산 및 위험(Risk-Off) 방향 (+1: 상승이 위험, -1: 하락이 위험)
 DOMAIN_VERIFY_SERIES: Dict[str, Tuple[Tuple[str, int], ...]] = {
-    "GEOPOLITICS": (("YF_WTI", +1), ("YF_GOLD", +1), ("YF_VIX", +1), ("YF_USDKRW", +1)),
-    "SANCTIONS_TRADE": (("YF_SOX", -1), ("YF_USDKRW", +1), ("YF_DXY", +1), ("YF_COPPER", -1)),
-    "POLITICS_POLICY": (("YF_US10Y", +1), ("YF_DXY", +1), ("YF_VIX", +1), ("YF_USDKRW", +1)),
+    "GEOPOLITICS": (("YF_WTI", +1), ("YF_GOLD", +1), ("YF_VIX", +1), ("YF_USDKRW", +1), ("GPR_DAILY_ACT", +1)),
+    "SANCTIONS_TRADE": (("YF_SOX", -1), ("YF_USDKRW", +1), ("YF_DXY", +1), ("YF_COPPER", -1), ("NYFED_GSCPI", +1)),
+    "POLITICS_POLICY": (("YF_US10Y", +1), ("YF_DXY", +1), ("YF_VIX", +1), ("YF_USDKRW", +1), ("FRED_USEPUINDXD", +1)),
     "CYBER_OUTAGE": (("YF_QQQ", -1), ("YF_VIX", +1), ("YF_SPY", -1)),
     "CORPORATE_SCANDAL": (("YF_SPY", -1), ("YF_KOSPI", -1), ("YF_VIX", +1)),
-    "SYSTEMIC_CREDIT": (("YF_HYG_IEF_RATIO", -1), ("YF_VIX", +1), ("YF_MOVE", +1), ("YF_USDJPY", -1)),
-    "FORCE_MAJEURE": (("YF_WTI", +1), ("YF_SOX", -1), ("YF_COPPER", -1), ("YF_VIX", +1)),
+    "SYSTEMIC_CREDIT": (
+        ("YF_HYG_IEF_RATIO", -1), ("YF_VIX", +1), ("YF_VIX_TERM_RATIO", +1),
+        ("YF_MOVE", +1), ("YF_USDJPY", -1), ("FRED_SOFR_IORB_SPREAD", +1),
+        ("YF_KRE_XLF_RATIO", -1), ("ECOS_KR_PF_CP_SPREAD", +1),
+    ),
+    "FORCE_MAJEURE": (("YF_WTI", +1), ("YF_SOX", -1), ("YF_COPPER", -1), ("YF_VIX", +1), ("NYFED_GSCPI", +1)),
 }
 
 
@@ -161,7 +165,11 @@ def verify_youtube_claims(
     """유튜브 화이트리스트 주장을 하드 데이터와 교차 검증하고 여론 온도계·괴리 판정을 산출한다."""
     m_map = _metrics_lookup(metrics)
     counter_snapshot: Dict[str, Any] = {}
-    for k in ("YF_VIX", "FRED_HY_OAS", "YF_HYG_IEF_RATIO", "FRED_US_CPI_YOY", "FRED_US_ICSA", "YF_USDKRW"):
+    for k in (
+        "YF_VIX", "YF_VIX_TERM_RATIO", "FRED_HY_OAS", "YF_HYG_IEF_RATIO",
+        "FRED_US_CPI_YOY", "FRED_DFII10", "FRED_US_ICSA", "YF_USDKRW",
+        "CNN_FEAR_GREED", "KALSHI_US_RECESSION_PROB", "ECOS_KR_PF_CP_SPREAD",
+    ):
         if k in m_map:
             counter_snapshot[m_map[k]["name"]] = f"{m_map[k]['value']}{m_map[k].get('unit', '')}"
 

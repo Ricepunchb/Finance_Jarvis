@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import calendar
 import logging
+import re
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -18,6 +19,13 @@ import aiohttp
 from core.war_room.api_keys import resolve_war_room_api_key
 
 logger = logging.getLogger(__name__)
+
+_WATCHED_US_RELEASES = (
+    (re.compile(r"\b(?:philadelphia|philly)\s+fed\b.*\b(?:manufacturing|business outlook|business index)\b", re.I), "GROWTH"),
+    (re.compile(r"\bretail sales\b", re.I), "GROWTH"),
+    (re.compile(r"\b(?:ppi|producer pric(?:e|es))\b|\bmichigan\b.*\binflation\b", re.I), "INFLATION"),
+    (re.compile(r"\binitial\b.*\bclaims\b", re.I), "LABOR"),
+)
 
 # 대표 실적 발표일 추적 대상 (미국 빅테크 + 국내 대표 반도체)
 CALENDAR_EARNINGS_TICKERS: Tuple[Tuple[str, str, str], ...] = (
@@ -265,40 +273,56 @@ async def _collect_finnhub_macro_calendar() -> List[Dict[str, Any]]:
         return []
 
     today = date.today()
-    from_d = (today - timedelta(days=3)).isoformat()
+    from_d = (today - timedelta(days=7)).isoformat()
     to_d = (today + timedelta(days=30)).isoformat()
-    url = f"https://finnhub.io/api/v1/calendar/economic?from={from_d}&to={to_d}&token={api_key}"
+    url = f"https://finnhub.io/api/v1/calendar/economic?from={from_d}&to={to_d}"
     events: List[Dict[str, Any]] = []
     try:
         async with aiohttp.ClientSession() as session:
-            async with session.get(url, timeout=aiohttp.ClientTimeout(total=12)) as resp:
+            async with session.get(
+                url, headers={"X-Finnhub-Token": api_key}, timeout=aiohttp.ClientTimeout(total=12),
+            ) as resp:
                 if resp.status != 200:
+                    logger.warning("[war_room] Finnhub 거시 캘린더 HTTP %s", resp.status)
                     return []
                 data = await resp.json(content_type=None)
                 for item in (data.get("economicCalendar") or []):
-                    if str(item.get("impact") or "").lower() != "high":
-                        continue
                     country = str(item.get("country") or "").upper()
                     if country not in ("US", "KR", "JP", "EU", "CN"):
                         continue
                     ev_name = str(item.get("event") or "").strip()
-                    ev_time = str(item.get("time") or "")
-                    ev_date = ev_time[:10] if len(ev_time) >= 10 else today.isoformat()
                     if not ev_name:
                         continue
+                    watched_category = None
+                    if country == "US":
+                        watched_category = next(
+                            (category for pattern, category in _WATCHED_US_RELEASES if pattern.search(ev_name)), None,
+                        )
+                    is_high = str(item.get("impact") or "").lower() == "high"
+                    if not (is_high or watched_category):
+                        continue
+                    ev_time = str(item.get("time") or "")
+                    ev_date = ev_time[:10] if len(ev_time) >= 10 else today.isoformat()
+                    key_prefix = f"finnhub:{country}:{ev_date}:"
+                    legacy_key = key_prefix + ev_name[:30]
+                    is_price_release = "cpi" in ev_name.lower() or "pce" in ev_name.lower()
+                    category = watched_category or ("INFLATION" if is_price_release else "CENTRAL_BANK")
+                    values = {
+                        field: str(item[key]) if item.get(key) is not None else ""
+                        for field, key in (("consensus_value", "estimate"), ("previous_value", "prev"), ("actual_value", "actual"))
+                    }
                     events.append(
                         {
-                            "event_key": f"finnhub:{country}:{ev_date}:{ev_name[:30]}",
+                            "event_key": key_prefix + ev_name if watched_category else legacy_key,
+                            "legacy_event_key": legacy_key,
                             "event_date": ev_date,
                             "event_time_kst": ev_time[11:16] + " UTC" if len(ev_time) >= 16 else "",
                             "region": "US" if country == "US" else "KR" if country == "KR" else "GLOBAL",
-                            "category": "INFLATION" if "cpi" in ev_name.lower() or "pce" in ev_name.lower() else "CENTRAL_BANK",
+                            "category": category,
                             "title": f"[{country}] {ev_name}",
-                            "importance": "HIGH",
-                            "consensus_value": str(item.get("estimate") or ""),
-                            "previous_value": str(item.get("prev") or ""),
-                            "actual_value": str(item.get("actual") or ""),
-                            "scenarios": SCENARIO_TEMPLATES["CPI"],
+                            "importance": "HIGH" if is_high else "MEDIUM",
+                            **values,
+                            "scenarios": SCENARIO_TEMPLATES["CPI"] if watched_category in (None, "INFLATION") else {},
                             "source": "finnhub",
                         }
                     )

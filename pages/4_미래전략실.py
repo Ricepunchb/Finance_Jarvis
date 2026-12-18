@@ -347,16 +347,43 @@ else:
             for b in butterflies[:3]:
                 st.markdown(f"- {b}")
 
-        # 선동 판독기 게이지 바
+        # 선동 판독기 + 2보조 엔진(내부체력 · 포지셔닝) 게이지 바
         crowd_t = float(briefing.get("crowd_hype_temp", 50.0))
         hard_h = float(briefing.get("hard_data_health", 50.0))
-        g1, g2 = st.columns(2)
+        rd = briefing.get("regime_detail") or {}
+        snap = rd.get("metrics_snapshot") or {}
+        internals_v = float(rd.get("internals_score", snap.get("internals_score", 0.0)) or 0.0)
+        pos_v = float(rd.get("positioning_score", snap.get("positioning_score", 0.0)) or 0.0)
+        g1, g2, g3, g4 = st.columns(4)
         with g1:
-            st.caption(f"여론·유튜브 온도계 ({crowd_t:.0f}/100 · 낮을수록 공포)")
+            st.caption(f"여론·유튜브 ({crowd_t:.0f}/100)")
             st.progress(_safe_pct_int(crowd_t, 50))
         with g2:
-            st.caption(f"Tier 0 하드 데이터 건전성 ({hard_h:.0f}/100)")
+            st.caption(f"하드 데이터 ({hard_h:.0f}/100)")
             st.progress(_safe_pct_int(hard_h, 50))
+        with g3:
+            st.caption(f"내부 체력 ({internals_v:+.0f})")
+            st.progress(_safe_pct_int((internals_v + 100.0) / 2.0, 50))
+        with g4:
+            st.caption(f"포지셔닝·심리 ({pos_v:+.0f})")
+            st.progress(_safe_pct_int((pos_v + 100.0) / 2.0, 50))
+
+        sub_buckets = snap.get("sub_buckets") or {}
+        if sub_buckets:
+            with st.expander("4축 직교 서브버킷 점수 분해", expanded=False):
+                rows_sb = []
+                axis_ko = {
+                    "growth": "성장",
+                    "inflation": "물가",
+                    "liquidity": "유동성",
+                    "credit_stress": "신용·자금 스트레스",
+                }
+                for ax_key, bmap in sub_buckets.items():
+                    if isinstance(bmap, dict) and bmap:
+                        detail = " | ".join(f"{bk}: {bv:+.1f}" if ax_key != "credit_stress" else f"{bk}: {bv:.1f}" for bk, bv in bmap.items())
+                        rows_sb.append({"거시 축": axis_ko.get(ax_key, ax_key), "서브버킷 세부 점수": detail})
+                if rows_sb:
+                    st.dataframe(pd.DataFrame(rows_sb), width="stretch", hide_index=True)
 
 # --- 외부 공식 API 연동 상태 & 출처 우선순위 계보 패널 ---
 with st.expander("데이터 수집 소스 · 전문 API 우선순위 / 폴백 계보 (.env 연동 현황)", expanded=False):
@@ -402,11 +429,26 @@ with st.expander("데이터 수집 소스 · 전문 API 우선순위 / 폴백 �
     )
 
 # --- 한·미 거시 & 유동성 신호등 보드 (선행 / 동행 / 후행 3열 분리) ---
-st.subheader("한·미 핵심 거시·유동성 신호등 보드 (선행 / 동행 / 후행 분리)")
+st.subheader("한·미·글로벌 핵심 거시·자금시장·심리 신호등 보드 (선행 / 동행 / 후행 분리)")
 metrics = data["metrics"]
 if not metrics:
     st.caption("수집된 거시 지표가 아직 없습니다.")
 else:
+    fc1, fc2 = st.columns([1.4, 1.0])
+    with fc1:
+        cats_avail = sorted({str(m.get("category") or "").upper() for m in metrics if m.get("category")})
+        sel_cat = st.selectbox("카테고리 필터", ["전체"] + cats_avail, key="wr_metric_cat_filter")
+    with fc2:
+        regs_avail = sorted({str(m.get("region") or "").upper() for m in metrics if m.get("region")})
+        sel_reg = st.selectbox("지역 필터", ["전체"] + regs_avail, key="wr_metric_reg_filter")
+
+    filtered_metrics = [
+        m for m in metrics
+        if (sel_cat == "전체" or str(m.get("category") or "").upper() == sel_cat)
+        and (sel_reg == "전체" or str(m.get("region") or "").upper() == sel_reg)
+    ]
+    st.caption(f"표시 중: {len(filtered_metrics)}개 지표 / 전체 {len(metrics)}개")
+
     sig_icon = {"POSITIVE": "양호", "NEUTRAL": "중립", "WARNING": "주의", "DANGER": "경고"}
     hc1, hc2, hc3 = st.columns(3)
     for col, horizon_code, title in (
@@ -416,7 +458,7 @@ else:
     ):
         with col:
             st.markdown(f"**{title}**")
-            subset = [m for m in metrics if str(m.get("horizon", "")).upper() == horizon_code]
+            subset = [m for m in filtered_metrics if str(m.get("horizon", "")).upper() == horizon_code]
             if not subset:
                 st.caption("항목 없음")
                 continue
@@ -436,7 +478,7 @@ else:
                     for m in subset
                 ]
             )
-            st.dataframe(df_h, width="stretch", hide_index=True, height=300)
+            st.dataframe(df_h, width="stretch", hide_index=True, height=380)
 
 st.divider()
 
@@ -532,12 +574,13 @@ with tab2:
         with c_col2:
             cal_cat = st.selectbox(
                 "카테고리",
-                ["ALL", "CENTRAL_BANK", "INFLATION", "LABOR", "EARNINGS"],
+                ["ALL", "CENTRAL_BANK", "INFLATION", "LABOR", "GROWTH", "EARNINGS"],
                 format_func=lambda x: {
                     "ALL": "전체",
                     "CENTRAL_BANK": "중앙은행 (FOMC/금통위)",
-                    "INFLATION": "물가 (CPI/PCE)",
-                    "LABOR": "고용 (NFP)",
+                    "INFLATION": "물가·기대인플레이션",
+                    "LABOR": "고용",
+                    "GROWTH": "경기·소비",
                     "EARNINGS": "대표 기업 실적",
                 }.get(x, x),
             )
@@ -570,6 +613,13 @@ with tab2:
                         meta_parts.append(f"이전: {ev['previous_value']}")
                     if ev.get("actual_value"):
                         meta_parts.append(f"실제: {ev['actual_value']}")
+                    if ev.get("consensus_value") and ev.get("actual_value"):
+                        try:
+                            surprise = float(ev["actual_value"]) - float(ev["consensus_value"])
+                        except (TypeError, ValueError):
+                            surprise = math.nan
+                        if math.isfinite(surprise):
+                            meta_parts.append(f"예상 대비: {surprise:+.2f}")
                     if meta_parts:
                         st.caption(" | ".join(meta_parts))
                 with top2:

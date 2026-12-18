@@ -198,9 +198,9 @@ def _build_rule_based_briefing_text(
         f"[{DEFCON_LABELS_KO[defcon]}] 현 시황 '{cur_ko}' · 향후 '{pred_ko}'({regime.transition_probability:.0%}) · 여론 판독 '{div_ko}'"
     )
     exec_summary = (
-        f"Tier 0 공식 거시 및 시장 스트레스 지표 종합 결과, 현재 국면은 {cur_ko}입니다 "
+        f"Tier 0 공식 거시·자금시장 지표 종합 결과, 현재 국면은 {cur_ko}입니다 "
         f"(성장 {regime.growth_score:+.0f} / 물가 {regime.inflation_score:+.0f} / 유동성 {regime.liquidity_score:+.0f} / "
-        f"신용 스트레스 {regime.credit_stress_score:.0f}). "
+        f"신용 스트레스 {regime.credit_stress_score:.0f} / 내부체력 {regime.internals_score:+.0f} / 포지셔닝 {regime.positioning_score:+.0f}). "
         f"주요 근거는 {drivers_str}이며, 하드 데이터 건전성은 {regime.hard_data_health:.0f}/100입니다. "
         f"현재 유튜브·여론 온도({crowd_temp:.0f}/100) 대비 데이터 괴리 판정은 '{div_ko}'로 확인되었습니다."
     )
@@ -347,7 +347,8 @@ async def generate_strategic_briefing(
 - 현재 국면: {REGIME_LABELS_KO[regime.current_regime]}
 - 향후 1~2분기 예상 국면: {REGIME_LABELS_KO[regime.predicted_regime]} (확률 {regime.transition_probability:.0%})
 - DEFCON 등급: {DEFCON_LABELS_KO[defcon]}
-- 성장={regime.growth_score:+.1f}, 물가={regime.inflation_score:+.1f}, 유동성={regime.liquidity_score:+.1f}, 신용스트레스={regime.credit_stress_score:.1f}/100
+- 성장={regime.growth_score:+.1f}, 물가={regime.inflation_score:+.1f}, 유동성={regime.liquidity_score:+.1f}, 신용·자금스트레스={regime.credit_stress_score:.1f}/100
+- 보조 엔진: 시장 내부체력(Internals)={regime.internals_score:+.1f}, 포지셔닝·심리={regime.positioning_score:+.1f}
 - 선행={regime.leading_score:+.1f} / 동행={regime.coincident_score:+.1f} / 후행={regime.lagging_score:+.1f}
 - 하드 데이터 건전성={regime.hard_data_health:.1f}/100 vs 여론/유튜브 온도={crowd_temp:.1f}/100 (판정: {VERDICT_LABELS_KO.get(hype_div, hype_div)})
 - 주요 지표: {', '.join(regime.key_drivers)}

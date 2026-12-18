@@ -233,7 +233,13 @@ def test_butterfly_briefing_scorecard_and_strategic_context(tmp_path):
         assert briefing["model_used"] == "rule_based"
         tg_msg = format_war_room_telegram_briefing(briefing)
         assert "미래전략실 전략 브리핑" in tg_msg
-        assert ("모드 1" in tg_msg) or ("Shadow" in tg_msg)
+        expected_label = {
+            "advisory": "모드 1",
+            "shadow": "Shadow",
+            "context": "모드 2 활성",
+            "guarded": "모드 2+3 전면 활성",
+        }
+        assert expected_label[briefing["integration_mode"]] in tg_msg
 
         conn = await intel_db.get_intel_connection(db_file)
         try:

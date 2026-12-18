@@ -42,7 +42,7 @@ WAR_ROOM_API_SPECS: List[Dict[str, str]] = [
         "env_key": "FINNHUB_API_KEY",
         "name": "Finnhub Economic Calendar API",
         "priority": "선택 사항",
-        "coverage": "미국 CPI·고용·FOMC 월가 컨센서스(예상치 vs 실제치) 자동 수집",
+        "coverage": "거시 발표 일정·이전치·예상치·실제치 (Finnhub Economic Calendar 유료 권한 필요)",
         "signup_url": "https://finnhub.io/",
         "fallback": "미설정 시 연간 공식 FOMC/금통위/CPI/고용 일정 + FRED 실제치로 동작",
     },

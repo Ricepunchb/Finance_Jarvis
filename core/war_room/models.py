@@ -55,9 +55,9 @@ class MacroMetricPoint:
     series_id: str
     name: str
     region: str                   # "US" | "KR" | "GLOBAL"
-    category: str                 # "GROWTH" | "INFLATION" | "LIQUIDITY" | "CREDIT" | "LABOR" | "MARKET" | "EARNINGS"
+    category: str                 # "GROWTH" | "INFLATION" | "LIQUIDITY" | "CREDIT" | "PLUMBING" | "LABOR" | "INTERNALS" | "SENTIMENT" | "MARKET" | "EARNINGS"
     horizon: HorizonType          # "LEADING" | "COINCIDENT" | "LAGGING"
-    source: str                   # "yfinance" | "fred_csv" | "fred_api" | "bok_ecos" | "customs" | "dart" | "sec"
+    source: str                   # "yfinance" | "fred_csv" | "fred_api" | "bok_ecos" | "customs" | "fiscal_data" | "cftc" | "kalshi" | "cnn" | "defillama" | "nyfed" | "gpr" | "naver" | "dart" | "sec"
     source_tier: int = 0
     value: float = 0.0
     prev_value: Optional[float] = None
@@ -107,6 +107,8 @@ class RegimeAssessment:
     summary_ko: str = ""
     key_drivers: List[str] = field(default_factory=list)
     metrics_snapshot: Dict[str, Any] = field(default_factory=dict)
+    internals_score: float = 0.0           # -100 ~ +100 (시장 내부 브레드스·크로스에셋 체력)
+    positioning_score: float = 0.0         # -100 ~ +100 (포지셔닝·심리·불확실성, 양수=탐욕/쏠림, 음수=공포/위축)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -124,6 +126,8 @@ class RegimeAssessment:
             "lagging_score": round(self.lagging_score, 1),
             "hard_data_health": round(self.hard_data_health, 1),
             "defcon_base": self.defcon_base,
+            "internals_score": round(self.internals_score, 1),
+            "positioning_score": round(self.positioning_score, 1),
             "summary_ko": self.summary_ko,
             "key_drivers": self.key_drivers,
             "metrics_snapshot": self.metrics_snapshot,

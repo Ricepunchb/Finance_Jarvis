@@ -12,14 +12,17 @@
 """
 from __future__ import annotations
 
+import asyncio
 import logging
+import math
 import re
 import xml.etree.ElementTree as ET
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote
 
 import aiohttp
+import pandas as pd
 
 from core.war_room.api_keys import resolve_war_room_api_key
 from core.war_room.collectors.resilient import (
@@ -84,6 +87,155 @@ BOK_ECOS_CORE_SPECS: List[Dict[str, Any]] = [
         "unit": "pt",
         "transform": "level",
     },
+    # --- 한국 물가 심화 ---
+    {
+        "stat_code": "901Y010",
+        "cycle": "M",
+        "item_code": "DB",
+        "series_id": "ECOS_KR_CORE_CPI_YOY",
+        "name": "한국 근원 물가 (식료품·에너지 제외 YoY)",
+        "category": "INFLATION",
+        "horizon": "LAGGING",
+        "unit": "%",
+        "transform": "yoy",
+    },
+    {
+        "stat_code": "404Y014",
+        "cycle": "M",
+        "item_code": "*AA",
+        "series_id": "ECOS_KR_PPI_YOY",
+        "name": "한국 생산자물가 (PPI YoY)",
+        "category": "INFLATION",
+        "horizon": "LEADING",
+        "unit": "%",
+        "transform": "yoy",
+    },
+    {
+        "stat_code": "401Y015",
+        "cycle": "M",
+        "item_code": "*AA",
+        "item_name2_filter": "원화기준",
+        "series_id": "ECOS_KR_IMPORT_PRICE_YOY",
+        "name": "한국 수입물가지수 (원화기준 YoY)",
+        "category": "INFLATION",
+        "horizon": "LEADING",
+        "unit": "%",
+        "transform": "yoy",
+    },
+    # --- 한국 심리지표·경기선행 ---
+    {
+        "stat_code": "513Y001",
+        "cycle": "M",
+        "item_code": "E2000",
+        "series_id": "ECOS_KR_ESI",
+        "name": "한국 경제심리지수 (ESI 순환변동치)",
+        "category": "GROWTH",
+        "horizon": "LEADING",
+        "unit": "pt",
+        "transform": "level",
+    },
+    {
+        "stat_code": "511Y002",
+        "cycle": "M",
+        "item_code": "FME",
+        "item_code2": "99988",
+        "series_id": "ECOS_KR_CCSI",
+        "name": "한국 소비자심리지수 (CCSI)",
+        "category": "SENTIMENT",
+        "horizon": "LEADING",
+        "unit": "pt",
+        "transform": "level",
+    },
+    {
+        "stat_code": "511Y002",
+        "cycle": "M",
+        "item_code": "FMFA",
+        "item_code2": "99988",
+        "series_id": "ECOS_KR_INFL_EXP_CSI",
+        "name": "한국 기대인플레이션 CSI (1년후)",
+        "category": "INFLATION",
+        "horizon": "LEADING",
+        "unit": "pt",
+        "transform": "level",
+    },
+    {
+        "stat_code": "512Y014",
+        "cycle": "M",
+        "item_code": "C0000",
+        "item_code2": "BA",
+        "series_id": "ECOS_KR_MFG_BSI",
+        "name": "한국 제조업 업황전망 BSI",
+        "category": "GROWTH",
+        "horizon": "LEADING",
+        "unit": "pt",
+        "transform": "level",
+    },
+    # --- 한국 유동성·외환·대외수지·성장 ---
+    {
+        "stat_code": "161Y005",
+        "cycle": "M",
+        "item_code": "BBHS00",
+        "series_id": "ECOS_KR_M2_YOY",
+        "name": "한국 광의통화 M2 (YoY)",
+        "category": "LIQUIDITY",
+        "horizon": "LEADING",
+        "unit": "%",
+        "transform": "yoy",
+    },
+    {
+        "stat_code": "732Y001",
+        "cycle": "M",
+        "item_code": "99",
+        "series_id": "ECOS_KR_FX_RESERVES_YOY",
+        "name": "한국 외환보유액 증감률 (YoY)",
+        "category": "LIQUIDITY",
+        "horizon": "COINCIDENT",
+        "unit": "%",
+        "transform": "yoy",
+    },
+    {
+        "stat_code": "403Y005",
+        "cycle": "M",
+        "item_code": "A",
+        "series_id": "ECOS_KR_TERMS_OF_TRADE_YOY",
+        "name": "한국 순상품교역조건 (수출입채산성 YoY)",
+        "category": "GROWTH",
+        "horizon": "LEADING",
+        "unit": "%",
+        "transform": "yoy",
+    },
+    {
+        "stat_code": "301Y013",
+        "cycle": "M",
+        "item_code": "000000",
+        "series_id": "ECOS_KR_CURRENT_ACCOUNT",
+        "name": "한국 경상수지",
+        "category": "GROWTH",
+        "horizon": "COINCIDENT",
+        "unit": "억$",
+        "transform": "level_div100",
+    },
+    {
+        "stat_code": "200Y108",
+        "cycle": "Q",
+        "item_code": "10601",
+        "series_id": "ECOS_KR_GDP_YOY",
+        "name": "한국 실질 GDP 성장률 (YoY)",
+        "category": "GROWTH",
+        "horizon": "LAGGING",
+        "unit": "%",
+        "transform": "yoy_q",
+    },
+]
+
+# 한국은행 ECOS 일별 시장금리 (신용스프레드·PF 단기자금 경보 산출용, 817Y002)
+BOK_ECOS_DAILY_RATE_SPECS: List[Dict[str, Any]] = [
+    {"stat_code": "817Y002", "cycle": "D", "item_code": "010200000", "series_id": "ECOS_KR_KTB3Y", "name": "한국 국고채 3년 금리", "category": "LIQUIDITY", "horizon": "LEADING", "unit": "%", "transform": "level"},
+    {"stat_code": "817Y002", "cycle": "D", "item_code": "010210000", "series_id": "ECOS_KR_KTB10Y", "name": "한국 국고채 10년 금리", "category": "LIQUIDITY", "horizon": "LEADING", "unit": "%", "transform": "level"},
+    {"stat_code": "817Y002", "cycle": "D", "item_code": "010300000", "series_id": "_ECOS_KR_CORP_AA", "name": "회사채 AA- 3년", "category": "CREDIT", "horizon": "LEADING", "unit": "%", "transform": "raw"},
+    {"stat_code": "817Y002", "cycle": "D", "item_code": "010320000", "series_id": "_ECOS_KR_CORP_BBB", "name": "회사채 BBB- 3년", "category": "CREDIT", "horizon": "LEADING", "unit": "%", "transform": "raw"},
+    {"stat_code": "817Y002", "cycle": "D", "item_code": "010502000", "series_id": "_ECOS_KR_CD91", "name": "CD 91일 금리", "category": "PLUMBING", "horizon": "LEADING", "unit": "%", "transform": "raw"},
+    {"stat_code": "817Y002", "cycle": "D", "item_code": "010503000", "series_id": "_ECOS_KR_CP91", "name": "CP 91일 금리", "category": "PLUMBING", "horizon": "LEADING", "unit": "%", "transform": "raw"},
 ]
 
 # 한국은행 ECOS 월간 수출금액 (관세청 10일 잠정치 실패 시 2순위 공식 백업)
@@ -323,24 +475,143 @@ def _validate_ecos_payload(data: Any) -> None:
             raise TransientAPIError(f"ECOS 일시 오류 ({code}: {msg})")
 
 
+def _ecos_signal_for(series_id: str, val: float) -> str:
+    if series_id == "ECOS_KR_CLI":
+        return "POSITIVE" if val >= 100.5 else "WARNING" if val < 99.5 else "NEUTRAL"
+    if series_id == "ECOS_KR_EXPORT_YOY":
+        return "POSITIVE" if val >= 5.0 else "DANGER" if val <= -8.0 else "WARNING" if val < 0 else "NEUTRAL"
+    if series_id in ("ECOS_KR_CPI_YOY", "ECOS_KR_CORE_CPI_YOY"):
+        return "DANGER" if val >= 3.5 else "WARNING" if val >= 2.8 else "POSITIVE" if val <= 2.2 else "NEUTRAL"
+    if series_id in ("ECOS_KR_PPI_YOY", "ECOS_KR_IMPORT_PRICE_YOY"):
+        return "DANGER" if val >= 5.5 else "WARNING" if val >= 3.0 else "POSITIVE" if val <= 1.5 else "NEUTRAL"
+    if series_id == "ECOS_KR_UNRATE":
+        return "WARNING" if val >= 3.5 else "POSITIVE" if val <= 2.9 else "NEUTRAL"
+    if series_id in ("ECOS_KR_ESI", "ECOS_KR_CCSI"):
+        return "DANGER" if val < 88.0 else "WARNING" if val < 95.0 else "POSITIVE" if val >= 102.0 else "NEUTRAL"
+    if series_id == "ECOS_KR_MFG_BSI":
+        return "DANGER" if val < 62.0 else "WARNING" if val < 72.0 else "POSITIVE" if val >= 85.0 else "NEUTRAL"
+    if series_id == "ECOS_KR_INFL_EXP_CSI":
+        return "DANGER" if val >= 145.0 else "WARNING" if val >= 135.0 else "NEUTRAL"
+    if series_id == "ECOS_KR_TERMS_OF_TRADE_YOY":
+        return "DANGER" if val <= -6.0 else "WARNING" if val < -1.0 else "POSITIVE" if val >= 3.0 else "NEUTRAL"
+    if series_id == "ECOS_KR_GDP_YOY":
+        return "DANGER" if val < 0.5 else "WARNING" if val < 1.5 else "POSITIVE" if val >= 2.2 else "NEUTRAL"
+    if series_id == "ECOS_KR_CREDIT_SPREAD_AA":
+        return "DANGER" if val >= 1.40 else "WARNING" if val >= 0.90 else "POSITIVE" if val <= 0.55 else "NEUTRAL"
+    if series_id == "ECOS_KR_CREDIT_SPREAD_BBB":
+        return "DANGER" if val >= 7.50 else "WARNING" if val >= 6.80 else "NEUTRAL"
+    if series_id == "ECOS_KR_PF_CP_SPREAD":
+        return "DANGER" if val >= 0.80 else "WARNING" if val >= 0.45 else "POSITIVE" if val <= 0.25 else "NEUTRAL"
+    if series_id == "ECOS_KR_TERM_SPREAD_10Y3Y":
+        return "WARNING" if val < -0.1 else "POSITIVE" if val >= 0.2 else "NEUTRAL"
+    return "NEUTRAL"
+
+
+def _ecos_zscore(vals: List[float], window: int = 60) -> Optional[float]:
+    if len(vals) < 10:
+        return None
+    s = pd.Series(vals[-window:], dtype=float)
+    std = float(s.std(ddof=0))
+    if std <= 1e-12 or math.isnan(std):
+        return 0.0
+    return round((float(s.iloc[-1]) - float(s.mean())) / std, 2)
+
+
+def _ecos_as_of(raw_t: str, fallback: str) -> str:
+    if len(raw_t) == 8 and raw_t.isdigit():
+        return f"{raw_t[:4]}-{raw_t[4:6]}-{raw_t[6:8]}"
+    if len(raw_t) == 6 and raw_t.isdigit():
+        return f"{raw_t[:4]}-{raw_t[4:6]}-01"
+    if len(raw_t) == 6 and raw_t[4] == "Q" and raw_t[5].isdigit():
+        q_month = int(raw_t[5]) * 3
+        return f"{raw_t[:4]}-{q_month:02d}-01"
+    return fallback
+
+
+def _build_ecos_kr_daily_spreads(raw_daily: Dict[str, List[Tuple[str, float]]]) -> List[MacroMetricPoint]:
+    """ECOS 일별 시장금리(817Y002) 원시 맵에서 한국 신용·PF·장단기 스프레드를 산출한다."""
+    ktb3 = dict(raw_daily.get("ECOS_KR_KTB3Y") or [])
+    ktb10 = dict(raw_daily.get("ECOS_KR_KTB10Y") or [])
+    aa = dict(raw_daily.get("_ECOS_KR_CORP_AA") or [])
+    bbb = dict(raw_daily.get("_ECOS_KR_CORP_BBB") or [])
+    cd = dict(raw_daily.get("_ECOS_KR_CD91") or [])
+    cp = dict(raw_daily.get("_ECOS_KR_CP91") or [])
+
+    points: List[MacroMetricPoint] = []
+    specs = [
+        ("ECOS_KR_TERM_SPREAD_10Y3Y", "한국 장단기 금리차 (국고10Y-3Y)", "CREDIT", ktb10, ktb3, "국고 10년 - 국고 3년"),
+        ("ECOS_KR_CREDIT_SPREAD_AA", "한국 회사채 신용스프레드 (AA- - 국고3Y)", "CREDIT", aa, ktb3, "국내 기업 자금조달 스트레스"),
+        ("ECOS_KR_CREDIT_SPREAD_BBB", "한국 비우량 신용스프레드 (BBB- - 국고3Y)", "CREDIT", bbb, ktb3, "한계기업 신용 리스크"),
+        ("ECOS_KR_PF_CP_SPREAD", "한국 단기자금·PF 경색 경보 (CP91 - CD91)", "PLUMBING", cp, cd, "확대 시 부동산 PF·단기어음 경색"),
+    ]
+    for sid, name, cat, num_map, den_map, note_prefix in specs:
+        common = sorted(set(num_map) & set(den_map))
+        if len(common) < 2:
+            continue
+        series = [(d, num_map[d] - den_map[d]) for d in common]
+        cur_d, cur_v = series[-1]
+        prev_v = series[-6][1] if len(series) >= 6 else series[-2][1]
+        chg = round(cur_v - prev_v, 3)
+        z = _ecos_zscore([v for _, v in series], window=60)
+        points.append(
+            MacroMetricPoint(
+                series_id=sid,
+                name=name,
+                region="KR",
+                category=cat,
+                horizon="LEADING",
+                source="bok_ecos",
+                source_tier=0,
+                value=round(cur_v, 3),
+                prev_value=round(prev_v, 3),
+                change_pct=chg,
+                z_score=z,
+                unit="%p",
+                as_of_date=_ecos_as_of(cur_d, datetime.now().strftime("%Y-%m-%d")),
+                signal=_ecos_signal_for(sid, cur_v),
+                note=f"{note_prefix} (5일 변화 {chg:+.3f}%p)",
+            )
+        )
+    return points
+
+
 async def _collect_ecos_specs(specs: List[Dict[str, Any]]) -> List[MacroMetricPoint]:
-    """지정된 ECOS 통계표 스펙 목록을 3회 지수 백오프 재시도로 수집한다."""
+    """지정된 ECOS 통계표 스펙 목록을 병렬(Semaphore) + 3회 지수 백오프 재시도로 수집한다."""
     api_key = resolve_war_room_api_key("BOK_ECOS_API_KEY")
     if not api_key:
         raise PermanentAPIError("BOK_ECOS_API_KEY 미설정")
 
     now = datetime.now()
-    start_ym = (now - timedelta(days=540)).strftime("%Y%m")
-    end_ym = now.strftime("%Y%m")
     points: List[MacroMetricPoint] = []
+    raw_daily: Dict[str, List[Tuple[str, float]]] = {}
 
     async with aiohttp.ClientSession() as session:
-        for spec in specs:
+        sem = asyncio.Semaphore(5)
+
+        async def _fetch_spec(spec: Dict[str, Any]) -> Tuple[Dict[str, Any], List[Tuple[str, float]]]:
+            cycle = spec["cycle"]
+            if cycle == "D":
+                start_p = (now - timedelta(days=150)).strftime("%Y%m%d")
+                end_p = now.strftime("%Y%m%d")
+                limit_n = 160
+            elif cycle == "Q":
+                start_p = f"{now.year - 2}Q1"
+                end_p = f"{now.year}Q4"
+                limit_n = 40
+            else:
+                start_p = (now - timedelta(days=560)).strftime("%Y%m")
+                end_p = now.strftime("%Y%m")
+                limit_n = 100
+
+            item_path = spec["item_code"]
+            if spec.get("item_code2"):
+                item_path = f"{item_path}/{spec['item_code2']}"
+
             url = (
-                f"https://ecos.bok.or.kr/api/StatisticSearch/{api_key}/json/kr/1/100/"
-                f"{spec['stat_code']}/{spec['cycle']}/{start_ym}/{end_ym}/{spec['item_code']}"
+                f"https://ecos.bok.or.kr/api/StatisticSearch/{api_key}/json/kr/1/{limit_n}/"
+                f"{spec['stat_code']}/{cycle}/{start_p}/{end_p}/{item_path}"
             )
-            try:
+            async with sem:
                 data = await fetch_with_retry(
                     session,
                     url,
@@ -350,12 +621,6 @@ async def _collect_ecos_specs(specs: List[Dict[str, Any]]) -> List[MacroMetricPo
                     validator=_validate_ecos_payload,
                     label=f"ecos:{spec['series_id']}",
                 )
-            except PermanentAPIError:
-                raise
-            except Exception as e:
-                logger.warning(f"[war_room] ECOS '{spec['series_id']}' 재시도 후 실패: {e}")
-                continue
-
             rows = (data.get("StatisticSearch") or {}).get("row") or []
             name2_filter = spec.get("item_name2_filter")
             vals: List[Tuple[str, float]] = []
@@ -367,39 +632,52 @@ async def _collect_ecos_specs(specs: List[Dict[str, Any]]) -> List[MacroMetricPo
                 if raw_v in (None, "", "-"):
                     continue
                 try:
-                    vals.append((t_str, float(raw_v)))
+                    fv = float(raw_v)
+                    if math.isfinite(fv):
+                        vals.append((t_str, fv))
                 except ValueError:
                     continue
             vals.sort(key=lambda x: x[0])
-            if len(vals) < 2:
+            return spec, vals
+
+        results = await asyncio.gather(*(_fetch_spec(sp) for sp in specs), return_exceptions=True)
+        for res in results:
+            if isinstance(res, PermanentAPIError):
+                raise res
+            if isinstance(res, Exception):
+                logger.warning(f"[war_room] ECOS 항목 수집 스킵: {res}")
+                continue
+            spec, vals = res
+            if spec["cycle"] == "D":
+                raw_daily[spec["series_id"]] = vals
+            if spec["transform"] == "raw" or len(vals) < 2:
                 continue
 
             as_of_raw, latest_v = vals[-1]
-            as_of = f"{as_of_raw[:4]}-{as_of_raw[4:6]}-01" if len(as_of_raw) >= 6 else now.strftime("%Y-%m-%d")
+            as_of = _ecos_as_of(as_of_raw, now.strftime("%Y-%m-%d"))
             val: Optional[float] = None
             prev_v: Optional[float] = None
 
-            if spec["transform"] == "level":
+            tf = spec["transform"]
+            if tf == "level":
                 val = latest_v
                 prev_v = vals[-2][1]
-            elif spec["transform"] == "yoy" and len(vals) >= 13 and vals[-13][1] > 0:
+            elif tf == "level_div100":
+                val = latest_v / 100.0
+                prev_v = vals[-2][1] / 100.0
+            elif tf == "yoy" and len(vals) >= 13 and vals[-13][1] > 0:
                 val = ((latest_v / vals[-13][1]) - 1.0) * 100.0
                 if len(vals) >= 14 and vals[-14][1] > 0:
                     prev_v = ((vals[-2][1] / vals[-14][1]) - 1.0) * 100.0
+            elif tf == "yoy_q" and len(vals) >= 5 and vals[-5][1] > 0:
+                val = ((latest_v / vals[-5][1]) - 1.0) * 100.0
+                if len(vals) >= 6 and vals[-6][1] > 0:
+                    prev_v = ((vals[-2][1] / vals[-6][1]) - 1.0) * 100.0
 
             if val is None:
                 continue
             chg = round(val - prev_v, 2) if prev_v is not None else None
-            sig = "NEUTRAL"
-            if spec["series_id"] == "ECOS_KR_CLI":
-                sig = "POSITIVE" if val >= 100.5 else "WARNING" if val < 99.5 else "NEUTRAL"
-            elif spec["series_id"] == "ECOS_KR_EXPORT_YOY":
-                sig = "POSITIVE" if val >= 5.0 else "DANGER" if val <= -8.0 else "WARNING" if val < 0 else "NEUTRAL"
-            elif spec["series_id"] == "ECOS_KR_CPI_YOY":
-                sig = "DANGER" if val >= 3.5 else "WARNING" if val >= 2.8 else "POSITIVE" if val <= 2.2 else "NEUTRAL"
-            elif spec["series_id"] == "ECOS_KR_UNRATE":
-                sig = "WARNING" if val >= 3.5 else "POSITIVE" if val <= 2.9 else "NEUTRAL"
-
+            z = _ecos_zscore([v for _, v in vals], window=60) if tf in ("level", "level_div100") else None
             points.append(
                 MacroMetricPoint(
                     series_id=spec["series_id"],
@@ -412,14 +690,90 @@ async def _collect_ecos_specs(specs: List[Dict[str, Any]]) -> List[MacroMetricPo
                     value=round(val, 2),
                     prev_value=round(prev_v, 2) if prev_v is not None else None,
                     change_pct=chg,
+                    z_score=z,
                     unit=spec["unit"],
                     as_of_date=as_of,
-                    signal=sig,
+                    signal=_ecos_signal_for(spec["series_id"], val),
                     note=f"ECOS 공식 통계 (직전 대비 {chg:+.2f})" if chg is not None else "ECOS 공식 통계",
                 )
             )
 
+    if raw_daily:
+        points.extend(_build_ecos_kr_daily_spreads(raw_daily))
     return points
+
+
+def parse_naver_kospi_trend(data: Dict[str, Any]) -> List[MacroMetricPoint]:
+    """네이버 증권 코스피 투자자별 매매동향 JSON에서 외국인·기관 일간 순매수를 파싱한다."""
+    if not isinstance(data, dict):
+        return []
+    biz = str(data.get("bizdate") or "")
+    as_of = f"{biz[:4]}-{biz[4:6]}-{biz[6:8]}" if len(biz) == 8 and biz.isdigit() else datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+    def _num(key: str) -> Optional[float]:
+        raw = str(data.get(key) or "").replace(",", "").replace("+", "").strip()
+        if not raw:
+            return None
+        try:
+            v = float(raw)
+            return v if math.isfinite(v) else None
+        except ValueError:
+            return None
+
+    points: List[MacroMetricPoint] = []
+    fgn = _num("foreignValue")
+    inst = _num("institutionalValue")
+    if fgn is not None:
+        points.append(
+            MacroMetricPoint(
+                series_id="KR_KOSPI_FOREIGN_NET",
+                name="코스피 외국인 일간 순매수",
+                region="KR",
+                category="INTERNALS",
+                horizon="COINCIDENT",
+                source="naver",
+                source_tier=1,
+                value=round(fgn, 1),
+                unit="억원",
+                as_of_date=as_of,
+                signal="POSITIVE" if fgn >= 3000 else "DANGER" if fgn <= -5000 else "WARNING" if fgn <= -2000 else "NEUTRAL",
+                note="한국 증시 방향성 핵심 외인 수급",
+            )
+        )
+    if inst is not None:
+        points.append(
+            MacroMetricPoint(
+                series_id="KR_KOSPI_INST_NET",
+                name="코스피 기관 일간 순매수",
+                region="KR",
+                category="INTERNALS",
+                horizon="COINCIDENT",
+                source="naver",
+                source_tier=1,
+                value=round(inst, 1),
+                unit="억원",
+                as_of_date=as_of,
+                signal="POSITIVE" if inst >= 2500 else "WARNING" if inst <= -2500 else "NEUTRAL",
+                note="국내 기관 코스피 현물 수급",
+            )
+        )
+    return points
+
+
+async def collect_kr_investor_flows() -> List[MacroMetricPoint]:
+    """네이버 금융 모바일 API로 코스피 외국인/기관 당일 순매수 수급을 수집한다."""
+    url = "https://m.stock.naver.com/api/index/KOSPI/trend"
+    async with aiohttp.ClientSession() as session:
+        data = await fetch_with_retry(
+            session,
+            url,
+            headers={"User-Agent": "Mozilla/5.0"},
+            timeout_sec=10.0,
+            max_attempts=2,
+            expect_json=True,
+            label="naver_kospi_trend",
+        )
+    return parse_naver_kospi_trend(data)
 
 
 async def collect_bok_ecos_metrics() -> List[MacroMetricPoint]:
@@ -433,12 +787,8 @@ async def collect_bok_ecos_metrics() -> List[MacroMetricPoint]:
 
 
 async def collect_kr_macro_resilient() -> Tuple[List[MacroMetricPoint], List[FallbackChainResult]]:
-    """전문 API 우선 + 실패 시 하위 공식/프록시 폴백 체인으로 한국 거시·수출 지표를 수집한다.
-
-    - KR_EXPORT 체인: 1순위 관세청 10일 잠정치 -> 2순위 한은 ECOS 월간 수출 -> 최후 yfinance(^SOX/구리)
-    - KR_MACRO  체인: 1순위 한은 ECOS(기준금리·CPI·실업률·선행지수) -> 최후 yfinance(^KS11/KRW=X)
-    """
-    export_chain = await execute_fallback_chain(
+    """전문 API 우선 + 실패 시 하위 공식/프록시 폴백 체인으로 한국 거시·수출·시장금리·수급 지표를 수집한다."""
+    export_task = execute_fallback_chain(
         "KR_EXPORT",
         [
             ProviderSpec(
@@ -456,11 +806,11 @@ async def collect_kr_macro_resilient() -> Tuple[List[MacroMetricPoint], List[Fal
         ],
     )
 
-    kr_macro_chain = await execute_fallback_chain(
+    kr_macro_task = execute_fallback_chain(
         "KR_MACRO",
         [
             ProviderSpec(
-                name="한국은행 ECOS 공식 거시",
+                name="한국은행 ECOS 공식 거시 (물가·BSI·CCSI·M2·GDP)",
                 source_code="bok_ecos",
                 is_fallback=False,
                 fetcher=lambda: _collect_ecos_specs(BOK_ECOS_CORE_SPECS),
@@ -468,10 +818,36 @@ async def collect_kr_macro_resilient() -> Tuple[List[MacroMetricPoint], List[Fal
         ],
     )
 
+    kr_rates_task = execute_fallback_chain(
+        "KR_DAILY_RATES",
+        [
+            ProviderSpec(
+                name="한국은행 ECOS 일별 시장금리·신용/PF 스프레드",
+                source_code="bok_ecos",
+                is_fallback=False,
+                fetcher=lambda: _collect_ecos_specs(BOK_ECOS_DAILY_RATE_SPECS),
+            ),
+        ],
+    )
+
+    kr_flow_task = execute_fallback_chain(
+        "KR_INVESTOR_FLOWS",
+        [
+            ProviderSpec(
+                name="네이버 금융 코스피 외인·기관 수급",
+                source_code="naver",
+                is_fallback=False,
+                fetcher=collect_kr_investor_flows,
+            ),
+        ],
+    )
+
+    results = await asyncio.gather(export_task, kr_macro_task, kr_rates_task, kr_flow_task, return_exceptions=True)
+    chains: List[FallbackChainResult] = [r for r in results if isinstance(r, FallbackChainResult)]
     merged: List[MacroMetricPoint] = []
-    merged.extend(export_chain.items)
-    merged.extend(kr_macro_chain.items)
-    return merged, [export_chain, kr_macro_chain]
+    for c in chains:
+        merged.extend(c.items)
+    return merged, chains
 
 
 async def collect_kr_macro_and_customs() -> List[MacroMetricPoint]:
