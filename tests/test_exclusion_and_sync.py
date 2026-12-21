@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import asynccontextmanager
 
 import aiosqlite
 
@@ -7,59 +8,60 @@ from core.config import settings
 from core.risk import RiskManager
 
 
-async def _conn() -> aiosqlite.Connection:
-    conn = await aiosqlite.connect(":memory:")
-    conn.row_factory = aiosqlite.Row
-    await conn.executescript(db.SCHEMA)
-    await db._migrate_add_missing_columns(conn)
-    return conn
+@asynccontextmanager
+async def _conn():
+    async with aiosqlite.connect(":memory:") as conn:
+        conn.row_factory = aiosqlite.Row
+        await conn.executescript(db.SCHEMA)
+        await db._migrate_add_missing_columns(conn)
+        yield conn
 
 
 def test_liquidated_symbol_resets_entry_state_and_reentry_gets_fresh_peak():
     async def run():
-        conn = await _conn()
-        await db.sync_positions_from_balance(conn, {"000660": (1, 1_873_000, "KRW")}, overseas=False)
-        await db.update_position_peak(conn, "000660", 1_913_000)
-        # 전량 매도 -> 잔고에서 종목이 사라짐
-        await db.sync_positions_from_balance(conn, {}, overseas=False)
-        pos = await db.get_position(conn, "000660")
-        assert pos["qty"] == 0 and pos["peak_price_since_entry"] is None and pos["entry_avg_price"] is None
-        # 재진입 시 옛 고점이 이월되지 않는다
-        await db.sync_positions_from_balance(conn, {"000660": (1, 1_700_000, "KRW")}, overseas=False)
-        assert (await db.get_position(conn, "000660"))["peak_price_since_entry"] == 1_700_000
+        async with _conn() as conn:
+            await db.sync_positions_from_balance(conn, {"000660": (1, 1_873_000, "KRW")}, overseas=False)
+            await db.update_position_peak(conn, "000660", 1_913_000)
+            # 전량 매도 -> 잔고에서 종목이 사라짐
+            await db.sync_positions_from_balance(conn, {}, overseas=False)
+            pos = await db.get_position(conn, "000660")
+            assert pos["qty"] == 0 and pos["peak_price_since_entry"] is None and pos["entry_avg_price"] is None
+            # 재진입 시 옛 고점이 이월되지 않는다
+            await db.sync_positions_from_balance(conn, {"000660": (1, 1_700_000, "KRW")}, overseas=False)
+            assert (await db.get_position(conn, "000660"))["peak_price_since_entry"] == 1_700_000
     asyncio.run(run())
 
 
 def test_domestic_sync_does_not_touch_overseas_positions():
     async def run():
-        conn = await _conn()
-        await db.sync_positions_from_balance(conn, {"AMD": (3, 100.0, "USD")}, overseas=True)
-        await db.sync_positions_from_balance(conn, {}, overseas=False)
-        assert (await db.get_position(conn, "AMD"))["qty"] == 3
+        async with _conn() as conn:
+            await db.sync_positions_from_balance(conn, {"AMD": (3, 100.0, "USD")}, overseas=True)
+            await db.sync_positions_from_balance(conn, {}, overseas=False)
+            assert (await db.get_position(conn, "AMD"))["qty"] == 3
     asyncio.run(run())
 
 
 def test_rest_fill_is_incremental_and_idempotent():
     async def run():
-        conn = await _conn()
-        iid = await db.create_order_intent(conn, 1, "005930", "sell", 4, "market", None, "x")
-        await db.record_rest_fill(conn, iid, 4, 272_000)
-        await db.record_rest_fill(conn, iid, 4, 272_000)
-        cur = await conn.execute("SELECT qty, price, source FROM fills WHERE intent_id = ?", (iid,))
-        rows = await cur.fetchall()
-        assert len(rows) == 1 and rows[0]["qty"] == 4 and rows[0]["source"] == "REST_POLL"
+        async with _conn() as conn:
+            iid = await db.create_order_intent(conn, 1, "005930", "sell", 4, "market", None, "x")
+            await db.record_rest_fill(conn, iid, 4, 272_000)
+            await db.record_rest_fill(conn, iid, 4, 272_000)
+            cur = await conn.execute("SELECT qty, price, source FROM fills WHERE intent_id = ?", (iid,))
+            rows = await cur.fetchall()
+            assert len(rows) == 1 and rows[0]["qty"] == 4 and rows[0]["source"] == "REST_POLL"
     asyncio.run(run())
 
 
 def _decide(target, qty, price=1_800_000, weight=0.0):
     async def run():
-        conn = await _conn()
-        return await signal_engine.decide(
-            current_weight=weight, target_weight=target, band=0.05,
-            tech_signal={"direction": "BUY", "strength": 1.0}, intraday_signal={"direction": "BUY", "strength": 1.0},
-            sentiment_signal=None, price=price, current_position_qty=qty,
-            current_position_value=qty * price, total_equity=352_000_000, risk=RiskManager(conn),
-        )
+        async with _conn() as conn:
+            return await signal_engine.decide(
+                current_weight=weight, target_weight=target, band=0.05,
+                tech_signal={"direction": "BUY", "strength": 1.0}, intraday_signal={"direction": "BUY", "strength": 1.0},
+                sentiment_signal=None, price=price, current_position_qty=qty,
+                current_position_value=qty * price, total_equity=352_000_000, risk=RiskManager(conn),
+            )
     return asyncio.run(run())
 
 
@@ -131,17 +133,17 @@ def test_trailing_uptrend_respects_max_pct_and_protects_armed_winner():
 
 def _decide_onboard(weight, target=0.08, direction="HOLD", strength=0.1, price=100_000, prior_notional=0.0):
     async def run():
-        conn = await _conn()
-        risk = RiskManager(conn)
-        if prior_notional:
-            await db.create_order_intent(conn, 1, "005930", "buy", prior_notional / price, "limit", price, "onboarding_tranche")
-        sig = {"direction": direction, "strength": strength}
-        return await signal_engine.decide(
-            symbol="005930", current_weight=weight, target_weight=target, band=0.05,
-            tech_signal=sig, intraday_signal=None, sentiment_signal=None, price=price,
-            current_position_qty=0, current_position_value=weight * 352_000_000,
-            total_equity=352_000_000, risk=risk,
-        )
+        async with _conn() as conn:
+            risk = RiskManager(conn)
+            if prior_notional:
+                await db.create_order_intent(conn, 1, "005930", "buy", prior_notional / price, "limit", price, "onboarding_tranche")
+            sig = {"direction": direction, "strength": strength}
+            return await signal_engine.decide(
+                symbol="005930", current_weight=weight, target_weight=target, band=0.05,
+                tech_signal=sig, intraday_signal=None, sentiment_signal=None, price=price,
+                current_position_qty=0, current_position_value=weight * 352_000_000,
+                total_equity=352_000_000, risk=risk,
+            )
     return asyncio.run(run())
 
 
@@ -159,14 +161,14 @@ def test_onboarding_allows_one_share_when_price_exceeds_order_cap():
 
 def _decide_winddown(tech, intraday, liquidating=False, qty=10, price=100_000):
     async def run():
-        conn = await _conn()
-        return await signal_engine.decide(
-            current_weight=0.0, target_weight=0.0, band=0.05,
-            tech_signal=tech, intraday_signal=intraday, sentiment_signal=None,
-            price=price, current_position_qty=qty, current_position_value=qty * price,
-            total_equity=352_000_000, risk=RiskManager(conn),
-            winding_down=True, winddown_liquidating=liquidating,
-        )
+        async with _conn() as conn:
+            return await signal_engine.decide(
+                current_weight=0.0, target_weight=0.0, band=0.05,
+                tech_signal=tech, intraday_signal=intraday, sentiment_signal=None,
+                price=price, current_position_qty=qty, current_position_value=qty * price,
+                total_equity=352_000_000, risk=RiskManager(conn),
+                winding_down=True, winddown_liquidating=liquidating,
+            )
     return asyncio.run(run())
 
 
@@ -197,27 +199,27 @@ def test_winddown_never_buys_and_ignores_empty_position():
 
 def test_winddown_lifecycle_in_db():
     async def run():
-        conn = await _conn()
-        await db.add_portfolio_symbol(conn, "005930")
-        assert await db.start_symbol_winddown(conn, "005930")
-        started = (await db.get_portfolio_symbol_info(conn))["005930"]["winding_down_at"]
-        assert started is not None
-        await db.start_symbol_winddown(conn, "005930")  # 재삭제해도 기한이 연장되지 않는다
-        assert (await db.get_portfolio_symbol_info(conn))["005930"]["winding_down_at"] == started
+        async with _conn() as conn:
+            await db.add_portfolio_symbol(conn, "005930")
+            assert await db.start_symbol_winddown(conn, "005930")
+            started = (await db.get_portfolio_symbol_info(conn))["005930"]["winding_down_at"]
+            assert started is not None
+            await db.start_symbol_winddown(conn, "005930")  # 재삭제해도 기한이 연장되지 않는다
+            assert (await db.get_portfolio_symbol_info(conn))["005930"]["winding_down_at"] == started
 
-        await db.mark_winddown_sell_started(conn, "005930")
-        assert (await db.get_portfolio_symbol_info(conn))["005930"]["winddown_sell_started_at"] is not None
+            await db.mark_winddown_sell_started(conn, "005930")
+            assert (await db.get_portfolio_symbol_info(conn))["005930"]["winddown_sell_started_at"] is not None
 
-        pid = await db.propose_target_weight(conn, "005930", 0.0, proposed_by="manual")
-        await db.decide_target_weight(conn, pid, approve=True)
-        await db.finish_symbol_removal(conn, "005930")
-        assert await db.list_portfolio_symbols(conn) == []
-        assert "005930" not in await db.get_active_target_weights(conn)
+            pid = await db.propose_target_weight(conn, "005930", 0.0, proposed_by="manual")
+            await db.decide_target_weight(conn, pid, approve=True)
+            await db.finish_symbol_removal(conn, "005930")
+            assert await db.list_portfolio_symbols(conn) == []
+            assert "005930" not in await db.get_active_target_weights(conn)
 
-        # 다시 등록하면 정리 상태가 초기화된다
-        await db.add_portfolio_symbol(conn, "005930")
-        info = (await db.get_portfolio_symbol_info(conn))["005930"]
-        assert info["winding_down_at"] is None and info["winddown_sell_started_at"] is None
+            # 다시 등록하면 정리 상태가 초기화된다
+            await db.add_portfolio_symbol(conn, "005930")
+            info = (await db.get_portfolio_symbol_info(conn))["005930"]
+            assert info["winding_down_at"] is None and info["winddown_sell_started_at"] is None
     asyncio.run(run())
 
 
@@ -227,31 +229,30 @@ def test_on_fill_triggers_reconciliation_double_check():
     from core.engine import TradingEngine
 
     async def run():
-        conn = await _conn()
-        engine = TradingEngine()
-        engine.conn = conn
+        async with _conn() as conn:
+            engine = TradingEngine()
+            engine.conn = conn
 
-        # 가상 intent 생성
-        iid = await db.create_order_intent(conn, 1, "005930", "sell", 4, "limit", 270000, "test")
-        await db.update_order_intent(conn, iid, status="SUBMITTED", kis_order_no="99999")
+            # 가상 intent 생성
+            iid = await db.create_order_intent(conn, 1, "005930", "sell", 4, "limit", 270000, "test")
+            await db.update_order_intent(conn, iid, status="SUBMITTED", kis_order_no="99999")
 
-        # reconcile_positions 모킹
-        with patch("core.reconciliation.reconcile_positions", new_callable=AsyncMock) as mock_reconcile:
-            msg = {"ODER_NO": "99999", "CNTG_YN": "2", "CNTG_QTY": "4", "CNTG_UNPR": "270000"}
-            await engine._on_fill(msg)
+            # reconcile_positions 모킹
+            with patch("core.reconciliation.reconcile_positions", new_callable=AsyncMock) as mock_reconcile:
+                msg = {"ODER_NO": "99999", "CNTG_YN": "2", "CNTG_QTY": "4", "CNTG_UNPR": "270000"}
+                await engine._on_fill(msg)
 
-            # fills 기록 확인
-            cur = await conn.execute("SELECT qty, price FROM fills WHERE intent_id = ?", (iid,))
-            fill_row = await cur.fetchone()
-            assert fill_row["qty"] == 4.0 and fill_row["price"] == 270000.0
+                # fills 기록 확인
+                cur = await conn.execute("SELECT qty, price FROM fills WHERE intent_id = ?", (iid,))
+                fill_row = await cur.fetchone()
+                assert fill_row["qty"] == 4.0 and fill_row["price"] == 270000.0
 
-            # intent 상태 FILLED 확인
-            cur = await conn.execute("SELECT status FROM order_intents WHERE intent_id = ?", (iid,))
-            intent_row = await cur.fetchone()
-            assert intent_row["status"] == "FILLED"
+                # intent 상태 FILLED 확인
+                cur = await conn.execute("SELECT status FROM order_intents WHERE intent_id = ?", (iid,))
+                intent_row = await cur.fetchone()
+                assert intent_row["status"] == "FILLED"
 
-            # 실잔고 더블 체크가 호출되었는지 검증
-            mock_reconcile.assert_awaited_once_with(engine.client, conn)
+                # 실잔고 더블 체크가 호출되었는지 검증
+                mock_reconcile.assert_awaited_once_with(engine.client, conn)
 
     asyncio.run(run())
-

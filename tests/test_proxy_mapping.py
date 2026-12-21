@@ -82,7 +82,7 @@ def test_get_set_effective_proxy_trading():
     asyncio.run(run())
 
 
-def test_api_proxy_trading_endpoints():
+def test_api_proxy_trading_endpoints(initialized_account):
     async def run():
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url="http://test") as ac:
@@ -199,7 +199,8 @@ def test_portfolio_agent_proxy_rebalance_mapping():
                     mock_provider.propose_portfolio_changes = AsyncMock(return_value=mock_llm_result)
                     mock_get_llm.return_value = mock_provider
 
-                    res = await portfolio_agent.propose_rebalance(conn, client=AsyncMock(), trigger_type="MANUAL")
+                    with patch("core.kis_domestic.get_balance", AsyncMock(return_value={"holdings": [], "summary": {}})):
+                        res = await portfolio_agent.propose_rebalance(conn, client=AsyncMock(), trigger_type="MANUAL")
                     assert res["status"] == "PROPOSED", f"Rebalance failed with reason: {res.get('reason')}"
 
                     # adds가 473460으로 자동 변환되었는지 검증!

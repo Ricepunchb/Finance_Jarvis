@@ -24,6 +24,7 @@ from core.config import (
     get_effective_domestic_only, get_effective_proxy_trading, set_effective_proxy_trading, settings,
 )
 from core.engine import CYCLE_INTERVAL_SEC, TradingEngine
+from core.ledger import service as ledger
 from core.lock import EngineAlreadyRunningError
 from core.portfolio_scheduler import PortfolioScheduler
 from core.risk import RiskManager
@@ -60,10 +61,24 @@ async def lifespan(app: FastAPI):
     is_domestic_only = getattr(settings, "DOMESTIC_ONLY", False)
     if is_meritz and not is_domestic_only:
         us_scheduler.start()
-    yield
-    if is_meritz and not is_domestic_only:
+    worker = asyncio.create_task(ledger.run(engine.client)) if settings.ORDER_LEDGER_ENABLED else None
+    try:
+        yield
+    finally:
+        if worker:
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+        await _shutdown_services(is_meritz and not is_domestic_only)
+
+
+async def _shutdown_services(overseas: bool) -> None:
+    if engine.is_running:
+        await engine.stop()
+    if overseas:
         await us_scheduler.stop()
     await portfolio_scheduler.stop()
+    if engine.client is not None:
+        await engine.client.close()
 
 
 app = FastAPI(title="Finance Jarvis - KIS 자동매매 제어", lifespan=lifespan)
@@ -107,6 +122,11 @@ class ProxyTradingRequest(BaseModel):
 async def start_engine():
     try:
         await engine.start()
+        conn = await db.get_connection()
+        try:
+            await db.set_state(conn, "manual_resume_required", "0")
+        finally:
+            await conn.close()
     except EngineAlreadyRunningError as e:
         raise HTTPException(status_code=409, detail=str(e))
     except RuntimeError as e:  # 실전투자 이중가드 미충족 등
@@ -123,8 +143,10 @@ async def stop_engine():
 @app.post("/engine/kill")
 async def kill_engine():
     """비상정지: 신규주문 차단 + 미체결 주문 전량취소 + 정지."""
-    await engine.kill()
-    return {"status": "killed"}
+    result = await engine.kill()
+    if result["failed"] or result["remaining"] != []:
+        raise HTTPException(503, detail={"status": "stopped_check_orders", **result})
+    return {"status": "killed", **result}
 
 
 @app.post("/engine/clear-kill-switch")
@@ -150,6 +172,15 @@ async def health_check():
     }
 
 
+@app.get("/engine/ledger")
+async def ledger_report():
+    conn = await db.get_connection()
+    try:
+        return await ledger.report(conn)
+    finally:
+        await conn.close()
+
+
 @app.get("/engine/status")
 async def engine_status():
     conn = await db.get_connection()
@@ -165,6 +196,7 @@ async def engine_status():
             "front_port": settings.FRONT_PORT,
             "is_mock": settings.IS_MOCK,
             "engine_running": db_running and engine.is_running,
+            "manual_resume_required": await db.get_state(conn, "manual_resume_required") == "1",
             "pid": await db.get_state(conn, "pid"),
             "heartbeat_age_sec": (time.time() - float(heartbeat_at)) if heartbeat_at else None,
             "ws_last_message_age_sec": (time.time() - float(last_ws)) if last_ws else None,
@@ -569,6 +601,86 @@ async def analytics_decision_detail(decision_id: int):
 @app.get("/analytics/rebalance-history")
 async def analytics_rebalance_history(limit: int = 50, with_returns: bool = False):
     return await _with_conn(analytics.build_rebalance_history, engine.client, limit=limit, with_returns=with_returns)
+
+
+@app.get("/analytics/execution-quality")
+async def analytics_execution_quality(days: int = 30):
+    """P0-4: 자동 주문 vs 수동 매매 실행 품질(기준가 기록률, 시세 나이, 슬리피지 bps, 비용)."""
+    return await _with_conn(analytics.build_execution_quality, days=days)
+
+
+@app.get("/analytics/twr")
+async def analytics_twr(start_date: Optional[str] = None, end_date: Optional[str] = None):
+    """P1-5: 증권사 대조 일일 순자산 + 외부 현금흐름 기반 GIPS 시간가중수익률(TWR)."""
+    from core import pnl
+    market = "overseas" if settings.BROKER.lower() == "meritz" else "domestic"
+
+    async def _calc(conn):
+        navs = await db.list_daily_nav_snapshots(conn, market, start_date=start_date, end_date=end_date)
+        flows = await db.list_cash_flows(conn, market, start_date=start_date, end_date=end_date)
+        return {"market": market, **pnl.compute_gips_twr(navs, flows)}
+
+    return await _with_conn(_calc)
+
+
+@app.get("/analytics/exposure-stress")
+async def analytics_exposure_stress(fx_rate: float = 1400.0):
+    """P1-5: 현재 계좌의 단일 종목 집중·스트레스 테스트."""
+    from core.exposure_stress import AccountExposureInput, HoldingExposure, analyze_consolidated_exposure
+
+    async def _calc(conn):
+        is_usd = settings.BROKER.lower() == "meritz" or settings.PROFILE_NAME.lower() == "meritz"
+        positions = await db.get_positions(conn)
+        holdings = []
+        holdings_val = 0.0
+        for sym, p in positions.items():
+            q = float(p.get("qty") or 0.0)
+            px = float(p.get("avg_price") or 0.0)
+            if q <= 0:
+                continue
+            mv = q * px
+            holdings_val += mv
+            holdings.append(HoldingExposure(symbol=sym, market_value_local=mv, qty=q))
+        last_nav = await db.get_state(conn, "cf_last_nav")
+        nav_local = float(last_nav) if last_nav and float(last_nav) > holdings_val else holdings_val
+        acc = AccountExposureInput(
+            account_name=settings.PROFILE_NAME or ("meritz" if is_usd else "domestic"),
+            currency="USD" if is_usd else "KRW",
+            nav_local=nav_local,
+            fx_to_krw=float(fx_rate) if is_usd else 1.0,
+            holdings=holdings,
+        )
+        return analyze_consolidated_exposure([acc])
+
+    return await _with_conn(_calc)
+
+
+@app.get("/portfolio/override-policies")
+async def get_override_policies():
+    """P1-3: 종목별 수동 개입·처분 담당자·수동 매도 후 재진입 정책 목록."""
+    return await _with_conn(db.list_symbol_override_policies)
+
+
+@app.put("/portfolio/override-policies/{symbol}")
+async def put_override_policy(symbol: str, payload: dict):
+    """P1-3: 종목별 수동 개입·재진입 제어 정책 설정."""
+    market = str(payload.get("market") or ("overseas" if settings.BROKER.lower() == "meritz" else "domestic"))
+    return await _with_conn(
+        db.upsert_symbol_override_policy,
+        symbol,
+        market=market,
+        disposal_owner=str(payload.get("disposal_owner") or "AGENT"),
+        allow_new_buy=bool(payload.get("allow_new_buy", True)),
+        allow_reentry_after_manual_sell=bool(payload.get("allow_reentry_after_manual_sell", False)),
+        expires_at=payload.get("expires_at"),
+        reason=payload.get("reason"),
+    )
+
+
+@app.delete("/portfolio/override-policies/{symbol}")
+async def remove_override_policy(symbol: str):
+    await _with_conn(db.delete_symbol_override_policy, symbol)
+    return {"deleted": symbol.strip().upper()}
 
 
 @app.post("/discovery/seed")
@@ -1244,7 +1356,7 @@ class USPortfolioSymbolAddRequest(BaseModel):
 class USDiscoveryProposalRequest(BaseModel):
     max_new_additions: int = 2
     new_pick_weight_each: float = 0.08
-    min_discovery_score: float = 67.5
+    min_discovery_score: float = 55.0
 
 
 class USTelegramTestRequest(BaseModel):
@@ -1568,11 +1680,14 @@ async def execute_us_rebalance_endpoint(req: USRebalanceExecuteRequest):
     conn = await db.get_connection()
     try:
         client = engine.client if getattr(engine, "is_meritz", False) else None
+        drift = await analyze_us_portfolio_drift(conn, client=client)
+        plan = build_us_rebalance_plan(drift, force_inflow_rebalance=req.force_inflow_rebalance)
         if req.plan:
-            plan = USRebalancePlan.model_validate(req.plan)
-        else:
-            drift = await analyze_us_portfolio_drift(conn, client=client)
-            plan = build_us_rebalance_plan(drift, force_inflow_rebalance=req.force_inflow_rebalance)
+            previous = USRebalancePlan.model_validate(req.plan)
+            if previous.items != plan.items or not 0 <= time.time() - previous.created_at <= 120:
+                raise HTTPException(409, "잔고·시세 변동 또는 계획 만료 — 새 계획을 확인하세요")
+        if plan.status == "BLOCKED":
+            raise HTTPException(409, plan.warning)
 
         res = await execute_us_rebalance_plan(
             conn, plan, client=client, shadow_mode=req.shadow_mode
@@ -1686,6 +1801,7 @@ async def get_us_discovery_endpoint(refresh: bool = False):
     conn = await db.get_connection()
     try:
         data = await score_us_discovery_universe(conn, force_refresh=refresh)
+        data["evolution"] = json.loads(await db.get_state(conn, "us_evolution") or "{}")
         return data
     finally:
         await conn.close()
@@ -1814,8 +1930,9 @@ async def save_us_telegram(req: USTelegramSaveRequest):
         root = Path(__file__).resolve().parent.parent
         update_env_file(root / ".env")
         for p_file in root.glob(".env.*"):
-            if not p_file.name.endswith(".template"):
-                update_env_file(p_file)
+            if p_file.name == ".env.war_room" or p_file.name.endswith((".template", ".example", ".bak")):
+                continue
+            update_env_file(p_file)
 
         return {"status": "ok", "message": "텔레그램 설정이 .env에 성공적으로 저장되었습니다."}
     except Exception as e:

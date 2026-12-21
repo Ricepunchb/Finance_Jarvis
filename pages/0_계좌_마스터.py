@@ -111,9 +111,13 @@ profiles = get_all_profiles_info()
 active_prof = get_active_profile()
 current_front_port = getattr(settings, "FRONT_PORT", 8501)
 
-# 통계 집계
-total_holdings = sum(p["holdings_value"] for p in profiles)
-total_unrealized = sum(p["unrealized_pnl"] for p in profiles)
+# 통계 집계 (실전 계좌만 통화별 분리 합산 — USD/KRW 1:1 혼산 및 모의투자 잔고 합산 방지)
+real_krw_profiles = [p for p in profiles if not p.get("is_mock") and p.get("currency", "KRW") != "USD"]
+real_usd_profiles = [p for p in profiles if not p.get("is_mock") and p.get("currency") == "USD"]
+total_holdings_krw = sum(p["holdings_value"] for p in real_krw_profiles)
+total_unrealized_krw = sum(p["unrealized_pnl"] for p in real_krw_profiles)
+total_holdings_usd = sum(p["holdings_value"] for p in real_usd_profiles)
+total_unrealized_usd = sum(p["unrealized_pnl"] for p in real_usd_profiles)
 running_profiles_count = sum(1 for p in profiles if p["status_code"] == "running")
 total_profiles_count = len(profiles)
 
@@ -121,19 +125,28 @@ total_profiles_count = len(profiles)
 kpi_col1, kpi_col2, kpi_col3, kpi_col4 = st.columns(4)
 
 with kpi_col1:
+    usd_delta = f"해외 실전 ${total_holdings_usd:,.2f}" if real_usd_profiles else None
     st.metric(
-        label="총 운용자산 합계",
-        value=f"{total_holdings:,.0f} 원",
-        help="가동 중인 모든 계좌의 주식/ETF 평가금액 합계",
+        label="실전 운용자산 합계 (KRW)",
+        value=f"{total_holdings_krw:,.0f} 원",
+        delta=usd_delta,
+        delta_color="off",
+        help="실전 원화(KRW) 계좌 평가금액 합계 (모의투자 제외, 해외 USD 계좌는 하단에 별도 표기)",
     )
 
 with kpi_col2:
-    pnl_prefix = "+" if total_unrealized > 0 else ""
+    pnl_prefix = "+" if total_unrealized_krw > 0 else ""
+    usd_pnl_str = (
+        f"해외 {'+' if total_unrealized_usd > 0 else ''}${total_unrealized_usd:,.2f}"
+        if real_usd_profiles
+        else (f"{pnl_prefix}{total_unrealized_krw:,.0f} 원" if total_unrealized_krw != 0 else None)
+    )
     st.metric(
-        label="총 평가손익 합계",
-        value=f"{pnl_prefix}{total_unrealized:,.0f} 원",
-        delta=f"{pnl_prefix}{total_unrealized:,.0f} 원" if total_unrealized != 0 else None,
-        help="가동 중인 모든 계좌의 실시간 합산 미실현 손익",
+        label="실전 평가손익 합계 (KRW)",
+        value=f"{pnl_prefix}{total_unrealized_krw:,.0f} 원",
+        delta=usd_pnl_str,
+        delta_color="off" if real_usd_profiles else "normal",
+        help="실전 원화(KRW) 계좌 미실현 손익 합계 (모의투자 제외, 해외 USD 손익 별도 표기)",
     )
 
 with kpi_col3:

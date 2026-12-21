@@ -158,10 +158,13 @@ def compute_ohlcv_flow_signal(
     rvol_window: Optional[int] = None,
     rvol_spike_threshold: Optional[float] = None,
     cmf_window: Optional[int] = None,
+    is_defensive: bool = False,
 ) -> Signal:
     """OHLCV 기반 수급 프록시(Layer A) 시그널을 계산한다.
 
     데이터가 부족하면 중립 HOLD(strength=0.0)을 반환한다.
+    방어 자산(채권·금 등, is_defensive=True)은 주식 벤치마크와 역/저상관 특성이 있으므로
+    주식 지수 대비 상대강도(rel_strength) 감점을 적용하지 않고 자산 고유 수급만으로 평가한다.
     """
     r_win = rvol_window or settings.FLOW_RVOL_WINDOW
     r_spike = rvol_spike_threshold or settings.FLOW_RVOL_SPIKE_THRESHOLD
@@ -184,7 +187,7 @@ def compute_ohlcv_flow_signal(
     }
     weights = {"rvol": 0.30, "vwap": 0.25, "cmf": 0.25, "obv": 0.20}
 
-    if benchmark_df is not None and len(benchmark_df) >= 6:
+    if not is_defensive and benchmark_df is not None and len(benchmark_df) >= 6:
         rs_s = _relative_strength_score(df, benchmark_df, lookback=5)
         components["rel_strength"] = rs_s
         weights = {"rvol": 0.25, "vwap": 0.20, "cmf": 0.20, "obv": 0.15, "rel_strength": 0.20}
@@ -235,23 +238,26 @@ def compute_kis_flow_signal(
             prog_s = 0.0
         parts.append(("program", prog_s, 0.40))
 
-    # 2) 외인 + 기관 순매수 동향 (최근 최대 3영업일 가중)
+    # 2) 외인 + 기관 순매수 동향 (최근 최대 3 확정 영업일 가중 — 장중 당일 미확정 0행은 분모 희석 방지를 위해 제외)
     if investor_rows:
         weighted_sum = 0.0
         denom_sum = 0.0
-        for idx, row in enumerate(investor_rows[:3]):
+        valid_rows = [
+            r for r in investor_rows
+            if (
+                abs(_safe_float(r.get("frgn_ntby_qty")))
+                + abs(_safe_float(r.get("orgn_ntby_qty")))
+                + abs(_safe_float(r.get("prsn_ntby_qty")))
+            ) > 0
+        ]
+        for idx, row in enumerate(valid_rows[:3]):
             decay = 1.0 / (idx + 1)
             frgn = _safe_float(row.get("frgn_ntby_qty"))
             orgn = _safe_float(row.get("orgn_ntby_qty"))
             prsn = _safe_float(row.get("prsn_ntby_qty"))
             whale_net = frgn + orgn
             scale = abs(frgn) + abs(orgn) + abs(prsn)
-            if scale > 0:
-                day_score = _clamp(whale_net / scale * 2.0)
-            elif whale_net != 0:
-                day_score = 0.5 if whale_net > 0 else -0.5
-            else:
-                day_score = 0.0
+            day_score = _clamp(whale_net / scale * 2.0)
             weighted_sum += day_score * decay
             denom_sum += decay
         if denom_sum > 0:
@@ -315,13 +321,16 @@ async def get_domestic_flow_signal(
     *,
     benchmark_df: Optional[pd.DataFrame] = None,
     ws_snapshot: Optional[Dict[str, Any]] = None,
+    is_defensive: bool = False,
 ) -> Signal:
     """국내 종목의 통합 수급 시그널(Layer A + Layer B)을 반환한다.
 
     KIS 수급 API가 모의투자 미지원·네트워크 오류 등으로 실패해도 예외를 전파하지 않고
     Layer A(OHLCV 프록시) + WS 스냅샷으로 안전하게 폴백한다.
     """
-    ohlcv_sig = compute_ohlcv_flow_signal(df, benchmark_df=benchmark_df)
+    ohlcv_sig = compute_ohlcv_flow_signal(
+        df, benchmark_df=benchmark_df, is_defensive=is_defensive
+    )
 
     program_rows: Optional[List[Dict[str, Any]]] = None
     investor_rows: Optional[List[Dict[str, Any]]] = None
@@ -360,6 +369,10 @@ async def get_domestic_flow_signal(
 def get_overseas_flow_signal(
     df: Optional[pd.DataFrame],
     benchmark_df: Optional[pd.DataFrame] = None,
+    *,
+    is_defensive: bool = False,
 ) -> Signal:
     """해외 종목의 수급 시그널(Layer A: RVOL + VWAP + CMF + OBV + 벤치마크 상대강도)."""
-    return compute_ohlcv_flow_signal(df, benchmark_df=benchmark_df)
+    return compute_ohlcv_flow_signal(
+        df, benchmark_df=benchmark_df, is_defensive=is_defensive
+    )

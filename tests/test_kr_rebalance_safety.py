@@ -79,6 +79,7 @@ def test_approval_rechecks_broker_and_local_write_race(cause, monkeypatch):
                     await db.create_order_intent(conn, 1, "010140", "sell", 1, "limit", 123, "swing_signal")
                     return {"holdings": []}
                 kis_domestic.get_balance.side_effect = during_read
+            await db.set_state(conn, "engine_running", "1")
             await db.set_state(conn, "ai_rebalance_auto_apply", "1")
             await PortfolioScheduler(object())._maybe_auto_apply(conn, {"status": "PROPOSED", "event_id": eid})
             assert await db.get_state(conn, "ai_rebalance_recheck")

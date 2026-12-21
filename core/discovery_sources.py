@@ -344,7 +344,7 @@ async def source_overseas_broker_research(
                     "date": r.get("date", datetime.now(tz=KST).strftime("%Y%m%d")),
                     "write_date": r.get("date", datetime.now(tz=KST).strftime("%Y%m%d")),
                     "read_count": 0,
-                    "research_id": r.get("research_id") or 0,
+                    "research_id": r.get("research_id"),
                     "end_url": r.get("attach_url"),
                     "attach_url": r.get("attach_url"),
                     "opinion": r.get("opinion") or (f"적정가치 ${r['fair_value']:.2f}" if r.get("fair_value") else None),

@@ -180,6 +180,7 @@ class BacktestEngine:
                 fee_rate=self.fee_rate,
                 slippage_pct=self.slippage_pct,
                 config=get_active_us_three_sleeve_config(),
+                macro_signals_by_date=self.macro_signals_by_date,
             )
 
         if effective_mode == "us_adaptive":
@@ -219,12 +220,10 @@ class BacktestEngine:
         for day_idx, cur_date in enumerate(trading_dates):
             self._trading_day_idx = day_idx
             if self.use_meta_labeling:
-                self._maybe_refresh_meta_model(cur_date, day_idx)
-            # 1. 포지션 손절 및 ATR 트레일링 익절 최우선 평가
-            self._evaluate_exits(cur_date)
-
-            # 2. 신규 시그널 및 비중 조절 (온보딩 / 스윙 / 밴드 상한 강제축소)
+                self._maybe_refresh_meta_model((pd.Timestamp(cur_date) - pd.Timedelta(days=1)).date().isoformat(), day_idx)
+            # 시가 주문 후 장중 손절을 적용한다. 당일 저가가 시가 주문을 바꾸지 않는다.
             self._evaluate_signals_and_weights(cur_date)
+            self._evaluate_exits(cur_date)
 
             # 3. 당일 종가 기준 일별 스냅샷 기록
             snapshot = self._record_daily_snapshot(cur_date, prev_equity)
@@ -256,7 +255,7 @@ class BacktestEngine:
         df = self.data.get(symbol)
         if df is None or df.empty:
             return pd.DataFrame()
-        return df[df["date"] <= pd.to_datetime(cur_date)].copy()
+        return df[df["date"] < pd.to_datetime(cur_date)].copy()
 
     def _evaluate_exits(self, cur_date: str) -> None:
         """손절(-7%)과 ATR 트레일링 익절을 평가하여 트리거 시 당일 청산.
@@ -277,10 +276,9 @@ class BacktestEngine:
             low = float(bar["low"])
             high = float(bar["high"])
             open_p = float(bar["open"])
-            close_p = float(bar["close"])
-
             # 이동평균 및 ATR 계산을 위한 슬라이스
             hist = self._get_historical_slice(symbol, cur_date)
+            close_p = float(hist["close"].iloc[-1]) if len(hist) else open_p
             if len(hist) >= 60:
                 sma20 = float(hist["close"].rolling(20).mean().iloc[-1])
                 sma60 = float(hist["close"].rolling(60).mean().iloc[-1])
@@ -301,8 +299,7 @@ class BacktestEngine:
                 if close_p > 0:
                     atr_pct = atr / close_p
 
-            # 고점 갱신 (당일 장중 고가 반영)
-            pos.peak_price = max(pos.peak_price, high)
+            # 당일 고가는 다음 거래일부터 추적 기준에 포함한다.
 
             # 1. 손절 체크: 장중 최저가가 평단 대비 -6%/-7% 도달 여부 (전량 청산)
             if (low - pos.avg_price) / pos.avg_price <= -self.stop_loss_pct:
@@ -319,7 +316,7 @@ class BacktestEngine:
                 and is_downtrend
                 and close_p <= pos.avg_price * (1.0 + exit_guard.TRAILING_BREAKEVEN_FLOOR_PCT)
             ):
-                self._execute_sell(symbol, pos.qty, close_p, cur_date, "TRAILING_BREAKEVEN_EXIT")
+                self._execute_sell(symbol, pos.qty, open_p, cur_date, "TRAILING_BREAKEVEN_EXIT")
                 continue
 
             # 2. 트레일링 익절 체크
@@ -336,15 +333,17 @@ class BacktestEngine:
                     # 익절(Take Profit)은 반드시 평단가 초과(수익 상태)에서만 실행 (손실 구간은 STOP_LOSS 전담)
                     if exec_price > pos.avg_price:
                         target_w = self.target_weights.get(symbol, 0.0)
-                        macro_row = self.macro_signals_by_date.get(cur_date) or {}
+                        macro_row = self.macro_signals_by_date.get(str(hist["date"].iloc[-1])[:10]) or {}
                         up_ratio = float(macro_row.get("uptrend_sell_ratio", self.base_uptrend_sell_ratio))
                         sell_ratio = up_ratio if (is_uptrend or target_w > 0) else 1.0
                         sell_qty = max(1.0, float(int(pos.qty * sell_ratio)))
                         self._execute_sell(symbol, sell_qty, exec_price, cur_date, "TRAILING_TAKE_PROFIT")
                         if symbol in self.positions:
-                            self.positions[symbol].peak_price = close_p
+                            self.positions[symbol].peak_price = exec_price
                             self.positions[symbol].partial_tp_taken = True
                         continue
+
+            pos.peak_price = max(pos.peak_price, high)
 
     def _maybe_refresh_meta_model(self, cur_date: str, day_idx: int) -> None:
         """Purged Walk-Forward 방식으로 주기적 Meta-Labeling 모델을 재학습한다 (미래 누수 0)."""
@@ -359,11 +358,11 @@ class BacktestEngine:
                 stop_loss_pct=self.stop_loss_pct,
                 flow_weight=self.flow_weight,
             )
-        X, y, _ = meta_labeling.filter_purged_records(
-            self._meta_precomputed_records, cutoff_date=cur_date
+        X, y, intervals = meta_labeling.filter_purged_records(
+            self._meta_precomputed_records, cutoff_date=cur_date, include_ready=True
         )
         self._meta_model = meta_labeling.fit_meta_model(
-            X, y, cutoff_date=cur_date,
+            X, y, cutoff_date=cur_date, intervals=intervals,
         )
 
     def _get_daily_cov_estimate(self, cur_date: str) -> Optional[portfolio_risk.CovarianceEstimate]:
@@ -399,7 +398,7 @@ class BacktestEngine:
             held_weights: Dict[str, float] = {}
             for s, pos in self.positions.items():
                 bar = self._get_bar_at(s, cur_date)
-                p = float(bar["close"]) if bar is not None else pos.avg_price
+                p = float(bar["open"]) if bar is not None else pos.avg_price
                 held_weights[s] = (pos.qty * p) / cur_total_equity
             res = portfolio_risk.compute_correlation_throttle(
                 symbol,
@@ -499,7 +498,7 @@ class BacktestEngine:
             if bar is None:
                 continue
 
-            close_p = float(bar["close"])
+            close_p = float(bar["open"])
             if close_p <= 0:
                 continue
 
@@ -555,13 +554,16 @@ class BacktestEngine:
                         continue
 
             # 2. 기술적 지표 + Layer A 수급(OHLCV) + 시장 레짐 결합
+            is_defensive = market_regime.is_defensive_asset(symbol)
             tech_sig = indicators.compute_technical_signal(hist)
             bench_hist = None
             if self.benchmark_df is not None and not self.benchmark_df.empty:
-                bench_hist = self.benchmark_df[self.benchmark_df["date"] <= pd.Timestamp(cur_date)]
+                bench_hist = self.benchmark_df[self.benchmark_df["date"] < pd.Timestamp(cur_date)]
 
             flow_sig = (
-                flow_signals.compute_ohlcv_flow_signal(hist, benchmark_df=bench_hist)
+                flow_signals.compute_ohlcv_flow_signal(
+                    hist, benchmark_df=bench_hist, is_defensive=is_defensive
+                )
                 if self.use_flow_signal
                 else None
             )
@@ -582,11 +584,11 @@ class BacktestEngine:
             if self.use_market_regime and bench_hist is not None and len(bench_hist) >= 2:
                 regime = market_regime.evaluate_market_regime(bench_hist, benchmark_symbol="BENCH")
                 regime_lbl = regime.regime
-                if regime.regime == "RISK_OFF" and not market_regime.is_defensive_asset(symbol):
+                if regime.regime == "RISK_OFF" and not is_defensive:
                     allow_buy = False
 
-            macro_row = self.macro_signals_by_date.get(cur_date) or {}
-            if macro_row.get("buy_freeze") and not market_regime.is_defensive_asset(symbol):
+            macro_row = self.macro_signals_by_date.get(str(hist["date"].iloc[-1])[:10]) or {}
+            if macro_row.get("buy_freeze") and not is_defensive:
                 allow_buy = False
             eff_buy_th = float(macro_row.get("swing_buy_threshold", self.base_swing_threshold))
             eff_buy_size_mult = float(macro_row.get("buy_size_mult", 1.0))
@@ -594,6 +596,8 @@ class BacktestEngine:
             # 매도는 Pass 1에서 즉시 집행 (현금 확보 우선)
             if direction == "SELL" and strength >= signal_engine.SWING_SIGNAL_THRESHOLD and cur_qty > 0:
                 if target_weight > 0:
+                    if is_defensive and pos and pos.avg_price > 0 and close_p < pos.avg_price * 0.99:
+                        continue
                     excess_swing_val = max(0.0, cur_pos_val - (target_weight * cur_total_equity))
                     if excess_swing_val > 0:
                         sell_budget = excess_swing_val * strength
@@ -759,7 +763,7 @@ class BacktestEngine:
         equity = self.cash
         for sym, pos in self.positions.items():
             bar = self._get_bar_at(sym, cur_date)
-            p = float(bar["close"]) if bar is not None else pos.avg_price
+            p = float(bar["open"]) if bar is not None else pos.avg_price
             equity += pos.qty * p
         return equity
 

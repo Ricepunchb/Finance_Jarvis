@@ -127,7 +127,8 @@ def test_semantic_profile_and_rebalance_integration():
     asyncio.run(run())
 
 
-def test_gemini_provider_propose_portfolio_changes_with_digest():
+def test_gemini_provider_propose_portfolio_changes_with_digest(monkeypatch):
+    monkeypatch.setattr("core.config.settings.GEMINI_API_KEY", "dummy")
     async def run():
         from core.llm.gemini_provider import GeminiProvider, _PortfolioChangeSchema, _WeightItem
 

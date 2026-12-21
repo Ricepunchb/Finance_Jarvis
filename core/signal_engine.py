@@ -149,6 +149,38 @@ def combine_signals(
     return res
 
 
+def should_skip_integer_lot_trade(
+    *,
+    side: str,
+    qty: float,
+    price: float,
+    current_position_value: float,
+    target_weight: float,
+    total_equity: float,
+    est_cost_bps: Optional[float] = None,
+    margin_mult: Optional[float] = None,
+) -> bool:
+    """P1-2: 정수 주식 1주 단위가 클 때(예: 1주 10.58%) 주문 전후 목표 오차와 추정 거래비용을 비교한다.
+    정수 주문이 목표 비중 오차를 줄이지 못하거나(err_after >= err_before),
+    오차 개선 기대액이 추정 왕복 거래비용×배수 이하이면 반복 주문을 억제(True)한다.
+    """
+    if qty <= 0 or price <= 0 or total_equity <= 0:
+        return True
+    cur_w = current_position_value / total_equity
+    delta_val = qty * price if side == "buy" else -qty * price
+    post_val = max(0.0, current_position_value + delta_val)
+    post_w = post_val / total_equity
+    err_before = abs(cur_w - target_weight)
+    err_after = abs(post_w - target_weight)
+    if err_after >= err_before - 1e-9:
+        return True
+    cost_bps = float(settings.INTEGER_LOT_EST_COST_BPS if est_cost_bps is None else est_cost_bps)
+    mult = float(settings.INTEGER_LOT_COST_MARGIN_MULT if margin_mult is None else margin_mult)
+    improvement_val = (err_before - err_after) * total_equity
+    est_cost_val = (qty * price) * (cost_bps / 10_000.0) * max(1.0, mult)
+    return improvement_val <= est_cost_val
+
+
 async def _onboarding_action(
     *, symbol: Optional[str], combined: Signal, drift, target_weight: float, price: float,
     current_position_value: float, total_equity: float, risk: RiskManager,
@@ -161,6 +193,7 @@ async def _onboarding_action(
     meta_size_mult: float = 1.0,
     meta_apply_to_onboarding: bool = False,
     risk_size_mult: float = 1.0,
+    integer_lot_cost_guard: bool = False,
 ) -> Optional[Action]:
     """분할 온보딩 매수. 스윙 시그널 문턱(0.5)은 "언제 비중을 키우느냐"를 정하는 용도라, 신규
     편입/저비중 종목이 목표비중까지 가는 경로가 없었다. 퀀트의 통상 방식대로 목표비중과의 갭을
@@ -201,11 +234,21 @@ async def _onboarding_action(
     qty = float(int(qty))
     # 1주가 1회 주문 한도(최대 2배)보다 비싸거나 일일 온보딩 예산보다 비싸더라도,
     # 목표 비중 갭(gap_value) 안에 1주 이상 들어가고 당일 첫 온보딩이면 최소 1주 매수를 허용한다.
-    if qty <= 0 and price <= 2 * settings.MAX_ORDER_NOTIONAL_KRW and gap_value >= price:
-        if trade_value >= price or (already_today <= 0 and price <= settings.MAX_ORDER_NOTIONAL_KRW):
+    max_order_notional = risk.get_max_order_notional(symbol=symbol, price=price)
+    if qty <= 0 and price <= 2 * max_order_notional and gap_value >= price:
+        if trade_value >= price or (already_today <= 0 and price <= max_order_notional):
             if risk.clamp_buy_qty_to_position_cap(1.0, price, current_position_value, total_equity) >= 1.0:
                 qty = 1.0
     if qty <= 0:
+        return None
+    if integer_lot_cost_guard and should_skip_integer_lot_trade(
+        side="buy",
+        qty=qty,
+        price=price,
+        current_position_value=current_position_value,
+        target_weight=target_weight,
+        total_equity=total_equity,
+    ):
         return None
     return Action(side="buy", qty=qty, order_type="limit", price=price, reason="onboarding_tranche")
 
@@ -241,12 +284,19 @@ async def decide(
     meta_size_mult: float = 1.0,
     meta_apply_to_onboarding: bool = False,
     risk_size_mult: float = 1.0,
+    exclusion_reason: str = "candidate_dropout",
+    defer_isa_dropout: Optional[bool] = None,
+    integer_lot_cost_guard: Optional[bool] = None,
 ) -> Optional[Action]:
     if price <= 0 or total_equity <= 0:
         return None
 
     if accumulation_mode is None:
         accumulation_mode = getattr(settings, "ACCUMULATION_MODE", False)
+    if defer_isa_dropout is None:
+        defer_isa_dropout = bool(getattr(settings, "ISA_DROPOUT_LIQUIDATION_DEFER", False))
+    if integer_lot_cost_guard is None:
+        integer_lot_cost_guard = bool(getattr(settings, "INTEGER_LOT_COST_GUARD_ENABLED", False))
 
     if winding_down:
         # 사용자가 포트폴리오에서 삭제한 종목: 신규매수는 하지 않고 보유분만 정리한다. 즉시 청산이
@@ -266,17 +316,19 @@ async def decide(
         return Action(side="sell", qty=qty, order_type="limit", price=price, reason=reason)
 
     if target_weight <= 0:
-        # "제외 종목" — 관심(모니터링) 대상이 아니라 포트폴리오에서 뺀 종목이다. 신규 매수는
-        # 시그널이 아무리 강해도 하지 않고, 잔여 보유분은 밴드 경계가 아니라 전량 청산한다
-        # (밴드 상한 로직은 목표 0이어도 band+buffer만큼을 남겨두므로 청산이 끝나지 않는다).
-        # 1회 주문 한도(clamp)로 여러 사이클에 나눠 팔릴 수 있다. 보유가 없으면 할 일 없음.
+        # "제외 종목" — 단순 후보 탈락(candidate_dropout)과 위험 한도 위반(risk_limit)을 구분한다.
+        # 위험 한도 위반은 즉시 청산을 허용하고, ISA/적립식 계좌에서 단순 후보 탈락 유예 플래그가 켜진 경우에만
+        # 신규 매수 차단 상태로 보유분 청산을 유예한다(기본값 OFF — 리플레이 검증 후 활성화).
         if current_position_qty <= 0:
+            return None
+        if bool(accumulation_mode) and defer_isa_dropout and exclusion_reason == "candidate_dropout":
             return None
         side = "sell"
         # 주문 한도보다 비싼 종목(1주 > 한도)도 청산은 되어야 하므로 최소 1주는 허용한다.
         qty = risk.clamp_qty_to_notional(current_position_qty, price, symbol=symbol)
         qty = float(max(1, int(min(qty, current_position_qty))))
-        return Action(side=side, qty=qty, order_type="limit", price=price, reason="excluded_liquidation")
+        reason = "risk_excluded_liquidation" if exclusion_reason == "risk_limit" else "excluded_liquidation"
+        return Action(side=side, qty=qty, order_type="limit", price=price, reason=reason)
 
     combined = combine_signals(
         tech_signal, intraday_signal, sentiment_signal, valuation_signal, flow=flow_signal
@@ -315,6 +367,7 @@ async def decide(
                 onboarding_budget_mult=onboarding_budget_mult,
                 onboarding_days_override=onboarding_days_override,
                 war_room_buy_veto=war_room_buy_veto,
+                integer_lot_cost_guard=integer_lot_cost_guard,
             )
 
         eff_threshold = float(swing_signal_threshold) if combined["direction"] == "BUY" else SWING_SIGNAL_THRESHOLD
@@ -327,6 +380,7 @@ async def decide(
                 onboarding_budget_mult=onboarding_budget_mult * (max(0.1, float(risk_size_mult)) if not is_accumulation else 1.0),
                 onboarding_days_override=onboarding_days_override,
                 war_room_buy_veto=war_room_buy_veto or (meta_buy_veto and meta_apply_to_onboarding and not is_accumulation),
+                integer_lot_cost_guard=integer_lot_cost_guard,
             )
         side = combined["direction"].lower()
         if side == "buy":
@@ -343,6 +397,15 @@ async def decide(
             buy_ceiling_weight = target_weight + band
             room_value = max(0.0, buy_ceiling_weight * total_equity - current_position_value)
             trade_value = min(trade_value, room_value)
+        elif is_defensive:
+            # 방어 헤지 자산(채권·금·단기국채 등)은 포트폴리오 전략적 비중 앵커 역할을 수행한다.
+            # 단기 스윙 매도로 손실 청산하거나 목표 비중(target_weight) 미만으로 헤지를 훼손하지 않으며,
+            # 목표 초과분(overweight)에 한해서만 수익 구간 부분 축소를 허용한다.
+            # (전면 청산은 AI 리밸런싱 제외 또는 exit_guard 손절·트레일링 경로가 전담한다.)
+            if avg_price > 0 and price < avg_price * 0.99:
+                return None
+            excess_value = max(0.0, current_position_value - target_weight * total_equity)
+            trade_value = min(trade_value, excess_value)
         else:
             trade_value = min(trade_value, current_position_value)
         if trade_value <= 0:
@@ -360,5 +423,16 @@ async def decide(
     qty = float(int(qty))  # 국내주식은 정수 단위 주문
     if qty <= 0:
         return None
+
+    if integer_lot_cost_guard and reason in ("band_ceiling_forced_trim", "swing_signal"):
+        if should_skip_integer_lot_trade(
+            side=side,
+            qty=qty,
+            price=price,
+            current_position_value=current_position_value,
+            target_weight=target_weight,
+            total_equity=total_equity,
+        ):
+            return None
 
     return Action(side=side, qty=qty, order_type="limit", price=price, reason=reason)

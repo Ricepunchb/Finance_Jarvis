@@ -73,18 +73,18 @@ def api_get(path: str, timeout: int = 20, **params):
     return resp.json()
 
 
-def api_post(path: str, json_body: dict | None = None):
+def api_post(path: str, json_body: dict | None = None, timeout: int | None = None):
     # /engine/start·/engine/kill은 reconciliation·웹소켓 연결·주문취소처럼, /discovery/seed는
     # 후보 종목마다 모의투자 1req/sec 제한으로 순차 KIS 조회를(최대 20종목 * 최대 2건),
     # /portfolio/weights/propose는 후보 스크리닝 + LLM 호출을 응답 전에 끝마치므로 기본
     # 10초보다 넉넉한 타임아웃이 필요하다.
     _LONG_TIMEOUT_PATHS = ("/engine/start", "/engine/kill", "/discovery/seed", "/portfolio/weights/propose")
-    timeout = 60 if path in _LONG_TIMEOUT_PATHS else 10
+    eff_timeout = timeout if timeout is not None else (60 if path in _LONG_TIMEOUT_PATHS else 10)
     try:
-        resp = requests.post(f"{API_BASE}{path}", json=json_body, timeout=timeout)
+        resp = requests.post(f"{API_BASE}{path}", json=json_body, timeout=eff_timeout)
     except requests.exceptions.Timeout:
         st.warning(
-            f"{timeout}초 안에 응답이 없습니다 — 서버 쪽에서는 계속 처리 중일 수 있으니 "
+            f"{eff_timeout}초 안에 응답이 없습니다 — 서버 쪽에서는 계속 처리 중일 수 있으니 "
             "새로고침으로 실제 상태(engine_running)를 먼저 확인하세요."
         )
         return None
@@ -99,6 +99,14 @@ def api_post(path: str, json_body: dict | None = None):
         return resp.json()
     except Exception:
         return resp.text
+
+
+def confirm_emergency_stop(state_key: str):
+    st.session_state[state_key] = False
+    if api_post("/engine/kill") is None:
+        st.error("긴급정지 또는 전량 취소를 확인하지 못했습니다. 증권사 미체결 목록과 엔진 상태를 확인하세요.")
+        st.stop()
+    st.rerun()
 
 
 def api_delete(path: str):
@@ -163,6 +171,34 @@ if status is None or config is None:
         f"`uvicorn api.main:app --port {settings.API_PORT}`을 먼저 실행하세요."
     )
     st.stop()
+
+ledger = api_get("/engine/ledger") or {}
+if not ledger:
+    st.warning("체결 원장 상태 조회 실패 · 잔고와 미체결 확인 필요")
+elif not ledger.get("enabled"):
+    st.caption("체결 원장 자동 대조 꺼짐")
+if ledger.get("enabled"):
+    holds = ledger["holds"]
+    if ledger.get("unknown_actions"):
+        st.caption("정정·취소 주체 미확인 · " + ", ".join(ledger["unknown_actions"]))
+    if ledger.get("manual_open"):
+        st.warning("계좌주 수동 매매 잔여 주문 · " + ", ".join(ledger["manual_open"]))
+    if ledger.get("reentry_review"):
+        st.warning("수동 매도 후 매수 목표가 남아 있습니다. 재개 전 확인하세요. " + ", ".join(ledger["reentry_review"]))
+    if ledger.get("balance_gaps"):
+        st.warning("증권사 잔고와 화면 잔고 차이")
+        st.dataframe(ledger["balance_gaps"], hide_index=True)
+    if ledger.get("balance_at"):
+        st.caption(f"최근 잔고 대조 {fmt_kst(float(ledger['balance_at']))} · 매매 정지 중 자동 비중 변경 중지")
+    if holds or ledger["mismatches"] or ledger["health"] != "ok":
+        st.warning(f"체결 원장 확인 필요 · 상태 {ledger.get('health') or '준비 중'} · 보류 {len(holds)}건 · 수량 불일치 {ledger['mismatches']}건")
+    with st.expander("주문·체결 원장 대조", expanded=bool(holds)):
+        st.caption(f"수집 주문 {ledger['orders']}건 · 계좌주 수동 매매 {ledger['external']}건 (정정·취소 포함) · 자동 대조 {ledger.get('health') or '준비 중'}")
+        if holds:
+            st.dataframe(holds, hide_index=True)
+        st.caption(f"24시간 대조 실패 {ledger.get('errors_24h', 0)}회 · 누락·형식 오류 {ledger.get('invalid_24h', 0)}회")
+        if ledger["checks"]:
+            st.dataframe(ledger["checks"], hide_index=True)
 
 # 국내 종목이 많으면 KIS 조회가 순차적으로 이뤄져 기본 타임아웃보다 오래 걸릴 수 있어 넉넉히 잡는다.
 symbol_names = api_get("/portfolio/symbol-names", timeout=45) or {}
@@ -284,18 +320,16 @@ def render_meritz_overseas_dashboard(status: dict, config: dict) -> None:
         if b2.button("정지", disabled=not status.get("engine_running"), width='stretch', key="meritz_stop_btn"):
             api_post("/engine/stop")
             st.rerun()
-        if b3.button("긴급정지 (전량 주문취소)", disabled=not status.get("engine_running"), width='stretch', key="meritz_kill_btn"):
+        if b3.button("긴급정지 (전량 주문취소)", width='stretch', key="meritz_kill_btn"):
             st.session_state["confirm_kill_meritz"] = True
         if b4.button("새로고침", width='stretch', key="meritz_rf_btn"):
             st.rerun()
 
         if st.session_state.get("confirm_kill_meritz"):
-            st.warning("정말 긴급정지하시겠습니까? 미체결 주문이 전부 취소됩니다.")
+            st.warning("신규 주문을 차단하고 계좌주 수동 주문을 포함한 미체결 주문 전량 취소를 요청합니다. 계속할까요?")
             cc1, cc2 = st.columns(2)
             if cc1.button("네, 긴급정지합니다", key="meritz_confirm_kill_yes"):
-                api_post("/engine/kill")
-                st.session_state["confirm_kill_meritz"] = False
-                st.rerun()
+                confirm_emergency_stop("confirm_kill_meritz")
             if cc2.button("취소", key="meritz_confirm_kill_no"):
                 st.session_state["confirm_kill_meritz"] = False
                 st.rerun()
@@ -427,18 +461,16 @@ with tab_overview:
     if b2.button("정지", disabled=not status["engine_running"], width='stretch'):
         api_post("/engine/stop")
         st.rerun()
-    if b3.button("긴급정지 (전량 주문취소)", disabled=not status["engine_running"], width='stretch'):
+    if b3.button("긴급정지 (전량 주문취소)", width='stretch'):
         st.session_state["confirm_kill"] = True
     if b4.button("새로고침", width='stretch'):
         st.rerun()
 
     if st.session_state.get("confirm_kill"):
-        st.warning("정말 긴급정지하시겠습니까? 미체결 주문이 전부 취소됩니다.")
+        st.warning("신규 주문을 차단하고 계좌주 수동 주문을 포함한 미체결 주문 전량 취소를 요청합니다. 계속할까요?")
         cc1, cc2 = st.columns(2)
         if cc1.button("네, 긴급정지합니다"):
-            api_post("/engine/kill")
-            st.session_state["confirm_kill"] = False
-            st.rerun()
+            confirm_emergency_stop("confirm_kill")
         if cc2.button("취소"):
             st.session_state["confirm_kill"] = False
             st.rerun()

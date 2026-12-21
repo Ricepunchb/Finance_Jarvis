@@ -27,13 +27,16 @@ UrgencyLevel = Literal["EMERGENCY", "AGGRESSIVE", "PASSIVE_ADAPTIVE"]
 Side = Literal["buy", "sell"]
 
 # 개장 노이즈 지연 및 Passive 대기를 절대 적용해서는 안 되는 긴급 청산 사유
+# (단순 교체 청산 excluded_liquidation은 호가·VWAP 기반 일반 매도 경로를 탄다)
 EMERGENCY_EXIT_REASONS = frozenset({
     "STOP_LOSS",
     "TRAILING_BREAKEVEN_EXIT",
     "US_INCOME_TR_STOP_LOSS",
     "US_INCOME_NAV_BREAK",
+    "INCOME_STOP_LOSS",
+    "INCOME_NAV_BREAK",
     "winddown_liquidation",
-    "excluded_liquidation",
+    "risk_excluded_liquidation",
 })
 
 # 개장 직후 호가 공백/허수 갭 노이즈 회피 대상 (신규 매수 전용)

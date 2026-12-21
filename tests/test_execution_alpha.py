@@ -318,6 +318,10 @@ def test_order_manager_meritz_shadow_skipped_and_live_stale_cancelled():
             # 실전(SHADOW_MODE=False)에서는 만료 미체결만 안전 취소 (재주문 없음)
             with (
                 patch.object(order_manager.settings, "SHADOW_MODE", False),
+                patch.object(order_manager.meritz_overseas, "get_ccnl", AsyncMock(return_value=[{
+                    "pdno": "NVDA", "odno": "554433", "nccs_qty": "2",
+                    "ord_dt": datetime.fromtimestamp(now_ts - 1500, NY).strftime("%Y%m%d"),
+                }])),
                 patch.object(order_manager.meritz_overseas, "cancel_order", AsyncMock(return_value={"ODNO": "999"})) as m_cncl2,
             ):
                 res_live = await order_manager.manage_open_orders(

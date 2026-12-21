@@ -20,7 +20,7 @@ import aiosqlite
 import pandas as pd
 
 from core import (
-    db, discovery_signals, indicators, kis_domestic, meritz_overseas, proxy_mapping, quant_metrics,
+    db, discovery_conviction, discovery_signals, indicators, kis_domestic, meritz_overseas, proxy_mapping, quant_metrics,
 )
 from core.config import settings
 from core.fundamentals import yfinance_client
@@ -29,6 +29,7 @@ from core.fundamentals.valuation import get_valuation_signal
 from core.kis_client import AsyncKISClient
 from core.news.naver_finance import fetch_recent_news
 from core.utils import symbol_mapper
+from core.utils.krx_calendar import last_krx_trading_day
 
 
 logger = logging.getLogger(__name__)
@@ -306,7 +307,45 @@ async def score_candidates(
         conn, STATE_SCORED_CACHE,
         json.dumps({"scored_at": time.time(), "entries": scored}, ensure_ascii=False, default=str),
     )
+    try:
+        trading_day_str = last_krx_trading_day(today.date()).isoformat()
+        await db.record_discovery_scores(
+            conn,
+            scored,
+            scored_date=trading_day_str,
+            retention_days=settings.DISCOVERY_HISTORY_RETENTION_DAYS,
+        )
+    except Exception:
+        logger.warning("발굴 점수 일별 이력 적재 실패 - 캐시 스코어링은 정상 유지", exc_info=True)
     return scored
+
+
+def _build_conviction_config() -> discovery_conviction.ConvictionConfig:
+    return discovery_conviction.ConvictionConfig(
+        window_days=settings.DISCOVERY_PERSISTENCE_WINDOW_DAYS,
+        min_appearance_days=settings.DISCOVERY_MIN_APPEARANCE_DAYS,
+        min_valid_score=settings.DISCOVERY_MIN_VALID_SCORE,
+        unmatured_floor=settings.DISCOVERY_UNMATURED_FLOOR,
+    )
+
+
+async def load_conviction_map(
+    conn: aiosqlite.Connection,
+) -> Dict[str, discovery_conviction.ConvictionSummary]:
+    """최근 관측 거래일 이력을 읽어 순수 숙성도 맵을 산출한다."""
+    cfg = _build_conviction_config()
+    history_rows = await db.load_discovery_score_history(conn, lookback_dates=cfg.window_days + 2)
+    return discovery_conviction.compute_conviction_map(history_rows, config=cfg)
+
+
+async def apply_conviction(
+    conn: aiosqlite.Connection,
+    entries: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """발굴 후보 목록에 거래일 다일 숙성도를 주입하고 숙성 점수로 교체한 새 목록을 반환한다."""
+    cfg = _build_conviction_config()
+    conviction_map = await load_conviction_map(conn)
+    return discovery_conviction.apply_conviction_to_entries(entries, conviction_map, config=cfg)
 
 
 async def load_scored_cache(conn: aiosqlite.Connection) -> Optional[Dict[str, Any]]:
@@ -346,6 +385,11 @@ async def screen_candidates(
 
     if domestic_only:
         entries = [e for e in entries if not symbol_mapper.is_overseas_symbol(e["symbol"])]
+
+    try:
+        entries = await apply_conviction(conn, entries)
+    except Exception:
+        logger.debug("발굴 숙성도 적용 실패 - 단기 점수로 폴백", exc_info=True)
 
     if max_affordable_price is not None and max_affordable_price > 0:
         missing_price_syms = [

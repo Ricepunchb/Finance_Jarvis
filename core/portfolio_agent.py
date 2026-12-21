@@ -15,7 +15,7 @@ import aiosqlite
 import pandas as pd
 
 from core import (
-    db, discovery, indicators, kis_domestic, meritz_overseas, macro, portfolio_risk, proxy_mapping, quant_metrics,
+    db, discovery, indicators, kis_domestic, meritz_overseas, macro, portfolio_risk, proxy_mapping, quant_metrics, rebalance_policy,
 )
 from core.ai_rebalance_guard import (
     compute_effective_add_weight_cap,
@@ -55,6 +55,9 @@ async def _build_current_positions(
             "qty": pos.get("qty", 0.0),
             "avg_price": avg_price,
         }
+        opened_at = pos.get("entry_opened_at")
+        if opened_at:
+            entry["days_held"] = round(max((today.timestamp() - float(opened_at)) / 86400.0, 0.0), 1)
         if client is not None:
             try:
                 if symbol_mapper.is_overseas_symbol(symbol):
@@ -215,6 +218,31 @@ async def propose_rebalance(
         autonomy_mode=autonomy_mode,
         prior_snapshot_json=prior_snapshot,
     )
+    try:
+        return await _propose_rebalance_inner(
+            conn, client=client, trigger_type=trigger_type, trigger_detail=trigger_detail,
+            event_id=event_id, active_weights=active_weights, positions=positions, symbols=symbols,
+        )
+    except Exception as exc:
+        logger.exception(f"AI 리밸런싱 이벤트(#{event_id}) 처리 중 예외 — FAILED 종결")
+        try:
+            await db.finish_rebalance_event(conn, event_id, status="FAILED", error=str(exc)[:500])
+        except Exception:
+            pass
+        raise
+
+
+async def _propose_rebalance_inner(
+    conn: aiosqlite.Connection,
+    *,
+    client: Optional[Any],
+    trigger_type: str,
+    trigger_detail: str,
+    event_id: int,
+    active_weights: Dict[str, float],
+    positions: Dict[str, Any],
+    symbols: List[str],
+) -> Dict[str, Any]:
 
     if not symbols:
         await db.finish_rebalance_event(conn, event_id, status="SKIPPED", error="관찰 중인 종목 없음")
@@ -265,7 +293,10 @@ async def propose_rebalance(
         settings.AI_REBALANCE_MIN_PORTFOLIO_SYMBOLS_FLOOR,
     )
     active_held_count = sum(1 for p in current_positions if (p.get("weight") or 0.0) > 0)
-    effective_max_added = settings.AI_REBALANCE_MAX_SYMBOLS_ADDED
+    expose_candidates = rebalance_policy.should_expose_discovery_candidates(
+        trigger_type, hide_on_defense=settings.AI_REBALANCE_DEFENSE_HIDE_CANDIDATES
+    )
+    effective_max_added = settings.AI_REBALANCE_MAX_SYMBOLS_ADDED if expose_candidates else 0
     if active_held_count > effective_max_symbols:
         effective_max_removed = max(
             settings.AI_REBALANCE_MAX_SYMBOLS_REMOVED,
@@ -282,7 +313,7 @@ async def propose_rebalance(
     )
     max_add_price = (total_equity * max_add_weight) if (total_equity and total_equity > 0) else None
 
-    if client is not None and not is_meritz:
+    if expose_candidates and client is not None and not is_meritz:
         try:
             # 사용자가 삭제하거나 청산된 종목이 동적 발굴로 즉시 되살아나 재편입 제안되지 않도록 쿨다운 동안 제외한다.
             recently_removed = set(
@@ -290,14 +321,15 @@ async def propose_rebalance(
                     conn, settings.AI_REBALANCE_REMOVED_COOLDOWN_DAYS
                 )
             )
-            # [방안 2] 우수 발굴 시 쿨다운 즉시 면제: 발굴 캐시에서 고득점(>= AI_REBALANCE_DISCOVERY_TRIGGER_SCORE)
-            # 종목은 쿨다운을 면제하여 신규 편입 후보 풀에 포함되도록 한다.
+            # 쿨다운 면제는 다일 숙성(is_matured=True)을 통과한 지속 강세 종목에만 적용한다.
             cache = await discovery.load_scored_cache(conn)
             if cache and cache.get("entries"):
+                convicted_entries = await discovery.apply_conviction(conn, list(cache["entries"]))
                 high_score_exemptions = {
                     e["symbol"]
-                    for e in cache["entries"]
-                    if float(e.get("score") or 0.0) >= settings.AI_REBALANCE_DISCOVERY_TRIGGER_SCORE
+                    for e in convicted_entries
+                    if e.get("is_matured", True)
+                    and float(e.get("score") or 0.0) >= settings.AI_REBALANCE_DISCOVERY_TRIGGER_SCORE
                 }
                 recently_removed -= high_score_exemptions
 
@@ -312,6 +344,22 @@ async def propose_rebalance(
             logger.exception("후보종목 스크리닝 실패 - 발굴 없이 재비중만 제안")
 
     macro_context = await macro.get_fear_greed_context(conn)
+    if not expose_candidates:
+        defense_note = (
+            "[트랙: 방어·위험관리 전용(DEFENSE)] 이번 검토는 국면 급변·악재·드리프트 대응 전용이다. "
+            "신규 종목 편입(adds) 없이 기존 보유 종목의 위험 축소·비중 조절·제외만 검토하라."
+        )
+        macro_context = f"{defense_note}\n\n{macro_context}" if macro_context else defense_note
+    else:
+        slot_status = (
+            f"[포트폴리오 슬롯 현황] 현재 활성 {active_held_count}/{effective_max_symbols}종목 "
+            + (
+                "(만석 — 신규 편입 시 기존 종목 퇴출이 필요하므로 숙성도·기대수익 우위가 명확할 때만 교체하라)"
+                if active_held_count >= effective_max_symbols
+                else f"(여유 슬롯 {effective_max_symbols - active_held_count}개)"
+            )
+        )
+        macro_context = f"{slot_status}\n\n{macro_context}" if macro_context else slot_status
     latest_digest = await db.get_latest_insight_digest(conn)
 
     # [Phase 3] 공분산·HRP 포트폴리오 리스크 진단을 AI 리밸런싱 컨텍스트에 주입 (추가 API 호출 0회)
@@ -482,6 +530,22 @@ async def propose_rebalance(
         else None
     )
 
+    remove_exit_types = {
+        r["symbol"]: str(r.get("exit_type") or "UNKNOWN").upper()
+        for r in valid_removes
+        if r.get("symbol")
+    }
+    holding_days = {
+        p["symbol"]: float(p["days_held"])
+        for p in current_positions
+        if p.get("days_held") is not None
+    }
+    position_returns = {
+        p["symbol"]: float(p["roi_pct"]) / 100.0
+        for p in current_positions
+        if p.get("roi_pct") is not None
+    }
+
     validation = validate_proposal(
         proposed_weights,
         active_weights,
@@ -500,6 +564,11 @@ async def propose_rebalance(
         max_add_weight_pct=max_add_weight,
         max_non_defensive_equity_pct=enforce_gross_cap,
         defensive_symbols=defensive_syms,
+        remove_exit_types=remove_exit_types,
+        holding_days=holding_days,
+        position_returns=position_returns,
+        min_hold_days=settings.AI_REBALANCE_MIN_HOLD_DAYS,
+        min_hold_loss_bypass_pct=settings.AI_REBALANCE_MIN_HOLD_LOSS_BYPASS_PCT,
     )
     # Shadow 모드: 실제로는 차단하지 않고, 모드 2 총량 상한이 켜져 있었다면 차단됐을 제안을 감사 원장에 기록
     if validation.ok and wr_policy.is_shadow and not wr_policy.is_stale and wr_policy.gross_equity_cap < 0.999:
@@ -521,6 +590,11 @@ async def propose_rebalance(
             max_add_weight_pct=max_add_weight,
             max_non_defensive_equity_pct=wr_policy.gross_equity_cap,
             defensive_symbols=defensive_syms,
+            remove_exit_types=remove_exit_types,
+            holding_days=holding_days,
+            position_returns=position_returns,
+            min_hold_days=settings.AI_REBALANCE_MIN_HOLD_DAYS,
+            min_hold_loss_bypass_pct=settings.AI_REBALANCE_MIN_HOLD_LOSS_BYPASS_PCT,
         )
         if not shadow_check.ok:
             await log_war_room_shadow_event(

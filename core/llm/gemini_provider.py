@@ -103,46 +103,21 @@ class _InsightDigestSchema(BaseModel):
     holdings_watch: List[str] = Field(description="현재 보유 종목과 관련된 관전 포인트 및 주의점")
 
 
-
-class _ReportAnalysisItem(BaseModel):
-    research_id: int = Field(description="리포트 ID")
-    stance: str = Field(description="리포트 어조: POSITIVE, NEUTRAL, NEGATIVE 중 하나")
-    summary: str = Field(description="한국어 2문장 핵심 요약")
-    key_points: List[str] = Field(description="핵심 분석 포인트 (최대 3개)")
-    catalysts: List[str] = Field(description="상승/실적 개선 모멘텀 및 촉매 (최대 2개)")
-    risks: List[str] = Field(description="주의해야 할 리스크/우려 요인 (최대 2개)")
-
-
-class _ReportAnalysisBatchSchema(BaseModel):
-    items: List[_ReportAnalysisItem] = Field(description="분석된 리포트 목록")
-
-
-class _ThemeItem(BaseModel):
-    theme: str = Field(description="테마/키워드 명칭")
-    evidence: str = Field(description="해당 테마가 부각된 이유/근거")
-    symbols: List[str] = Field(description="관련 종목명 또는 종목코드 목록")
-
-
-class _NotableSymbolItem(BaseModel):
-    symbol: str = Field(description="종목코드")
-    name: str = Field(description="종목명")
-    why: str = Field(description="주목해야 하는 핵심 이유 1~2문장")
-    stance: str = Field(description="POSITIVE, NEUTRAL, 또는 CAUTION")
-
-
-class _InsightDigestSchema(BaseModel):
-    headline: str = Field(description="오늘 시장/발굴 종합 한 줄 요약")
-    themes: List[_ThemeItem] = Field(description="오늘 주목할 핵심 테마 목록 (최대 5개)")
-    notable_symbols: List[_NotableSymbolItem] = Field(description="가장 주목할 종목 목록 (최대 8개)")
-    risks: List[str] = Field(description="시장 및 업종 주요 경계 요인 (최대 4개)")
-    holdings_watch: List[str] = Field(description="현재 보유 종목과 관련된 관전 포인트 및 주의점")
-
-
-
 def _format_candidate(c: Dict[str, Any], total_equity: Optional[float] = None) -> str:
     parts = []
     if c.get("angle_label"):
         parts.append(f"관점 {c['angle_label']} (점수 {c.get('score', 0):.2f})")
+    if c.get("appearance_days") is not None:
+        win = c.get("window_observed_days") or settings.DISCOVERY_PERSISTENCE_WINDOW_DAYS
+        if c.get("is_matured", True):
+            parts.append(
+                f"지속성 {c['appearance_days']}/{win}거래일"
+                f"(연속 {c.get('streak_days', 1)}일, 숙성점수 {c.get('persistence_score', c.get('score', 0)):.2f})"
+            )
+        else:
+            parts.append(
+                f"[1일차 단기신호·미숙성 - 관찰권장] (단기점수 {c.get('raw_score', c.get('score', 0)):.2f})"
+            )
     if c.get("last_close") and float(c["last_close"]) > 0:
         px = float(c["last_close"])
         if total_equity and total_equity > 0:
@@ -350,14 +325,19 @@ class GeminiProvider(LLMProvider):
             for attempt in range(1, max_attempts + 1):
                 t0 = time.perf_counter()
                 try:
-                    response = await self._client.aio.models.generate_content(
-                        model=model,
-                        contents=prompt,
-                        config=types.GenerateContentConfig(
-                            response_mime_type="application/json",
-                            response_schema=response_schema,
-                            temperature=temperature,
+                    timeout_sec = float(getattr(settings, "GEMINI_TIMEOUT_SEC", 90.0))
+                    response = await asyncio.wait_for(
+                        self._client.aio.models.generate_content(
+                            model=model,
+                            contents=prompt,
+                            config=types.GenerateContentConfig(
+                                response_mime_type="application/json",
+                                response_schema=response_schema,
+                                temperature=temperature,
+                                automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+                            ),
                         ),
+                        timeout=timeout_sec,
                     )
                     elapsed_ms = (time.perf_counter() - t0) * 1000.0
                     p_tok, o_tok, th_tok, tot_tok = self._extract_usage_tokens(response)
@@ -405,6 +385,25 @@ class GeminiProvider(LLMProvider):
                                 f"Gemini 모델 '{model}' 429 재시도 소진 - 백업 모델 '{models[i + 1]}'로 전환"
                             )
                             break
+                    raise
+                except asyncio.TimeoutError as e:
+                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                    last_exc = e
+                    await self._record_usage_safe(
+                        task_type=task_type, tier=tier, model=model, latency_ms=elapsed_ms, status="error"
+                    )
+                    if attempt < max_attempts:
+                        backoff = 1.5 * attempt
+                        logger.warning(
+                            f"Gemini 모델 '{model}' 타임아웃 — {backoff:.1f}초 대기 후 재시도"
+                        )
+                        await asyncio.sleep(backoff)
+                        continue
+                    elif i < len(models) - 1:
+                        logger.warning(
+                            f"Gemini 모델 '{model}' 타임아웃 재시도 소진 - 백업 모델 '{models[i + 1]}'로 전환"
+                        )
+                        break
                     raise
                 except genai_errors.ServerError as e:
                     elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -464,9 +463,9 @@ class GeminiProvider(LLMProvider):
                 raise ValueError(f"알 수 없는 direction: {direction}")
             strength = max(0.0, min(1.0, parsed.strength))
             return {"direction": direction, "strength": strength, "reasoning": parsed.reasoning}
-        except Exception:
+        except Exception as e:
             logger.exception(f"'{symbol}' 뉴스 감성분석 실패 - 안전하게 HOLD로 귀결")
-            return dict(SAFE_HOLD)
+            return {**SAFE_HOLD, "_error": str(e)}
 
     async def propose_weights(self, symbols: List[str]) -> Dict[str, Any]:
         prompt = (
@@ -535,6 +534,7 @@ class GeminiProvider(LLMProvider):
             "   - 보유 종목을 제외(removes)하거나 비중을 축소할 때는 각 종목의 '평단가'와 '내 평단가 대비 ROI'를 반드시 대조하라.",
             "   - 평단가 대비 손실이 경미하거나(-5% 이내) 횡보 중인 종목을 단순한 단기 보조지표(RSI/MACD 데드크로스) 일시 둔화만으로 섣불리 손절·교체 매매하지 마라.",
             "   - 특히 고배당 인프라(맥쿼리인프라 등), 배당금융, 필수 소비/방어 자산은 배당 수익률과 현금흐름 방어력이 있으므로, 펀더멘털의 치명적 훼손이나 거시 국면의 명백한 역풍이 아니라면 잦은 손절을 지양하고 비중을 유지하라.",
+            f"   - [최소 보유기간 및 일관성 원칙] 신규 편입 후 {settings.AI_REBALANCE_MIN_HOLD_DAYS}일 미만 보유 종목은 편입 시점에 이미 존재하던 정적 과거 지표(90일 변동성·MDD·샤프)를 사유로 조기 제외하지 마라. 명백한 신규 펀더멘털 훼손(THESIS_BREAK) 또는 진입 대비 {settings.AI_REBALANCE_MIN_HOLD_LOSS_BYPASS_PCT:.0%} 이하의 손실 확대(RISK)가 있을 때만 제외할 수 있다.",
             "   - 반대로 평단가 대비 유의미한 수익(+10% 이상)이 났거나 추세가 완전히 꺾인 종목, 또는 명백한 악재/리스크가 확인된 종목을 우선적 이익 실현 및 위험 관리(removes/축소) 대상으로 삼아라.",
             "",
         ]
@@ -564,7 +564,13 @@ class GeminiProvider(LLMProvider):
             if "roi_pct" in p:
                 metrics_parts.append(f"내 평단가 대비 ROI {p['roi_pct']:+.1f}%")
             if "days_held" in p:
-                metrics_parts.append(f"보유 {p['days_held']:.0f}일")
+                min_hold = int(getattr(settings, "AI_REBALANCE_MIN_HOLD_DAYS", 0) or 0)
+                hold_note = (
+                    f" [최소보유기간 {min_hold}일 보호 중]"
+                    if min_hold > 0 and float(p.get("qty") or 0) > 0 and float(p["days_held"]) < min_hold
+                    else ""
+                )
+                metrics_parts.append(f"보유 {p['days_held']:.0f}일{hold_note}")
             if "cagr_pct" in p:
                 metrics_parts.append(f"CAGR {p['cagr_pct']:+.1f}%")
             if "mdd_pct" in p:
@@ -604,7 +610,10 @@ class GeminiProvider(LLMProvider):
                 lines.append(_format_candidate(c, total_equity=total_equity))
         else:
             lines.append("")
-            lines.append("[신규 편입 후보] 없음 - adds는 반드시 빈 배열로 응답하라.")
+            if max_symbols_added == 0:
+                lines.append("[신규 편입 후보] 없음 — 이번 검토는 방어 전용이므로 adds는 반드시 빈 배열([])로 출력하라.")
+            else:
+                lines.append("[신규 편입 후보] 없음 - adds는 반드시 빈 배열로 응답하라.")
         if macro_context:
             lines.append("")
             lines.append(f"[참고 시장 맥락] {macro_context}")
@@ -846,7 +855,7 @@ class GeminiProvider(LLMProvider):
                 "risks": parsed.risks[:4],
                 "holdings_watch": parsed.holdings_watch[:4],
             }
-        except Exception:
+        except Exception as e:
             logger.exception("인사이트 다이제스트 LLM 생성 실패 - 기본 폴백 반환")
-            return fallback
+            return {**fallback, "_error": str(e)}
 

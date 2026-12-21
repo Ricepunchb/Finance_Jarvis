@@ -80,6 +80,11 @@ def validate_proposal(
     max_add_weight_pct: Optional[float] = None,
     max_non_defensive_equity_pct: Optional[float] = None,
     defensive_symbols: Optional[set[str]] = None,
+    remove_exit_types: Optional[Dict[str, str]] = None,
+    holding_days: Optional[Dict[str, float]] = None,
+    position_returns: Optional[Dict[str, float]] = None,
+    min_hold_days: int = 0,
+    min_hold_loss_bypass_pct: float = -0.05,
 ) -> ValidationResult:
     if not proposed_weights:
         return ValidationResult(False, "제안된 비중이 비어 있음")
@@ -196,5 +201,28 @@ def validate_proposal(
         return ValidationResult(False, f"신규 편입 종목 수 상한 초과 ({len(adds)} > {max_symbols_added})")
     if len(removes) > max_symbols_removed:
         return ValidationResult(False, f"제외 종목 수 상한 초과 ({len(removes)} > {max_symbols_removed})")
+
+    # 신규 편입 직후 잦은 번복(flip-flop) 회전 방지: 최소 보유기간 미달 보유 종목은
+    # 명백한 펀더멘털 훼손(THESIS_BREAK) 또는 진입 대비 유의미한 손실 확대(RISK + return <= bypass) 외 조기 제외를 차단한다.
+    if min_hold_days > 0 and holding_days:
+        exit_map = remove_exit_types or {}
+        ret_map = position_returns or {}
+        for sym in removes:
+            if held_quantities is not None and held_quantities.get(sym, 0.0) <= 0:
+                continue
+            days = holding_days.get(sym)
+            if days is None or days >= min_hold_days:
+                continue
+            exit_type = str(exit_map.get(sym, "UNKNOWN") or "UNKNOWN").upper()
+            if exit_type == "THESIS_BREAK":
+                continue
+            ret = ret_map.get(sym)
+            if exit_type == "RISK" and ret is not None and ret <= min_hold_loss_bypass_pct:
+                continue
+            return ValidationResult(
+                False,
+                f"{sym} 최소 보유기간({min_hold_days}일) 미달 (보유 {days:.1f}일, exit_type={exit_type}) — "
+                f"펀더멘털 훼손(THESIS_BREAK) 또는 진입 대비 {min_hold_loss_bypass_pct:.0%} 이하 손실 외 조기 제외 불가",
+            )
 
     return ValidationResult(True)

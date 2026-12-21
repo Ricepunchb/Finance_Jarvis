@@ -295,6 +295,15 @@ def _render_heatmap(data: Dict[str, Any], names: Dict[str, str], currency: str) 
 
 def render(data: Dict[str, Any], names: Dict[str, str]) -> None:
     currency = account_currency(data)
+    dq = data.get("data_quality") or {}
+    if dq.get("status") and dq.get("status") != "CONFIRMED":
+        reasons_txt = ", ".join(dq.get("reasons") or [])
+        st.warning(
+            f"**[잠정 · PROVISIONAL]** 양방향 원장 대조/기초 잔고 검증 미완료 구간입니다 "
+            f"(확정 수익률 표시 및 전략 학습·자동 승격 제외): {reasons_txt}"
+        )
+    elif dq.get("status") == "CONFIRMED":
+        st.success("**[확정 · CONFIRMED]** 양방향 원장 대조 및 기초 명세 검증 통과 구간")
     for w in data.get("warnings", []):
         st.warning(w)
     _kpis(data["kpis"], currency)

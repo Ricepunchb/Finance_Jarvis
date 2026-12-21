@@ -16,11 +16,13 @@ import asyncio
 import json
 import logging
 import time
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
-from core import db, discovery, discovery_sources, kis_domestic, portfolio_agent, proxy_mapping, rebalancer
+from core import db, discovery, discovery_sources, kis_domestic, portfolio_agent, proxy_mapping, rebalance_policy, rebalancer
+from core.ai_rebalance_guard import compute_effective_max_symbols
 from core.config import settings
 from core.kis_client import AsyncKISClient
 from core.utils.krx_calendar import is_krx_trading_day
@@ -31,6 +33,14 @@ KST = ZoneInfo("Asia/Seoul")
 CHECK_INTERVAL_SEC = 60  # 정밀 스케줄링 폴링 주기 (1분) - 정각(09, 12, 15, 21시) 도달 시 즉시 트리거
 REBALANCE_CHECK_INTERVAL_SEC = 3600  # 리밸런스 드리프트/뉴스 감성 검사 주기 (1시간)
 STATE_DISCOVERY_TRIGGERED = "ai_rebalance_discovery_triggered_json"
+
+
+@dataclass(frozen=True)
+class RebalanceTrigger:
+    kind: str
+    detail: str
+    briefing_id: str = ""
+    symbols: tuple[str, ...] = ()
 
 
 class PortfolioScheduler:
@@ -91,6 +101,8 @@ class PortfolioScheduler:
             ):
                 return
 
+            if not await self._may_update_targets(conn):
+                return
             if await db.get_state(conn, "ai_rebalance_scheduler_enabled") != "1":
                 return
             retry = await db.get_state(conn, "ai_rebalance_recheck")
@@ -102,69 +114,85 @@ class PortfolioScheduler:
                         conn, client=self.client, trigger_type="RECHECK", trigger_detail=retry,
                     )
                     await self._maybe_auto_apply(conn, res, retry=False)
-                    await self._mark_decision(conn)
+                    await self._mark_decision(conn, res)
                     return
             if await self._cooldown_active(conn):
                 return
 
+            if not await self._within_consolidation_window(conn):
+                return
+
             await db.set_state(conn, "last_rebalance_trigger_check_at", str(time.time()))
 
-            if await self._periodic_due(conn):
-                logger.info("AI 포트폴리오 에이전트: 정기 재검토 트리거")
-                res = await portfolio_agent.propose_rebalance(
-                    conn, client=self.client, trigger_type="SCHEDULED",
-                    trigger_detail=f"{settings.AI_REBALANCE_PERIODIC_INTERVAL_DAYS}일 정기 재검토",
-                )
-                await self._maybe_auto_apply(conn, res)
-                await self._mark_decision(conn)
+            trigger = await self._next_trigger(conn)
+            if not trigger:
                 return
-
-            discovery_detail = await self._discovery_trigger_detail(conn)
-            if discovery_detail:
-                logger.info(f"AI 포트폴리오 에이전트: 발굴 트리거 - {discovery_detail}")
-                res = await portfolio_agent.propose_rebalance(
-                    conn, client=self.client, trigger_type="DISCOVERY", trigger_detail=discovery_detail,
-                )
-                await self._maybe_auto_apply(conn, res)
-                await self._mark_decision(conn)
+            logger.info("AI 포트폴리오 재검토 %s — %s", trigger.kind, trigger.detail)
+            result = await portfolio_agent.propose_rebalance(
+                conn, client=self.client, trigger_type=trigger.kind, trigger_detail=trigger.detail,
+            )
+            if not result or result.get("status") in {"FAILED", "ERROR"}:
                 return
-
-            drift_detail = await self._drift_trigger_detail(conn)
-            if drift_detail:
-                logger.info(f"AI 포트폴리오 에이전트: 드리프트 트리거 - {drift_detail}")
-                res = await portfolio_agent.propose_rebalance(
-                    conn, client=self.client, trigger_type="DRIFT", trigger_detail=drift_detail,
-                )
-                await self._maybe_auto_apply(conn, res)
-                await self._mark_decision(conn)
-                return
-
-            news_detail = await self._news_event_trigger_detail(conn)
-            if news_detail:
-                logger.info(f"AI 포트폴리오 에이전트: 뉴스이벤트 트리거 - {news_detail}")
-                res = await portfolio_agent.propose_rebalance(
-                    conn, client=self.client, trigger_type="NEWS_EVENT", trigger_detail=news_detail,
-                )
-                await self._maybe_auto_apply(conn, res)
-                await self._mark_decision(conn)
-                return
-
-            war_room_detail = await self._war_room_shift_trigger_detail(conn)
-            if war_room_detail:
-                logger.info(f"AI 포트폴리오 에이전트: 미래전략실 국면전환 트리거 - {war_room_detail}")
-                res = await portfolio_agent.propose_rebalance(
-                    conn, client=self.client, trigger_type="WAR_ROOM_SHIFT", trigger_detail=war_room_detail,
-                )
-                await self._maybe_auto_apply(conn, res)
-                await self._mark_decision(conn)
+            if trigger.briefing_id:
+                await db.set_state(conn, "war_room_last_shift_briefing_id", trigger.briefing_id)
+            if trigger.kind == "SCHEDULED":
+                await db.set_state(conn, "ai_rebalance_last_scheduled_run_at", str(time.time()))
+            if trigger.symbols:
+                await self._mark_discovery_triggered(conn, list(trigger.symbols))
+            await self._maybe_auto_apply(conn, result)
+            await self._mark_decision(conn, result)
+            mode = (settings.AI_REBALANCE_PLAN_CONSOLIDATION_MODE or "immediate").strip().lower()
+            if mode in ("pre_market_single", "weekly_pre_market"):
+                today_key = datetime.now(KST).strftime("%Y-%m-%d")
+                await db.set_state(conn, "ai_rebalance_consolidated_day", today_key)
+                if rebalance_policy.classify_trigger(trigger.kind) == "OPPORTUNITY":
+                    await db.set_state(conn, "ai_rebalance_consolidated_at", str(time.time()))
         finally:
             await conn.close()
+
+    async def _within_consolidation_window(self, conn, *, now: Optional[datetime] = None) -> bool:
+        """P1-1: 장 시작 전 단일 유효 계획 통합 모드 가드.
+        기본 모드('immediate')에서는 기존 동작 그대로 항상 True를 반환한다.
+        'pre_market_single'/'weekly_pre_market'에서는 정보 수집(발굴/뉴스)은 계속하되
+        목표 비중 확정은 KRX 거래일 장 시작 전(08:00~08:55 KST) 하루 1회 윈도우로 통합한다.
+        (weekly_pre_market의 주간/격주 간격 제한은 _next_trigger 내 SCHEDULED/DISCOVERY 정책에서
+        처리하므로, DEFENSE 트랙은 주간 대기를 우회해 거래일 장 전에 즉시 대응할 수 있다.)
+        """
+        mode = (settings.AI_REBALANCE_PLAN_CONSOLIDATION_MODE or "immediate").strip().lower()
+        if mode == "immediate":
+            return True
+        dt = now or datetime.now(KST)
+        last_day = await db.get_state(conn, "ai_rebalance_consolidated_day")
+        return rebalance_policy.is_in_pre_market_window(
+            dt,
+            trading_day=is_krx_trading_day(dt.date()),
+            last_consolidated_day=last_day,
+        )
+
+    async def _next_trigger(self, conn) -> Optional[RebalanceTrigger]:
+        """매매 위험에 영향을 주는 국면·뉴스를 정기 검토와 신규 발굴보다 먼저 확인한다."""
+        shift = await self._war_room_shift_trigger_detail(conn)
+        if shift:
+            return shift
+        news = await self._news_event_trigger_detail(conn)
+        if news:
+            return RebalanceTrigger("NEWS_EVENT", news)
+        if await self._periodic_due(conn):
+            return RebalanceTrigger("SCHEDULED", f"{settings.AI_REBALANCE_PERIODIC_INTERVAL_DAYS}일 정기 재검토")
+        drift = await self._drift_trigger_detail(conn)
+        if drift:
+            return RebalanceTrigger("DRIFT", drift)
+        discovery = await self._discovery_trigger_detail(conn, mark_triggered=False)
+        if discovery:
+            detail, symbols = discovery
+            return RebalanceTrigger("DISCOVERY", detail, symbols=tuple(symbols))
+        return None
 
     async def _warm_shadow_cache(self, conn, now: datetime) -> None:
         """장 종료 후 점검당 한 종목씩 학습·매도 사후 비교용 확정 일봉을 채운다."""
         if self.is_meritz or 8 <= now.hour < 16:
             return
-        train = settings.META_LABELING_MODE.lower() == "shadow"
+        train = settings.META_LABELING_MODE.lower() in ("shadow", "active")
         compare = settings.KR_SELL_SHADOW_ENABLED
         if not train and not compare:
             return
@@ -218,6 +246,15 @@ class PortfolioScheduler:
         if all(n >= 2 for n, _ in self._shadow_attempts.values()):
             self._shadow_cache_day = day
 
+    async def _may_update_targets(self, conn):
+        import os
+        owner = await db.get_state(conn, "pid")
+        if owner and owner != str(os.getpid()):
+            return False
+        return (await db.get_state(conn, "engine_running") == "1"
+                and await db.get_state(conn, "manual_resume_required") != "1"
+                and await db.get_state(conn, "kill_switch_active") != "1")
+
     async def _auto_enabled(self, conn) -> bool:
         state = await db.get_state(conn, "ai_rebalance_auto_apply")
         return settings.AI_REBALANCE_AUTO_APPLY if state is None else state == "1"
@@ -227,7 +264,8 @@ class PortfolioScheduler:
             return
         event_id = res["event_id"]
         try:
-            await db.apply_rebalance_event(conn, event_id, True, "auto_apply", client=self.client)
+            if await self._may_update_targets(conn):
+                await db.apply_rebalance_event(conn, event_id, True, "auto_apply", client=self.client)
         except db.RebalanceConflict as exc:
             logger.warning("AI 리밸런싱 #%s 승인 보류 (%s)", event_id, exc)
             event = await db.get_rebalance_event(conn, event_id)
@@ -253,35 +291,90 @@ class PortfolioScheduler:
         logger.info(
             f"AI 인사이트 & 발굴 정기 스케줄러 트리거 ({now_kst.strftime('%Y-%m-%d %H:%M:%S')} KST, 슬롯={slot_key})"
         )
-        await db.set_state(conn, "last_insight_schedule_slot", slot_key)
         try:
             await discovery_sources.refresh_dynamic_universe(conn, self.client, trigger_type="SCHEDULED")
+            await db.set_state(conn, "last_insight_schedule_slot", slot_key)
             return True
         except Exception:
             logger.exception("AI 인사이트 & 동적 종목 발굴 갱신 실패 - 다음 tick에 재시도")
             return False
 
     async def _cooldown_active(self, conn) -> bool:
+        mode = (settings.AI_REBALANCE_PLAN_CONSOLIDATION_MODE or "immediate").strip().lower()
+        if mode in ("pre_market_single", "weekly_pre_market"):
+            # 통합 윈도우 모드는 거래일 장 전(08:00~08:55 KST) 1회 실행을 ai_rebalance_consolidated_day/at으로
+            # 직접 통제하므로, 24시간 초 단위 쿨다운으로 인한 윈도우 밀림·누락을 방지한다.
+            return False
         raw = await db.get_state(conn, "ai_rebalance_last_decision_at")
         if raw is None:
             return False
         return (time.time() - float(raw)) < settings.AI_REBALANCE_MIN_INTERVAL_SEC
 
-    async def _mark_decision(self, conn) -> None:
+    async def _mark_decision(self, conn, result) -> None:
+        if not result or result.get("status") in {"FAILED", "ERROR"}:
+            return
         await db.set_state(conn, "ai_rebalance_last_decision_at", str(time.time()))
 
     async def _periodic_due(self, conn) -> bool:
         raw = await db.get_state(conn, "ai_rebalance_last_scheduled_run_at")
-        if raw is None:
-            due = True
-        else:
-            elapsed_days = (time.time() - float(raw)) / 86400
-            due = elapsed_days >= settings.AI_REBALANCE_PERIODIC_INTERVAL_DAYS
-        if due:
-            await db.set_state(conn, "ai_rebalance_last_scheduled_run_at", str(time.time()))
-        return due
+        last_ts = float(raw) if raw is not None else None
+        mode = (settings.AI_REBALANCE_PLAN_CONSOLIDATION_MODE or "immediate").strip().lower()
+        return rebalance_policy.is_periodic_due(
+            now_ts=time.time(),
+            last_scheduled_ts=last_ts,
+            interval_days=settings.AI_REBALANCE_PERIODIC_INTERVAL_DAYS,
+            margin_days=0.5 if mode == "weekly_pre_market" else 0.0,
+        )
 
-    async def _discovery_trigger_detail(self, conn) -> Optional[str]:
+    async def _compute_portfolio_capacity(
+        self, conn, active_weights: dict[str, float]
+    ) -> Optional[rebalance_policy.PortfolioCapacity]:
+        """DISCOVERY 단독 트리거의 무퇴출 편입 가능 여부를 판단할 계좌 수용력을 조회한다."""
+        if self.client is None or self.is_meritz:
+            return None
+        try:
+            balance = await kis_domestic.get_balance(self.client)
+            summary = balance.get("summary") or {}
+            total_equity = float(summary.get("nass_amt") or 0)
+            if total_equity <= 0:
+                return None
+            # 주문 가능 현금 우선, 없으면 예수금 총액(dnca_tot_amt)으로 계산
+            raw_cash = summary.get("dnca_tot_amt")
+            cash = float(raw_cash) if raw_cash not in (None, "") else 0.0
+            cash_ratio = max(0.0, min(1.0, cash / total_equity))
+            active_count = sum(1 for w in active_weights.values() if (w or 0.0) > 0)
+            eff_max = compute_effective_max_symbols(
+                settings.AI_REBALANCE_MAX_PORTFOLIO_SYMBOLS,
+                total_equity,
+                settings.AI_REBALANCE_MIN_POSITION_VALUE_KRW,
+                settings.AI_REBALANCE_MIN_PORTFOLIO_SYMBOLS_FLOOR,
+            )
+            return rebalance_policy.PortfolioCapacity(
+                active_symbol_count=active_count,
+                max_symbols=eff_max,
+                cash_ratio=cash_ratio,
+                min_slot_weight=settings.AI_REBALANCE_MIN_SYMBOL_WEIGHT_PCT,
+            )
+        except Exception:
+            logger.debug("포트폴리오 수용력 조회 실패 - 보수적 폴백", exc_info=True)
+            return None
+
+    async def _mark_discovery_triggered(self, conn, symbols: list[str]) -> None:
+        if not symbols:
+            return
+        now = time.time()
+        raw = await db.get_state(conn, STATE_DISCOVERY_TRIGGERED)
+        try:
+            triggered_map = json.loads(raw) if raw else {}
+        except Exception:
+            triggered_map = {}
+        cutoff = now - 7 * 86400
+        triggered_map = {k: float(v) for k, v in triggered_map.items() if float(v) >= cutoff}
+        for sym in symbols:
+            triggered_map[sym] = now
+        await db.set_state(conn, STATE_DISCOVERY_TRIGGERED, json.dumps(triggered_map, ensure_ascii=False))
+
+    async def _discovery_trigger_detail(self, conn, *, mark_triggered: bool = True):
         """신선한 발굴 캐시에서 아직 보유하지 않았고 최근 트리거된 적 없는 고득점(>= AI_REBALANCE_DISCOVERY_TRIGGER_SCORE)
         우량 후보가 출현했을 때 정기 주기를 기다리지 않고 즉시 리밸런싱을 트리거한다 (KIS 호출 없음)."""
         active_weights = await db.get_active_target_weights(conn)
@@ -297,14 +390,21 @@ class PortfolioScheduler:
             return None
 
         enabled = {c["symbol"] for c in await db.list_candidate_universe(conn)}
+        entries = list(cache.get("entries", []))
+        try:
+            entries = await discovery.apply_conviction(conn, entries)
+        except Exception:
+            logger.debug("DISCOVERY 트리거 숙성도 조회 실패 - 기본 점수 유지", exc_info=True)
+
         recently_removed = set(
             await db.list_recently_removed_symbols(conn, settings.AI_REBALANCE_REMOVED_COOLDOWN_DAYS)
         )
-        # [방안 2] 우수 발굴 시 쿨다운 즉시 면제 (고득점 발굴 시 신규 편입 후보 및 트리거 허용)
+        min_score = settings.AI_REBALANCE_DISCOVERY_TRIGGER_SCORE
+        # 쿨다운 면제는 다일 숙성(is_matured=True)까지 통과한 고득점 지속 종목에만 부여한다.
         high_score_exemptions = {
             e["symbol"]
-            for e in cache.get("entries", [])
-            if float(e.get("score") or 0.0) >= settings.AI_REBALANCE_DISCOVERY_TRIGGER_SCORE
+            for e in entries
+            if e.get("is_matured", True) and float(e.get("score") or 0.0) >= min_score
         }
         recently_removed -= high_score_exemptions
         active_held = {s for s, w in active_weights.items() if (w or 0.0) > 0}
@@ -321,11 +421,12 @@ class PortfolioScheduler:
             s: float(ts) for s, ts in triggered_map.items() if (now - float(ts)) < expiry_sec
         }
 
-        min_score = settings.AI_REBALANCE_DISCOVERY_TRIGGER_SCORE
         qualifying = []
-        for e in cache.get("entries", []):
+        for e in entries:
             sym = e.get("symbol")
             if not sym or sym not in enabled or sym in held_or_excluded or sym in triggered_map:
+                continue
+            if not e.get("is_matured", True):
                 continue
             if proxy_enabled:
                 proxy_info = proxy_mapping.get_proxy_etf(sym)
@@ -338,24 +439,42 @@ class PortfolioScheduler:
             if score >= min_score:
                 qualifying.append(e)
 
-        if not qualifying:
+        mode = (settings.AI_REBALANCE_PLAN_CONSOLIDATION_MODE or "immediate").strip().lower()
+        capacity = (
+            await self._compute_portfolio_capacity(conn, active_weights)
+            if (qualifying and settings.AI_REBALANCE_DISCOVERY_REQUIRE_OPEN_SLOT and mode in ("pre_market_single", "weekly_pre_market"))
+            else None
+        )
+        gate = rebalance_policy.evaluate_trigger_gate(
+            kind="DISCOVERY",
+            consolidation_mode=mode,
+            capacity=capacity,
+            require_open_slot_for_discovery=settings.AI_REBALANCE_DISCOVERY_REQUIRE_OPEN_SLOT,
+            has_matured_candidate=bool(qualifying),
+        )
+        if not gate.allowed:
+            if qualifying:
+                logger.info("DISCOVERY 단독 트리거 보류: %s", gate.reason)
             return None
 
         qualifying.sort(key=lambda x: float(x.get("score") or 0.0), reverse=True)
+        mark_syms: list[str] = []
         for e in qualifying:
             sym = e["symbol"]
-            triggered_map[sym] = now
+            mark_syms.append(sym)
             if proxy_enabled:
                 proxy_info = proxy_mapping.get_proxy_etf(sym)
                 if proxy_info:
-                    triggered_map[proxy_info["proxy_symbol"]] = now
+                    mark_syms.append(proxy_info["proxy_symbol"])
 
-        await db.set_state(conn, STATE_DISCOVERY_TRIGGERED, json.dumps(triggered_map, ensure_ascii=False))
+        if mark_triggered:
+            await self._mark_discovery_triggered(conn, mark_syms)
 
         top = qualifying[0]
         angle_str = top.get("angle_label") or top.get("angle") or "복합"
         extra = f" 외 {len(qualifying) - 1}건" if len(qualifying) > 1 else ""
-        return f"고득점 발굴 포착: {top['symbol']}({top.get('name', '')}) 점수 {float(top['score']):.2f} [{angle_str}]{extra}"
+        detail = f"고득점 발굴 포착: {top['symbol']}({top.get('name', '')}) 점수 {float(top['score']):.2f} [{angle_str}]{extra}"
+        return detail if mark_triggered else (detail, mark_syms)
 
     async def _drift_trigger_detail(self, conn) -> Optional[str]:
         """국내 종목만 검사한다 - 해외는 환율까지 조회해야 해 이 저빈도 체크의 범위를
@@ -392,6 +511,10 @@ class PortfolioScheduler:
             qty = float((positions.get(symbol) or {}).get("qty") or 0)
             current_weight = (qty * price) / total_equity
             target = active_weights[symbol]
+            if target <= 0:
+                # 이미 제외(목표비중 0)되어 트레이딩 엔진의 청산을 기다리는 종목은
+                # 드리프트 리밸런싱 트리거 대상에서 제외한다(휴장일 연쇄 리밸런스·제외 사유 덮어쓰기 방지).
+                continue
             drift = rebalancer.compute_drift(current_weight, target, settings.REBALANCE_BAND_PCT)
             if not drift.in_band and abs(drift.drift) > (
                 settings.REBALANCE_BAND_PCT + settings.AI_REBALANCE_DRIFT_TRIGGER_BUFFER_PCT
@@ -409,17 +532,33 @@ class PortfolioScheduler:
         since_ts = float(raw) if raw is not None else (time.time() - 86400)
 
         cur = await conn.execute(
-            "SELECT symbol, sentiment_signal FROM decision_log WHERE ts > ? "
-            "AND sentiment_signal IS NOT NULL AND sentiment_signal != 'None' "
-            "ORDER BY id DESC LIMIT 200",
+            "SELECT symbol, sentiment_signal, context_json FROM decision_log WHERE ts > ? "
+            "ORDER BY id DESC LIMIT 300",
             (since_ts,),
         )
         rows = await cur.fetchall()
         for row in rows:
             if row["symbol"] not in active_weights:
                 continue
+            parsed = None
+            raw_sent = row["sentiment_signal"]
+            if raw_sent and raw_sent not in ("None", "N/A"):
+                try:
+                    parsed = ast.literal_eval(raw_sent)
+                except Exception:
+                    parsed = None
+            # NO_OP(예: news_veto) 행은 sentiment_signal 컬럼이 'N/A'이고 context_json 안에 실제 dict가 들어있다.
+            if not isinstance(parsed, dict) and row["context_json"]:
+                try:
+                    ctx = json.loads(row["context_json"])
+                    cand_sent = ctx.get("sentiment_signal")
+                    if isinstance(cand_sent, dict):
+                        parsed = cand_sent
+                except Exception:
+                    parsed = None
+            if not isinstance(parsed, dict):
+                continue
             try:
-                parsed = ast.literal_eval(row["sentiment_signal"])
                 strength = float(parsed.get("strength") or 0)
                 direction = parsed.get("direction")
             except Exception:
@@ -438,10 +577,14 @@ class PortfolioScheduler:
             # 1) 미국장 글로벌 유망 종목 발굴 스코어링 주기적 갱신 (내부 4시간 캐시 TTL 적용)
             try:
                 from core.us_market.discovery import score_us_discovery_universe
-                await score_us_discovery_universe(conn, force_refresh=False)
+                from core.us_market.evolution import refresh_evolution
+                snapshot = await score_us_discovery_universe(conn, force_refresh=False)
+                await refresh_evolution(conn, snapshot, time.time(), allow_apply=await self._may_update_targets(conn))
             except Exception as disc_err:
                 logger.warning(f"미국장 발굴 엔진 백그라운드 스코어링 갱신 실패: {disc_err}")
 
+            if not await self._may_update_targets(conn):
+                return
             if await db.get_state(conn, "ai_rebalance_scheduler_enabled") != "1":
                 return
 
@@ -486,7 +629,7 @@ class PortfolioScheduler:
 
                         if regime_flipped or periodic_due:
                             trigger_lbl = f"국면 전환({prev_regime} -> {cur_regime})" if regime_flipped else f"{getattr(settings, 'US_REBALANCE_TRADING_DAYS', 20)}거래일 정기 갱신"
-                            if is_auto:
+                            if is_auto and await self._may_update_targets(conn):
                                 # 실제 목표비중 리밸런싱 반영 (내부에서 텔레그램 리밸런싱 이벤트 알림 발송)
                                 await propose_us_sortino_optimal_weights(conn, client=self.client, apply_immediately=True)
                                 logger.info(f"🇺🇸 3-Sleeve 목표비중 자동 갱신 완료 ({trigger_lbl})")
@@ -500,20 +643,29 @@ class PortfolioScheduler:
                 except Exception as s3_err:
                     logger.warning(f"미국장 3-Sleeve 국면 점검 중 예외: {s3_err}")
 
-            drift = await analyze_us_portfolio_drift(conn, client=self.client)
+            from core.us_market.client import get_us_market_status
+            drift = await analyze_us_portfolio_drift(
+                conn, client=self.client, persist_cash_baseline=bool(get_us_market_status().get("is_regular_open"))
+            )
             plan = build_us_rebalance_plan(drift)
 
             if plan.items and plan.trigger_type in ("CASH_INFLOW", "BAND_DRIFT"):
                 # 단순 계획 브리핑은 발송하지 않고, 실제 리밸런싱이 집행될 때(execute_us_rebalance_plan 내부)만 텔레그램 발송
                 if is_auto:
-                    exec_res = await execute_us_rebalance_plan(conn, plan, client=self.client)
-                    logger.info(f"🇺🇸 메리츠 포트폴리오 스케줄러 자동 리밸런싱 집행 결과: {exec_res}")
+                    from core.us_market.client import get_us_market_status
+                    if not get_us_market_status().get("is_regular_open"):
+                        logger.info("🇺🇸 미국 정규장 외 시간 — 메리츠 자동 리밸런싱 집행 보류")
+                    else:
+                        exec_res = await execute_us_rebalance_plan(
+                            conn, plan, client=self.client, require_market_open=True
+                        )
+                        logger.info(f"🇺🇸 메리츠 포트폴리오 스케줄러 자동 리밸런싱 집행 결과: {exec_res}")
         except Exception as e:
             logger.warning(f"메리츠 포트폴리오 스케줄러 틱 처리 중 예외: {e}")
         finally:
             await conn.close()
 
-    async def _war_room_shift_trigger_detail(self, conn) -> Optional[str]:
+    async def _war_room_shift_trigger_detail(self, conn) -> Optional[RebalanceTrigger]:
         """[모드 2] 미래전략실 국면 악화 전환 또는 DEFCON<=2 격상 시 리밸런싱 트리거(briefing_id별 1회)."""
         try:
             from core.war_room.policy import load_active_war_room_policy, log_war_room_shadow_event
@@ -537,8 +689,7 @@ class PortfolioScheduler:
                 return None
 
             if wr_policy.is_active_mode2:
-                await db.set_state(conn, "war_room_last_shift_briefing_id", str(wr_policy.briefing_id))
-                return wr_policy.rebalance_shift_reason
+                return RebalanceTrigger("WAR_ROOM_SHIFT", wr_policy.rebalance_shift_reason, str(wr_policy.briefing_id))
 
             if wr_policy.is_shadow:
                 await db.set_state(conn, "war_room_last_shift_briefing_id", str(wr_policy.briefing_id))

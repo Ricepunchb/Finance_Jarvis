@@ -16,7 +16,22 @@ def trading_day(day: date, offset: int) -> date:
     return day
 
 
-async def _removal(conn, symbol):
+def _parse_json_list(raw) -> list:
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, list) else []
+    except Exception:
+        return []
+
+
+async def resolve_removal_info(conn, symbol: str) -> dict:
+    """제외(target_weight=0) 종목의 실제 제거 이벤트·exit_type·교체 후보를 복원한다.
+
+    후속 승인 리밸런싱이 active_target_weights.source_proposal_id를 덮어써도
+    최근 APPROVED 이벤트 이력을 역추적해 원래 제거 사유(RISK/THESIS_BREAK/ROTATION/CAPACITY)를 보존한다.
+    """
     cur = await conn.execute(
         "SELECT e.id,e.symbols_removed,e.symbols_added FROM active_target_weights a "
         "JOIN target_weights t ON t.id=a.source_proposal_id "
@@ -24,15 +39,47 @@ async def _removal(conn, symbol):
         "WHERE a.symbol=? AND a.weight=0 AND e.status='APPROVED'", (symbol,),
     )
     row = await cur.fetchone()
+    if row:
+        removed = [r for r in _parse_json_list(row["symbols_removed"]) if r.get("symbol") == symbol]
+        if removed:
+            added = _parse_json_list(row["symbols_added"])
+            return {
+                "event_id": row["id"],
+                "exit_type": removed[0].get("exit_type", "UNKNOWN") if len(removed) == 1 else "UNKNOWN",
+                "candidates": [r["symbol"] for r in added if r.get("symbol")],
+            }
+
+    # 최신 source_proposal_id가 후속 이벤트로 덮어씌워진 경우, 최근 승인 이력에서 실제 제거 이벤트를 역추적한다.
+    hist = await conn.execute(
+        "SELECT id,symbols_removed,symbols_added FROM rebalance_events "
+        "WHERE status='APPROVED' ORDER BY id DESC LIMIT 30"
+    )
+    for ev in await hist.fetchall():
+        removed_list = _parse_json_list(ev["symbols_removed"])
+        added_list = _parse_json_list(ev["symbols_added"])
+        matched = [r for r in removed_list if r.get("symbol") == symbol]
+        if matched:
+            return {
+                "event_id": ev["id"],
+                "exit_type": matched[0].get("exit_type", "UNKNOWN") if len(matched) == 1 else "UNKNOWN",
+                "candidates": [r["symbol"] for r in added_list if r.get("symbol")],
+            }
+        if any(a.get("symbol") == symbol for a in added_list):
+            # 제거 이후 재편입된 종목이면 그 이전의 오래된 제거 이력은 사용하지 않는다.
+            break
+
     if not row:
         return {}
-    removed = [r for r in json.loads(row["symbols_removed"] or "[]") if r["symbol"] == symbol]
-    added = json.loads(row["symbols_added"] or "[]")
+    added = _parse_json_list(row["symbols_added"])
     return {
         "event_id": row["id"],
-        "exit_type": removed[0].get("exit_type", "UNKNOWN") if len(removed) == 1 else "UNKNOWN",
-        "candidates": [r["symbol"] for r in added],
+        "exit_type": "UNKNOWN",
+        "candidates": [r["symbol"] for r in added if r.get("symbol")],
     }
+
+
+async def _removal(conn, symbol):
+    return await resolve_removal_info(conn, symbol)
 
 
 async def _recent_loss(conn, symbol, cycle_id, now):
@@ -58,7 +105,7 @@ async def evaluate(conn, symbol, cycle_id, action, context, combined, now):
     qty = int(action.qty)
     price = context["price"]
     avg = context.get("exit_check", {}).get("avg_price", 0)
-    if action.reason == "excluded_liquidation":
+    if action.reason in ("excluded_liquidation", "risk_excluded_liquidation"):
         removal = await _removal(conn, symbol)
         kind = removal.get("exit_type", "UNKNOWN")
         if kind not in ("ROTATION", "CAPACITY"):
