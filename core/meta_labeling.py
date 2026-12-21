@@ -470,6 +470,7 @@ def filter_purged_records(
     *,
     cutoff_date: str,
     max_samples: int = 1200,
+    include_ready: bool = False,
 ) -> Tuple[np.ndarray, np.ndarray, List[str]]:
     """사전 계산 레코드에서 `label_ready_date <= cutoff_date`인 확정 표본만 추출한다 (누수 0)."""
     cutoff_ts = pd.Timestamp(cutoff_date)
@@ -481,6 +482,8 @@ def filter_purged_records(
     X = np.vstack([r[2] for r in selected])
     y = np.array([r[3] for r in selected], dtype=np.float64)
     dates = [r[0].strftime("%Y-%m-%d") for r in selected]
+    if include_ready:
+        dates = [(r[0], r[1]) for r in selected]
     return X, y, dates
 
 
@@ -494,6 +497,7 @@ def build_triple_barrier_dataset(
     flow_weight: float = 0.15,
     min_strength: float = 0.40,
     max_lookback_bars: int = 360,
+    include_ready: bool = False,
 ) -> Tuple[np.ndarray, np.ndarray, List[str]]:
     """cutoff_date 이전 데이터만으로(Purged: 최소 H거래일 전) 1차 BUY 시그널 학습셋을 구축한다."""
     cutoff_ts = pd.Timestamp(cutoff_date)
@@ -518,7 +522,7 @@ def build_triple_barrier_dataset(
         flow_weight=flow_weight,
         min_strength=min_strength,
     )
-    return filter_purged_records(recs, cutoff_date=cutoff_date)
+    return filter_purged_records(recs, cutoff_date=cutoff_date, include_ready=include_ready)
 
 
 def _sigmoid(z: np.ndarray) -> np.ndarray:
@@ -591,6 +595,7 @@ def fit_meta_model(
     min_val_auc: float = 0.52,
     max_val_brier: float = 0.25,
     embargo_samples: int = 5,
+    intervals=None,
     cutoff_date: str = "",
 ) -> MetaModelArtifact:
     """Purged 시계열 내부 OOS 검증을 통과한 경우에만 유효(is_valid=True) 아티팩트를 반환한다."""
@@ -619,10 +624,17 @@ def fit_meta_model(
     # 시계열 75% 학습 / Embargo / 25% OOS 검증 (미래 누수 차단)
     split_idx = int(n * 0.75)
     val_start = min(n - 1, split_idx + embargo_samples)
-    X_tr, y_tr = X[:split_idx], y[:split_idx]
+    if intervals is not None:
+        if len(intervals) != n:
+            raise ValueError("라벨 구간과 표본 수 불일치")
+        first_validation = intervals[val_start][0]
+        train = [j for j in range(split_idx) if intervals[j][1] < first_validation]
+        X_tr, y_tr = X[train], y[train]
+    else:
+        X_tr, y_tr = X[:split_idx], y[:split_idx]
     X_val, y_val = X[val_start:], y[val_start:]
 
-    if len(y_val) < 8 or int(np.sum(y_val >= 0.5)) == 0 or int(np.sum(y_val < 0.5)) == 0:
+    if len(y_tr) < 8 or len(np.unique(y_tr)) < 2 or len(y_val) < 8 or int(np.sum(y_val >= 0.5)) == 0 or int(np.sum(y_val < 0.5)) == 0:
         return MetaModelArtifact(
             weights=zeros, bias=0.0, feat_mean=zeros, feat_std=ones,
             is_valid=False, sample_count=n, pos_count=n_pos,

@@ -19,18 +19,102 @@
 - 1달러 미만: 0.0001달러 또는 0.001달러 (소수점 4자리)
 - 1달러 이상: 0.01달러 (센트 단위, 소수점 2자리)
 """
+import json
 import math
-from typing import Union
+import sqlite3
+from pathlib import Path
+from typing import Optional, Set, Tuple, Union
+
+_KOREAN_ETF_PREFIXES = (
+    "KODEX", "TIGER", "KBSTAR", "RISE", "ACE", "SOL", "HANARO",
+    "ARIRANG", "PLUS", "KOSEF", "KIWOOM", "TIMEFOLIO", "KINDEX", "WON",
+)
+_KNOWN_NUMERIC_KRX_ETFS: Set[str] = {
+    "069500", "102110", "114800", "122630", "133690", "143850", "148020",
+    "152100", "153130", "161510", "229200", "233740", "252670", "278530",
+    "305720", "329200", "357870", "360750", "364980", "371460", "379800",
+    "379810", "381170", "381180", "396500", "411060", "423160", "441680",
+    "446720", "448290", "449450", "453810", "458730", "463250", "465580",
+    "472150", "476800", "483280", "487240", "490600", "494420",
+}
+_ETF_MAP_FILE = Path(__file__).resolve().parent.parent.parent / "data" / "etf_intelligence_map.json"
+_ETF_JSON_CACHE: Tuple[float, Set[str]] = (0.0, set())
+_DB_ETF_CACHE: Tuple[str, Set[str]] = ("", set())
 
 
-def is_krx_etf(symbol: str) -> bool:
-    """KRX 종목코드가 ETF/ETN인지 판별 (문자 포함 종목코드 또는 알려진 ETF 패턴)."""
+def _is_etf_name(name: Optional[str]) -> bool:
+    if not name:
+        return False
+    u = str(name).strip().upper()
+    return any(u.startswith(p) for p in _KOREAN_ETF_PREFIXES) or "ETF" in u or "ETN" in u
+
+
+def _load_json_krx_etfs() -> Set[str]:
+    global _ETF_JSON_CACHE
+    try:
+        if not _ETF_MAP_FILE.exists():
+            return set()
+        mtime = _ETF_MAP_FILE.stat().st_mtime
+        if _ETF_JSON_CACHE[0] == mtime:
+            return _ETF_JSON_CACHE[1]
+        data = json.loads(_ETF_MAP_FILE.read_text(encoding="utf-8"))
+        syms = {
+            str(k).strip().upper()
+            for k in (data.keys() if isinstance(data, dict) else [])
+            if len(str(k).strip()) == 6 and str(k).strip().isdigit()
+        }
+        _ETF_JSON_CACHE = (mtime, syms)
+        return syms
+    except Exception:
+        return set()
+
+
+def _load_db_krx_etfs() -> Set[str]:
+    global _DB_ETF_CACHE
+    try:
+        from core.config import settings
+        db_path = str(getattr(settings, "DB_PATH", "") or "")
+        if not db_path or not Path(db_path).exists():
+            return set()
+        if _DB_ETF_CACHE[0] == db_path:
+            return _DB_ETF_CACHE[1]
+        conn = sqlite3.connect(f"file:{Path(db_path).resolve()}?mode=ro", uri=True, timeout=0.5)
+        try:
+            rows = conn.execute("SELECT symbol, name FROM stock_master").fetchall()
+        finally:
+            conn.close()
+        syms = {
+            str(s).strip().upper()
+            for s, n in rows
+            if s and len(str(s).strip()) == 6 and _is_etf_name(n)
+        }
+        _DB_ETF_CACHE = (db_path, syms)
+        return syms
+    except Exception:
+        return set()
+
+
+def is_krx_etf(symbol: str, name: Optional[str] = None) -> bool:
+    """KRX 종목코드가 ETF/ETN인지 판별 (문자 포함 코드, 이름 접두어, ETF 맵/stock_master 기반)."""
     if not symbol:
         return False
     sym = symbol.strip().upper()
-    # 종목코드에 알파벳이 들어간 경우 (예: 0040X0, 0000X0 등 합성/액티브 ETF/ETN)
-    if any(c.isalpha() for c in sym):
+    # 1. 종목코드에 알파벳이 들어간 경우 (예: 0040X0, 0000X0 등 합성/액티브 ETF/ETN)
+    if len(sym) == 6 and any(c.isalpha() for c in sym) and any(c.isdigit() for c in sym):
         return True
+    if any(c.isalpha() for c in sym) and len(sym) == 6:
+        return True
+    # 2. 종목명이 주어진 경우 ETF 브랜드/키워드 판별
+    if _is_etf_name(name):
+        return True
+    # 3. 6자리 숫자 KRX ETF (정적 핵심셋 + etf_intelligence_map.json + stock_master)
+    if len(sym) == 6 and sym.isdigit():
+        if sym in _KNOWN_NUMERIC_KRX_ETFS:
+            return True
+        if sym in _load_json_krx_etfs():
+            return True
+        if sym in _load_db_krx_etfs():
+            return True
     return False
 
 

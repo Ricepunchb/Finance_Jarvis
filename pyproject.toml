@@ -24,6 +24,7 @@ dependencies = [
     "websockets>=14.0",
     "xlrd>=2.0.1",
     "yfinance>=1.7.0",
+    "youtube-transcript-api>=1.2.6",
 ]
 
 [project.optional-dependencies]
@@ -33,6 +34,9 @@ open-jev = [
     "transformers>=4.48.0",
     "accelerate>=1.0.0",
     "sentencepiece>=0.2.0",
+]
+transcripts = [
+    "youtube-transcript-api>=1.2.6",
 ]
 
 [dependency-groups]

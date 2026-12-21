@@ -29,7 +29,9 @@ class InstanceLock:
             raise EngineAlreadyRunningError(
                 f"다른 엔진 프로세스가 이미 실행 중입니다 (lock: {self.path})."
             )
-        os.write(self._fd, str(os.getpid()).encode())
+        os.lseek(self._fd, 0, os.SEEK_SET)
+        os.ftruncate(self._fd, 0)
+        os.write(self._fd, f"{os.getpid()}\n".encode())
 
     def release(self) -> None:
         if self._fd is not None:

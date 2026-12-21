@@ -80,6 +80,7 @@ class MeritzWebSocketClient:
         self._task: Optional[asyncio.Task] = None
         self._heartbeat_task: Optional[asyncio.Task] = None
         self._stopping = False
+        self._subscribed = False
 
     @property
     def is_connected(self) -> bool:
@@ -108,7 +109,7 @@ class MeritzWebSocketClient:
         while not self._stopping:
             try:
                 await asyncio.sleep(self._HEARTBEAT_INTERVAL_SEC)
-                if self.is_connected:
+                if self.is_connected and self._subscribed:
                     await self.on_any_message()
             except asyncio.CancelledError:
                 break
@@ -116,6 +117,7 @@ class MeritzWebSocketClient:
                 logger.debug(f"메리츠 웹소켓 하트비트 갱신 중 예외: {e}")
 
     async def _connect_and_subscribe(self) -> None:
+        self._subscribed = False
         token = await self.client.issue_token()
         self._ws = await websockets.connect(self.ws_url, ping_interval=20, ping_timeout=20)
         subscribe_msg = {
@@ -137,8 +139,10 @@ class MeritzWebSocketClient:
                 if self._ws is None:
                     await self._connect_and_subscribe()
                 async for raw in self._ws:
+                    ok = await self._handle_message(raw)
+                    if not ok:
+                        raise ConnectionError("메리츠 웹소켓 구독 ACK 실패 — 재연결")
                     await self.on_any_message()
-                    await self._handle_message(raw)
                 delay = self._RECONNECT_BASE_DELAY_SEC
             except asyncio.CancelledError:
                 break
@@ -149,29 +153,43 @@ class MeritzWebSocketClient:
                 await asyncio.sleep(delay)
                 delay = min(delay * 2, self._RECONNECT_MAX_DELAY_SEC)
             finally:
+                self._subscribed = False
                 self._ws = None
 
-    async def _handle_message(self, raw: str) -> None:
+    async def _handle_message(self, raw: str) -> bool:
         try:
             msg = json.loads(raw)
         except Exception:
-            return
+            return True
         if not isinstance(msg, dict):
-            return
+            return True
         head = msg.get("header") or {}
         if "rsp_cd" in head:
             rsp_cd = str(head.get("rsp_cd") or "")
             if rsp_cd not in ("00000", "0000"):
+                self._subscribed = False
                 logger.error(f"메리츠 웹소켓 구독 실패: [{rsp_cd}] {head.get('rsp_msg')}")
-            else:
-                logger.info(f"메리츠 웹소켓 구독 ACK 확인 ({head.get('tr_cd')})")
-            return
+                if hasattr(self.client, "invalidate_token"):
+                    try:
+                        self.client.invalidate_token()
+                    except Exception:
+                        pass
+                if self._ws is not None:
+                    try:
+                        await self._ws.close()
+                    except Exception:
+                        pass
+                return False
+            self._subscribed = True
+            logger.info(f"메리츠 웹소켓 구독 ACK 확인 ({head.get('tr_cd')})")
+            return True
 
         body = msg.get("body")
         if isinstance(body, dict) and head.get("tr_cd") == TR_CD_OVERSEAS_NOTICE:
             normalized = normalize_meritz_notice(body)
             if normalized.get("ODER_NO"):
                 await self.on_fill(normalized)
+        return True
 
     async def stop(self) -> None:
         self._stopping = True

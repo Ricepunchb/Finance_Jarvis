@@ -286,9 +286,9 @@ def query_api_status(api_port: int, timeout: float = 1.0) -> Optional[Dict[str, 
     return None
 
 
-def query_analytics_overview(api_port: int, timeout: float = 1.2) -> Optional[Dict[str, Any]]:
-    """FastAPI 엔진 제어 플레인 /analytics/overview 조회 (자산 및 손익)."""
-    url = f"http://127.0.0.1:{api_port}/analytics/overview"
+def query_analytics_overview(api_port: int, timeout: float = 3.0) -> Optional[Dict[str, Any]]:
+    """FastAPI 엔진 제어 플레인 /analytics/overview 조회 (캐시 기반 즉시 응답, 자산 및 손익)."""
+    url = f"http://127.0.0.1:{api_port}/analytics/overview?fetch_prices=false"
     try:
         resp = requests.get(url, timeout=timeout)
         if resp.status_code == 200:
@@ -382,6 +382,11 @@ def get_all_profiles_info() -> List[Dict[str, Any]]:
             "account_no": meta["account_no"],
             "is_mock": meta["is_mock"],
             "broker": meta.get("broker", "kis"),
+            "currency": (
+                analytics_info.get("currency")
+                if isinstance(analytics_info, dict) and analytics_info.get("currency")
+                else ("USD" if meta.get("broker") == "meritz" else "KRW")
+            ),
             "shadow_mode": meta.get("shadow_mode", False),
             "api_port": meta["api_port"],
             "front_port": meta["front_port"],
@@ -506,6 +511,8 @@ def start_profile(name: str, auto_start_trading: bool = True) -> Tuple[bool, str
             time.sleep(0.5)
             status = query_api_status(api_port)
             if status is not None:
+                if status.get("manual_resume_required"):
+                    return ok, msg + "\n현금 보호 중입니다. 매매 재개는 계좌에서 직접 시작하세요."
                 try:
                     requests.post(f"http://127.0.0.1:{api_port}/engine/start", timeout=5.0)
                     msg += f"\n트레이딩 루프(/engine/start)가 자동 활성화되었습니다."

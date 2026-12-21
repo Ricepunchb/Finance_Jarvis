@@ -1,13 +1,11 @@
 # core/reconciliation.py
 """엔진 시작 시(크래시 재기동 포함) 반드시 먼저 실행해야 하는 대조 절차.
 
-KIS 주문 API는 클라이언트가 지정하는 idempotency key를 지원하지 않는다 (확인됨).
-따라서 "이 intent가 실제로 브로커에 도달했는가"는 이번 사이클의 일별체결내역과
-symbol/side/qty/price/시간창으로 fuzzy-match 하는 방법밖에 없다. 후보가 정확히
-하나면 그 주문으로 확정하고, 0개면 "도달 안 함"으로 안전하게 결론 내리지만,
-2개 이상이면 절대 추측하지 않고 UNKNOWN으로 멈춰 사람이 확인하게 한다.
+접수 여부가 불명확한 주문은 종목, 방향, 수량, 거래일과 번호를 대조한다.
+원장 모드에서는 주문번호가 없으면 보류한다. 조회 실패 시 재전송하지 않는다.
 """
 import logging
+import math
 import time
 from datetime import datetime
 from typing import Any, Dict, List, Optional
@@ -17,7 +15,6 @@ import aiosqlite
 
 from core import db, kis_domestic, meritz_overseas
 from core.config import settings
-from core.kis_client import AsyncKISClient
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +41,8 @@ def _ord_tmd_to_epoch(ord_tmd: str, reference_epoch: float) -> Optional[float]:
     try:
         h, m, s = int(ord_tmd[0:2]), int(ord_tmd[2:4]), int(ord_tmd[4:6])
     except ValueError:
+        return None
+    if h > 23 or m > 59 or s > 59:
         return None
     combined = ref_dt_kst.replace(hour=h, minute=m, second=s, microsecond=0)
     return combined.timestamp()
@@ -81,17 +80,11 @@ def _resolve_status(row: Dict[str, Any], market: str = "domestic") -> str:
 async def _find_candidates(
     ccld_rows: List[Dict[str, Any]], intent: Dict[str, Any]
 ) -> List[Dict[str, Any]]:
-    # 1) intent에 kis_order_no가 이미 있는 경우: 주문번호(odno)로 우선 정확히 1:1 대조
-    kis_odno = (intent.get("kis_order_no") or "").strip()
-    if kis_odno:
-        by_odno = [
-            row for row in ccld_rows
-            if (row.get("odno") or "").strip() == kis_odno
-            or (row.get("odno") or "").strip().lstrip("0") == kis_odno.lstrip("0")
-        ]
-        if by_odno:
-            return by_odno
-
+    # 주문번호는 거래일마다 재사용될 수 있다. 번호가 있으면 추정 매칭 금지.
+    kis_odno = str(intent.get("kis_order_no") or "").strip()
+    dates = {datetime.fromtimestamp(intent["created_at"], tz=KST).strftime("%Y%m%d")}
+    if intent.get("market") == "overseas":
+        dates.add(datetime.fromtimestamp(intent["created_at"], ZoneInfo("America/New_York")).strftime("%Y%m%d"))
     market = intent.get("market", "domestic")
     fields = _MARKET_FIELDS[market]
     side_cd = _SIDE_TO_SLL_BUY_CD.get(intent["side"])
@@ -102,6 +95,13 @@ async def _find_candidates(
         if row.get("sll_buy_dvsn_cd") != side_cd:
             continue
         if float(row.get(fields["qty"]) or -1) != float(intent["qty"]):
+            continue
+        order_date = str(row.get("ord_dt") or "").replace("-", "")[:8]
+        if order_date and order_date not in dates:
+            continue
+        if kis_odno:
+            if str(row.get("odno") or "").strip().lstrip("0") == kis_odno.lstrip("0"):
+                candidates.append(row)
             continue
         if intent["order_type"] == "limit":
             if float(row.get(fields["price"]) or -1) != float(intent["price"] or -1):
@@ -122,7 +122,7 @@ async def reconcile_positions(client: Any, conn: aiosqlite.Connection) -> None:
 
     if not is_meritz:
         try:
-            balance = await kis_domestic.get_balance(client)
+            balance = await kis_domestic.get_balance(client, strict=True)
             held = {
                 h["pdno"]: (float(h.get("hldg_qty") or 0), float(h.get("pchs_avg_pric") or 0), "KRW")
                 for h in balance["holdings"] if h.get("pdno")
@@ -163,30 +163,27 @@ async def reconcile_unresolved_intents(
     unresolved = await db.get_unresolved_intents(conn, min_age_sec=min_age_sec)
     is_meritz = getattr(settings, "BROKER", "kis").lower() == "meritz"
 
-    if settings.DOMESTIC_ONLY and not is_meritz:
-        # 국내 전용 모드: 해외 intent는 대조하지 않는다 (조회를 안 하면 기록에 없다고 오판해 NOT_SUBMITTED로 바꿔버리기 때문)
-        unresolved = [i for i in unresolved if (i.get("market") or "domestic") != "overseas"]
+    market = "overseas" if is_meritz else "domestic"
+    unresolved = [i for i in unresolved if i["market"] == market]
     if not unresolved:
         return
 
+    if settings.ORDER_LEDGER_ENABLED:
+        from core.ledger.service import poll_open
+        await poll_open(client, conn, unresolved)
+        return
     oldest = min(i["created_at"] for i in unresolved)
-    start = datetime.fromtimestamp(oldest, tz=KST).strftime("%Y%m%d")
+    start_tz = ZoneInfo("America/New_York") if is_meritz else KST
+    start = datetime.fromtimestamp(oldest, tz=start_tz).strftime("%Y%m%d")
     today = datetime.now(tz=KST).strftime("%Y%m%d")
 
-    domestic_rows: List[Dict[str, Any]] = []
-    overseas_rows: List[Dict[str, Any]] = []
-
-    if not is_meritz:
+    fetch = meritz_overseas.get_ccnl if is_meritz else kis_domestic.get_daily_ccld
+    rows = None
+    if any(not str(i.get("kis_order_no")).startswith("SHADOW_") for i in unresolved):
         try:
-            domestic_rows = await kis_domestic.get_daily_ccld(client, start_date=start, end_date=today)
+            rows = await fetch(client, start_date=start, end_date=today, strict=True)
         except Exception:
-            logger.warning("국내 체결내역 조회 실패")
-
-    if is_meritz or not settings.DOMESTIC_ONLY:
-        try:
-            overseas_rows = await meritz_overseas.get_ccnl(client, start_date=start, end_date=today)
-        except Exception:
-            logger.warning("해외 체결내역 조회 실패 - 국내 intent만 대조하고 해외는 다음 재기동에 재시도")
+            logger.exception("%s 체결내역 조회 실패 — 미해결 상태 유지", market)
 
     for intent in unresolved:
         odno = str(intent.get("kis_order_no") or "")
@@ -194,91 +191,60 @@ async def reconcile_unresolved_intents(
         if odno.startswith("SHADOW_"):
             fill_qty = float(intent["qty"])
             fill_price = float(intent.get("price") or 0.0)
-            await db.update_order_intent(conn, intent["intent_id"], status="FILLED")
             await db.record_rest_fill(conn, intent["intent_id"], fill_qty, fill_price)
+            await db.update_order_intent(conn, intent["intent_id"], status="FILLED")
             logger.info(f"[SHADOW MODE] 가상 체결 확정 대조: intent={intent['intent_id']}, {intent['symbol']} {fill_qty}주 @ {fill_price}")
             continue
 
-        rows = overseas_rows if intent.get("market") == "overseas" else domestic_rows
-        candidates = await _find_candidates(rows, intent)
-        if len(candidates) == 0:
-            if intent["status"] == "PARTIALLY_FILLED":
-                continue  # 조회 실패나 페이지 누락으로 잔량을 추정하지 않는다.
-            if intent.get("kis_order_no"):
-                # 주문 생성 후 24시간 이상 경과한 과거 주문인데 당일 체결내역에 없는 경우:
-                # 잔고에 이미 수량이 반영되어 있는지 확인하여 FILLED 종결 또는 CANCELLED 처리
-                age_hours = (time.time() - float(intent.get("created_at") or time.time())) / 3600.0
-                if age_hours > 24.0:
-                    pos = await db.get_position(conn, intent["symbol"])
-                    pos_qty = float(pos.get("qty") or 0.0) if pos else 0.0
-                    # 이미 fills에 기록된 순체결수량과 현재 잔고의 차이(delta)로만 미기록 체결을 판정한다.
-                    # 단순 `pos_qty >= intent_qty` 비교는 기존 보유분 때문에 미체결 만료 매수를 유령 체결로 오판한다.
-                    cur_net = await conn.execute(
-                        "SELECT COALESCE(SUM(CASE WHEN oi.side = 'buy' THEN f.qty ELSE -f.qty END), 0.0) AS net_qty "
-                        "FROM fills f JOIN order_intents oi ON oi.intent_id = f.intent_id "
-                        "WHERE oi.symbol = ?",
-                        (intent["symbol"],),
-                    )
-                    recorded_net_qty = float((await cur_net.fetchone())["net_qty"] or 0.0)
-                    intent_qty = float(intent["qty"])
-                    side = str(intent.get("side") or "").lower()
-                    inferred_filled = (
-                        (side == "buy" and (pos_qty - recorded_net_qty) >= intent_qty - 1e-6)
-                        or (side == "sell" and (recorded_net_qty - pos_qty) >= intent_qty - 1e-6)
-                    )
-                    if inferred_filled:
-                        logger.info(
-                            f"과거 주문(intent={intent['intent_id']}, odno={intent['kis_order_no']})은 당일 내역에 없으나 "
-                            f"계좌 잔고({pos_qty}주)와 기록 순체결({recorded_net_qty}주) 차이로 체결 반영이 확인되어 FILLED 확정합니다."
-                        )
-                        await db.update_order_intent(conn, intent["intent_id"], status="FILLED")
-                        fill_price = float(intent.get("price") or 0.0)
-                        delta_qty = await db.record_rest_fill(
-                            conn, intent["intent_id"], intent_qty, fill_price
-                        )
-                        if delta_qty > 0:
-                            try:
-                                from core.us_market.notifier import notify_trade_fill
-                                await notify_trade_fill(
-                                    side=str(intent.get("side") or ""),
-                                    symbol=str(intent.get("symbol") or ""),
-                                    qty=delta_qty,
-                                    price=fill_price,
-                                    market=str(intent.get("market") or "domestic"),
-                                    reason=str(intent.get("reason") or ""),
-                                    order_no=str(intent.get("kis_order_no") or ""),
-                                )
-                            except Exception:
-                                logger.exception("잔고 대조 체결 텔레그램 알림 발송 중 예외")
-                    else:
-                        logger.warning(
-                            f"과거 주문(intent={intent['intent_id']}, odno={intent['kis_order_no']})이 24시간 이상 경과하고 "
-                            f"체결내역 및 잔고 증감(pos={pos_qty}, recorded_net={recorded_net_qty})에 미반영이므로 CANCELLED로 종결합니다."
-                        )
-                        await db.update_order_intent(conn, intent["intent_id"], status="CANCELLED")
-                    continue
-
-                # 당일 주문 건: 지연 등으로 일시 매칭이 안 될 수 있으므로 상태 유지
-                logger.warning(
-                    f"미해결 intent({intent['intent_id']})에 주문번호({intent['kis_order_no']})가 존재하나 "
-                    f"체결내역에서 찾지 못했습니다. 상태({intent.get('status', 'SUBMITTED')})를 유지합니다."
-                )
+        if rows is None:
+            if intent["status"] == "SUBMITTED":
+                await db.update_order_intent(conn, intent["intent_id"], "UNKNOWN")
+            continue
+        try:
+            candidates = await _find_candidates(rows, intent)
+        except (TypeError, ValueError):
+            logger.warning("주문내역 형식 오류 — 해당 종목만 대조 보류", exc_info=True)
+            continue
+        if not candidates:
+            # 조회 지연이나 외부 거래가 있을 수 있어 잔고 차이로 체결을 만들지 않는다.
+            if not odno:
+                await db.update_order_intent(conn, intent["intent_id"], status="UNKNOWN")
                 continue
-            # 기록에 없고 주문번호도 없음 -> 브로커에 도달하지 못했다고 결론. 재시도는 다음 사이클에 새 intent로.
-            await db.update_order_intent(conn, intent["intent_id"], status="NOT_SUBMITTED")
-        elif len(candidates) == 1:
+            age = time.time() - intent["created_at"]
+            expiry = 48 if intent["status"] == "PARTIALLY_FILLED" else 24
+            if age > expiry * 3600:
+                cur = await conn.execute(
+                    "SELECT COALESCE(SUM(CASE WHEN o.side='buy' THEN f.qty ELSE -f.qty END),0) "
+                    "FROM fills f JOIN order_intents o USING(intent_id) WHERE o.symbol=?",
+                    (intent["symbol"],),
+                )
+                net = (await cur.fetchone())[0]
+                pos = await db.get_position(conn, intent["symbol"])
+                status = "CANCELLED" if pos and pos["qty"] == net else "UNKNOWN"
+                await db.update_order_intent(conn, intent["intent_id"], status=status)
+            continue
+        if len(candidates) == 1:
             row = candidates[0]
-            status = _resolve_status(row, market=intent.get("market", "domestic"))
-            await db.update_order_intent(
-                conn, intent["intent_id"], status=status, kis_order_no=row.get("odno")
-            )
-            fields = _MARKET_FIELDS[intent.get("market", "domestic")]
+            fields = _MARKET_FIELDS[market]
             try:
+                status = _resolve_status(row, market=market)
                 ccld_qty_val = float(row.get(fields["ccld_qty"]) or 0)
                 ccld_price_val = float(row.get(fields["ccld_price"]) or 0)
+                if not 0 <= ccld_qty_val <= intent["qty"] or (
+                    ccld_qty_val and not (math.isfinite(ccld_price_val) and ccld_price_val > 0)
+                ):
+                    logger.warning("체결 수량/단가 오류 — 대조 보류")
+                    continue
                 delta_qty = await db.record_rest_fill(
                     conn, intent["intent_id"], ccld_qty_val, ccld_price_val,
                 )
+                await conn.execute(
+                    "UPDATE order_intents SET status=?, kis_order_no=COALESCE(?,kis_order_no), updated_at=? "
+                    "WHERE intent_id=? AND status IN ('PENDING','UNKNOWN','SUBMITTED','PARTIALLY_FILLED') "
+                    "AND (SELECT COALESCE(SUM(qty),0) FROM fills WHERE intent_id=?)=?",
+                    (status, row.get("odno"), time.time(), intent["intent_id"], intent["intent_id"], ccld_qty_val),
+                )
+                await conn.commit()
                 if delta_qty > 0:
                     try:
                         from core.us_market.notifier import notify_trade_fill

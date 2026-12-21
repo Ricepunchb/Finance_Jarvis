@@ -17,6 +17,7 @@ from core import db
 from core.config import settings
 
 KST = ZoneInfo("Asia/Seoul")
+NEW_YORK = ZoneInfo("America/New_York")
 
 # 관심 종목 중 이 비율 이상이 동시에 VI/거래정지 상태면 시장전체 이상으로 간주한다.
 # (KIS에는 KOSPI 지수 단위 서킷브레이커 API가 없어 이것이 유일한 대체 신호)
@@ -95,7 +96,7 @@ class RiskManager:
             sl_cutoff = now - (settings.STOP_LOSS_COOLDOWN_DAYS * 86400)
             sl_cur = await self.conn.execute(
                 "SELECT 1 FROM order_intents WHERE symbol = ? AND reason = 'STOP_LOSS' "
-                "AND created_at >= ? AND status NOT IN ('REJECTED', 'CANCELLED', 'NOT_SUBMITTED') LIMIT 1",
+                "AND created_at >= ? AND EXISTS(SELECT 1 FROM fills f WHERE f.intent_id=order_intents.intent_id) LIMIT 1",
                 (symbol, sl_cutoff),
             )
             if await sl_cur.fetchone() is not None:
@@ -103,15 +104,29 @@ class RiskManager:
 
         return False
 
+    def _trading_tz(self, symbol: Optional[str] = None) -> ZoneInfo:
+        if symbol:
+            from core.utils.symbol_mapper import is_overseas_symbol
+            if is_overseas_symbol(symbol):
+                return NEW_YORK
+        is_meritz = (
+            getattr(settings, "BROKER", "kis").lower() == "meritz"
+            or getattr(settings, "PROFILE_NAME", "").lower() == "meritz"
+        )
+        return NEW_YORK if is_meritz else KST
+
     # --- 분할 온보딩 매수 일일 예산 ---
 
     async def onboarding_notional_today(self, symbol: str) -> float:
-        """오늘(KST) 이 종목에 이미 낸(실패/취소 제외) 온보딩 매수의 명목금액 합."""
-        midnight = datetime.now(tz=KST).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+        """오늘(국내=KST, 해외/메리츠=ET) 이 종목에 이미 낸(실패/취소 제외) 온보딩 매수의 명목금액 합."""
+        tz = self._trading_tz(symbol)
+        midnight = datetime.now(tz=tz).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
         cur = await self.conn.execute(
-            "SELECT COALESCE(SUM(qty * COALESCE(price, 0)), 0) AS v FROM order_intents "
+            "SELECT COALESCE(SUM(COALESCE(f.gross,0) + CASE WHEN status IN ('REJECTED','CANCELLED','NOT_SUBMITTED') "
+            "THEN 0 ELSE MAX(0,qty-COALESCE(f.done,0))*COALESCE(price,0) END),0) AS v FROM order_intents "
+            "LEFT JOIN (SELECT intent_id,SUM(qty) done,SUM(qty*price) gross FROM priced_fills GROUP BY intent_id) f USING(intent_id) "
             "WHERE symbol = ? AND side = 'buy' AND reason = 'onboarding_tranche' AND created_at >= ? "
-            "AND status NOT IN ('REJECTED', 'CANCELLED', 'NOT_SUBMITTED')",
+            "AND COALESCE(kis_order_no,'') NOT GLOB 'SIM_*' AND COALESCE(kis_order_no,'') NOT GLOB 'SHADOW_*'",
             (symbol, midnight),
         )
         return float((await cur.fetchone())["v"])
@@ -119,7 +134,7 @@ class RiskManager:
     # --- 일일 손실 한도 ---
 
     def _today_key(self) -> str:
-        return datetime.now(tz=KST).strftime("%Y%m%d")
+        return datetime.now(tz=self._trading_tz()).strftime("%Y%m%d")
 
     async def add_daily_pnl(self, amount: float) -> None:
         today = self._today_key()
@@ -132,24 +147,106 @@ class RiskManager:
         await db.set_state(self.conn, "daily_loss_accum", str(accum))
 
     async def is_daily_loss_limit_hit(self, total_equity: float) -> bool:
-        today = self._today_key()
-        stored_date = await db.get_state(self.conn, "daily_loss_date")
-        if stored_date != today:
-            return False
-        accum = float(await db.get_state(self.conn, "daily_loss_accum") or 0.0)
+        now = datetime.now(tz=self._trading_tz())
+        midnight = now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+        cur = await self.conn.execute(
+            "SELECT COALESCE(SUM(MIN(0, f.price-s.basis)*f.qty),0) "
+            "FROM priced_fills f JOIN sell_context s USING(intent_id) JOIN order_intents o USING(intent_id) "
+            "WHERE f.filled_at>=? AND s.basis>0 "
+            "AND COALESCE(o.kis_order_no,'') NOT GLOB 'SIM_*' "
+            "AND COALESCE(o.kis_order_no,'') NOT GLOB 'SHADOW_*'", (midnight,),
+        )
+        accum = float((await cur.fetchone())[0])
+        manual = await self.conn.execute_fetchall(
+            "SELECT COALESCE(SUM(MIN(0,CAST(o.amount AS REAL)-m.basis*o.executed)),0) "
+            "FROM broker_orders o JOIN manual_trade_info m USING(market,trading_day,order_no) "
+            "WHERE o.trading_day=? AND o.intent_id IS NULL AND o.side='sell' AND m.basis>0",
+            (self._today_key(),))
+        accum += float(manual[0][0])
+        # 배포 당일 이전 버전에서 누적한 금액도 보존한다.
+        if await db.get_state(self.conn, "daily_loss_date") == self._today_key():
+            accum += float(await db.get_state(self.conn, "daily_loss_accum") or 0)
         return abs(accum) >= settings.MAX_DAILY_LOSS_PCT * total_equity
+
+    # --- P1-5: 현금흐름 조정 순자산(CF-adjusted NAV) 기준 MTM 일일 손실 및 고점 대비 낙폭 감시 ---
+
+    async def evaluate_mtm_and_drawdown(
+        self,
+        current_nav: float,
+        *,
+        external_cash_flow_since_last: float = 0.0,
+        prev_eod_nav: Optional[float] = None,
+        external_cash_flow_today: float = 0.0,
+    ) -> Dict[str, float | bool | None]:
+        """보유분 미실현 평가손실을 포함한 일일 MTM 수익률과 고점 대비 낙폭(Peak-to-Trough)을 별도 감시한다.
+        외부 입출금이 고점 낙폭을 왜곡하지 않도록 현금흐름 조정 부의 지수(wealth index)를 추적한다.
+        """
+        if current_nav <= 0:
+            return {
+                "daily_mtm_return": None,
+                "drawdown": 0.0,
+                "wealth_index": 1.0,
+                "wealth_peak": 1.0,
+                "daily_mtm_breached": False,
+                "drawdown_breached": False,
+            }
+
+        today = self._today_key()
+        stored_day = await db.get_state(self.conn, "mtm_nav_date")
+        last_nav_raw = await db.get_state(self.conn, "cf_last_nav")
+        wealth = float(await db.get_state(self.conn, "cf_wealth_index") or 1.0)
+        peak = float(await db.get_state(self.conn, "cf_wealth_peak") or 1.0)
+
+        if last_nav_raw is not None and float(last_nav_raw) > 0:
+            last_nav = float(last_nav_raw)
+            step_ret = (current_nav - external_cash_flow_since_last) / last_nav - 1.0
+            wealth = max(0.0, wealth * (1.0 + step_ret))
+            if wealth > peak:
+                peak = wealth
+        drawdown = (wealth / peak) - 1.0 if peak > 0 else 0.0
+
+        # 일일 MTM 수익률 기준선 (전일 종가 순자산 우선, 없으면 당일 최초 관측 순자산)
+        ref_nav = prev_eod_nav
+        if ref_nav is None or ref_nav <= 0:
+            if stored_day != today:
+                ref_nav = float(last_nav_raw) if (last_nav_raw and float(last_nav_raw) > 0) else current_nav
+                await db.set_state(self.conn, "mtm_prev_eod_nav", str(ref_nav))
+                await db.set_state(self.conn, "mtm_nav_date", today)
+            else:
+                saved_ref = await db.get_state(self.conn, "mtm_prev_eod_nav")
+                ref_nav = float(saved_ref) if (saved_ref and float(saved_ref) > 0) else current_nav
+        else:
+            await db.set_state(self.conn, "mtm_prev_eod_nav", str(ref_nav))
+            await db.set_state(self.conn, "mtm_nav_date", today)
+
+        daily_mtm_return = (current_nav - external_cash_flow_today) / ref_nav - 1.0 if ref_nav > 0 else 0.0
+
+        await db.set_state(self.conn, "cf_last_nav", str(current_nav))
+        await db.set_state(self.conn, "cf_wealth_index", str(wealth))
+        await db.set_state(self.conn, "cf_wealth_peak", str(peak))
+
+        mtm_limit = float(getattr(settings, "MTM_DAILY_LOSS_LIMIT_PCT", 0.0) or 0.0)
+        dd_limit = float(getattr(settings, "PEAK_DRAWDOWN_LIMIT_PCT", 0.0) or 0.0)
+        daily_mtm_breached = mtm_limit > 0 and daily_mtm_return <= -mtm_limit
+        drawdown_breached = dd_limit > 0 and drawdown <= -dd_limit
+        return {
+            "daily_mtm_return": daily_mtm_return,
+            "drawdown": drawdown,
+            "wealth_index": wealth,
+            "wealth_peak": peak,
+            "daily_mtm_breached": daily_mtm_breached,
+            "drawdown_breached": drawdown_breached,
+        }
 
     # --- 주문 크기 클램프 (베토가 아니라 한도 안으로 축소) ---
 
-    def clamp_qty_to_notional(
+    def get_max_order_notional(
         self,
-        qty: float,
-        price: float,
         symbol: Optional[str] = None,
         market: Optional[str] = None,
+        price: float = 0.0,
     ) -> float:
-        if price <= 0:
-            return qty
+        """종목·시장별 1회 최대 주문 금액 한도(해외 메리츠=USD, 국내=KRW)를 반환한다."""
         is_overseas = False
         if market == "overseas":
             is_overseas = True
@@ -160,12 +257,22 @@ class RiskManager:
             is_overseas = is_overseas_symbol(symbol)
         else:
             is_meritz = getattr(settings, "BROKER", "kis").lower() == "meritz"
-            is_overseas = is_meritz and price < 3000.0
+            is_overseas = is_meritz and 0 < price < 3000.0
 
         if is_overseas and getattr(settings, "MAX_ORDER_NOTIONAL_USD", 0) > 0:
-            max_qty = settings.MAX_ORDER_NOTIONAL_USD / price
-        else:
-            max_qty = settings.MAX_ORDER_NOTIONAL_KRW / price
+            return float(settings.MAX_ORDER_NOTIONAL_USD)
+        return float(settings.MAX_ORDER_NOTIONAL_KRW)
+
+    def clamp_qty_to_notional(
+        self,
+        qty: float,
+        price: float,
+        symbol: Optional[str] = None,
+        market: Optional[str] = None,
+    ) -> float:
+        if price <= 0:
+            return qty
+        max_qty = self.get_max_order_notional(symbol=symbol, market=market, price=price) / price
         return min(qty, max_qty)
 
     def clamp_buy_qty_to_position_cap(

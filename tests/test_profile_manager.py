@@ -46,7 +46,10 @@ SHADOW_MODE=True
         assert meta["shadow_mode"] is True
 
 
-def test_get_all_profiles_info():
+def test_get_all_profiles_info(tmp_path, monkeypatch):
+    monkeypatch.setattr("core.profile_manager.ROOT", tmp_path)
+    for name in ("isa", "mock", "real", "meritz"):
+        (tmp_path / f".env.{name}").write_text(f"PROFILE_NAME={name}\n", encoding="utf-8")
     profiles = get_all_profiles_info()
     assert isinstance(profiles, list)
     assert len(profiles) >= 4  # isa, mock, real, meritz

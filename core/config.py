@@ -198,6 +198,7 @@ class Settings(BaseSettings):
     VALUATION_CACHE_TTL_HOURS: int = 24
     DART_API_KEY: str = ""  # opendart.fss.or.kr 무료 가입 후 발급 (Phase 2, 현재 미사용)
 
+    ORDER_LEDGER_ENABLED: bool = True
     DB_PATH: str = f"data/jarvis_{_ACTIVE_PROFILE}.db" if _ACTIVE_PROFILE != "default" else "data/jarvis.db"
     ENGINE_LOCK_PATH: str = f"data/engine_{_ACTIVE_PROFILE}.lock" if _ACTIVE_PROFILE != "default" else "data/engine.lock"
 
@@ -289,6 +290,33 @@ class Settings(BaseSettings):
     AI_REBALANCE_NEWS_TRIGGER_STRENGTH: float = 0.7       # 보유종목 뉴스감성 강도가 이 이상이면 트리거
     AI_REBALANCE_DISCOVERY_TRIGGER_SCORE: float = 0.45    # 미보유 고득점 발굴 종목 출현 시 즉시 리밸런싱 트리거 임계치
     AI_REBALANCE_AUTO_APPLY: bool = False                 # True면 가드레일을 통과한 제안을 사람 승인 대기 없이 자동 반영
+    # P1-1: 계획 통합 모드 ("immediate"=기존 즉시 반영 | "pre_market_single"=장 전 단일 통합 | "weekly_pre_market"=주간 장 전 통합)
+    AI_REBALANCE_PLAN_CONSOLIDATION_MODE: str = "immediate"
+    # 신규 편입 종목 최소 보유기간 가드 (0이면 비활성; THESIS_BREAK 또는 진입 대비 손실 우회 임계 이하 RISK는 예외 허용)
+    AI_REBALANCE_MIN_HOLD_DAYS: int = 5
+    AI_REBALANCE_MIN_HOLD_LOSS_BYPASS_PCT: float = -0.05
+
+    # 발굴 다일 숙성 버퍼 & 비대칭 2-트랙 리밸런싱 정책
+    DISCOVERY_PERSISTENCE_WINDOW_DAYS: int = 5            # 최근 관측 거래일 윈도우
+    DISCOVERY_MIN_APPEARANCE_DAYS: int = 2                # 숙성 판정 최소 유효 등장 거래일 (5거래일 중 2거래일)
+    DISCOVERY_MIN_VALID_SCORE: float = 0.35               # 유효 등장 인정 최소 점수
+    DISCOVERY_UNMATURED_FLOOR: float = 0.65               # 미숙성 시 기본 보존 비율
+    DISCOVERY_HISTORY_RETENTION_DAYS: int = 30            # 일별 발굴 점수 이력 보관 일수
+    AI_REBALANCE_DISCOVERY_REQUIRE_OPEN_SLOT: bool = True # 만석/현금부족 시 DISCOVERY 단독 트리거 보류(정기 이관)
+    AI_REBALANCE_DEFENSE_HIDE_CANDIDATES: bool = True     # 보수적 B안: DEFENSE 트랙 검토 시 신규 후보 숨김
+
+    # P1-2: ISA 단순 후보 탈락 청산 유예 & 정수 주식 오차·비용 필터 (초기 기본값 OFF — 리플레이 검증 후 계좌별 활성화)
+    ISA_DROPOUT_LIQUIDATION_DEFER: bool = False
+    INTEGER_LOT_COST_GUARD_ENABLED: bool = False
+    INTEGER_LOT_EST_COST_BPS: float = 15.0                # 추정 왕복 거래비용(bp, 수수료+세금+스프레드)
+    INTEGER_LOT_COST_MARGIN_MULT: float = 2.0             # 목표 오차 개선액 > 거래비용 × 배수일 때만 주문 허용
+
+    # KIS 주문 해시키 (KIS EGW00318로 공식 폐지되어 기본 False — 필요 시에만 True로 활성화)
+    KIS_USE_HASHKEY: bool = False
+
+    # P1-5: MTM 일일 순자산 손실 & 고점 대비 낙폭(Peak-to-Trough) 감시 (0.0이면 관찰·경고만, >0이면 한도 적용)
+    MTM_DAILY_LOSS_LIMIT_PCT: float = 0.0
+    PEAK_DRAWDOWN_LIMIT_PCT: float = 0.0
 
     # --- 백테스팅 기본값 ---
     BACKTEST_DEFAULT_BENCHMARK: str = "360750"            # TIGER 미국S&P500 (국내상장 S&P 500 ETF, KRW 기준)

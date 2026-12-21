@@ -1,0 +1,189 @@
+"""Replays use synthetic order IDs. No network or profile data."""
+import asyncio
+from datetime import datetime
+from decimal import Decimal
+import random
+import time
+from unittest.mock import AsyncMock
+
+import pytest
+
+from core import db
+from core.config import settings
+from core.ledger import service
+from core.ledger.model import trading_day, zone
+from core.ledger.reconcile import audit_day
+from core.ledger.store import rows, ws_fill
+from core.order_manager import _cancel_ack
+from core.order_safety import TradingHalted, guarded_send
+
+KR = "domestic"
+US = "overseas"
+
+
+@pytest.fixture
+def replay(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "DB_PATH", str(tmp_path / "ledger.db"))
+    monkeypatch.setattr(settings, "ORDER_LEDGER_ENABLED", True)
+
+    def run(fn):
+        async def case():
+            await db.init_db()
+            c = await db.get_connection()
+            try:
+                await fn(c, trading_day(time.time(), KR))
+            finally:
+                await c.close()
+        asyncio.run(case())
+    return run
+
+
+async def submit(c, symbol, qty, no, side="buy", market=KR):
+    iid = await db.create_order_intent(c, await db.new_cycle(c), symbol, side, qty,
+                                       "limit", 100, "replay", market)
+    await db.update_order_intent(c, iid, "SUBMITTED", str(no))
+    return iid
+
+
+def kr(symbol, no, qty, done, gross, side="buy"):
+    return dict(pdno=symbol, odno=str(no), sll_buy_dvsn_cd="02" if side == "buy" else "01",
+                ord_qty=qty, tot_ccld_qty=done, tot_ccld_amt=gross, avg_prvs=round(gross/max(done, 1)))
+
+
+async def totals(c, iid):
+    data = await rows(c, "SELECT qty,price,amount FROM fills LEFT JOIN ledger_amounts USING(fill_id) "
+                      "WHERE intent_id=?", (iid,))
+    return sum(r[0] for r in data), sum(Decimal(r[2]) if r[2] else Decimal(str(r[0]*r[1])) for r in data)
+
+
+def test_ten_historical_gaps(replay):
+    @replay
+    async def run(c, day):
+        cases = [
+            ("454780", 3, 2, 102600, 307800, "buy"), ("051500", 37, 21, 20411, 755650, "buy"),
+            ("036460", 15, 8, 38200, 573000, "buy"), ("000660", 1, 0, 0, 1810000, "sell"),
+            ("214150", 11, 1, 23000, 253000, "buy"), ("251970", 7, 2, 77100, 539700, "sell"),
+            ("086450", 18, 4, 26600, 478800, "sell"), ("005930", 4, 0, 0, 1089000, "sell"),
+            ("365780", 11, 4, 86811, 954950, "sell"),
+        ]
+        records, expected = [], {}
+        for no, (sym, qty, old, price, total, side) in enumerate(cases, 1):
+            iid = await submit(c, sym, qty, no, side)
+            if old:
+                await db.record_rest_fill(c, iid, old, price)
+            await db.update_order_intent(c, iid, "FILLED")
+            records.append(kr(sym, no, qty, qty, total, side))
+            expected[iid] = (qty, total)
+        assert len(await audit_day(c, KR, day, records)) == 9
+        assert not await audit_day(c, KR, day, records[::-1])
+        for iid, pair in expected.items():
+            assert await totals(c, iid) == pair
+        iid = await submit(c, "SCHD", 4, "001", market=US)
+        await db.update_order_intent(c, iid, "SUBMITTED", "2")
+        parent = dict(pdno="SCHD", odno="1", sll_buy_dvsn_cd="02", ft_ord_qty=4,
+                      ft_ccld_qty=0, cntg_camt=0, ft_ord_unpr3="35.58")
+        child = dict(parent, odno="2", orgl_oder_no="1", ft_ccld_qty=4, cntg_camt="142.80",
+                     cntg_no="123", ft_ord_unpr3="35.70")
+        usday = trading_day(time.time(), US)
+        assert len(await audit_day(c, US, usday, [child, child, parent])) == 1
+        assert not await audit_day(c, US, usday, [parent, child])
+        assert await totals(c, iid) == (4, Decimal("142.80"))
+        assert not await rows(c, "SELECT * FROM ledger_holds")
+        await audit_day(c, US, usday, [parent, dict(child, cntg_camt=150)])
+        assert (await rows(c, "SELECT detail FROM ledger_holds"))[0][0].startswith("execution ID")
+        assert await totals(c, iid) == (4, Decimal("142.80"))
+
+
+def test_concurrent_notices_and_cumulative_replay(replay):
+    @replay
+    async def run(c, day):
+        iid = await submit(c, "A", 20, 42)
+        intent = (await db.get_unresolved_intents(c))[0]
+        rng = random.Random(42)
+        total = 0
+        for done in range(1, 21):
+            price = rng.randrange(100, 200)
+            total += price
+            record = kr("A", 42, 20, done, total)
+            await asyncio.gather(ws_fill(c, intent, 1, price, time.time()),
+                                 audit_day(c, KR, day, [record, record]))
+            assert await totals(c, iid) == (done, total)
+        await _cancel_ack(c, iid)
+        assert not await db.get_unresolved_intents(c)
+        await audit_day(c, KR, day, [kr("A", 42, 20, 1, 101), kr("B", 43, 1, 1, 100)])
+        assert await totals(c, iid) == (20, total)
+        assert (await service.report(c))["external"] == 1
+        with pytest.raises(db.StaleTargetError):
+            await submit(c, "A", 1, 44)
+        await audit_day(c, KR, day, [record])
+        assert not await rows(c, "SELECT * FROM ledger_holds")
+        await audit_day(c, KR, "20000101", [kr("A", 42, 1, 1, 100)])
+        assert (await service.report(c))["external"] == 2
+
+
+def test_uncertain_dispatch_is_never_repeated(replay):
+    @replay
+    async def run(c, day):
+        iid = await db.create_order_intent(c, await db.new_cycle(c), "X", "buy", 1, "limit", 1, "test")
+        send = AsyncMock(side_effect=TimeoutError)
+        with pytest.raises(TimeoutError):
+            await guarded_send(c, iid, send)
+        with pytest.raises(TradingHalted):
+            await guarded_send(c, iid, send)
+        assert send.await_count == 1
+        await audit_day(c, KR, day, [kr("X", 1, 1, 1, 1)])
+        assert (await service.report(c))["holds"]
+        assert await totals(c, iid) == (0, 0)
+
+
+def test_positions_and_scheduling(replay):
+    assert len({d for d, _ in service.schedule(KR, datetime(2026, 12, 19, tzinfo=zone(KR)))}) == 5
+
+    @replay
+    async def run(c, day):
+        await service.snapshot(c, KR, {"X": 5})
+        await audit_day(c, KR, day, [kr("X", 1, 3, 3, 300)])
+        await service.snapshot(c, KR, {"X": 7})
+        await service.snapshot(c, KR, {"X": 7})
+        assert (await service.report(c))["holds"][0]["reason"] == "POSITION"
+        await service.snapshot(c, KR, {"X": 8})
+        assert not (await service.report(c))["holds"]
+        assert not await rows(c, "SELECT * FROM fills")
+
+
+def test_manual_order_revision_and_late_agent_link(replay):
+    @replay
+    async def run(c, day):
+        original = kr("A", 1, 3, 0, 0)
+        revised = dict(kr("A", 2, 3, 3, 300), orgn_odno="1")
+        manual = dict(kr("B", 3, 5, 2, 200, "sell"), cncl_yn="Y")
+        records = [original, revised, manual]
+        for _ in range(2):
+            assert not await audit_day(c, KR, day, records)
+        query = "SELECT order_source,executed FROM broker_orders ORDER BY order_no"
+        assert [tuple(r) for r in await rows(c, query)] == [
+            ("계좌주 수동 매매", 0), ("계좌주 수동 매매", 3), ("계좌주 수동 매매", 2)]
+        assert not await rows(c, "SELECT * FROM order_intents")
+        assert not await rows(c, "SELECT * FROM fills")
+        iid = await submit(c, "A", 3, 1)
+        await audit_day(c, KR, day, records)
+        assert [tuple(r) for r in await rows(c, query)] == [
+            ("에이전트 주문", 0), ("에이전트 주문", 3), ("계좌주 수동 매매", 2)]
+        assert await totals(c, iid) == (3, 300)
+        assert (await service.report(c))["external"] == 1
+
+
+def test_existing_manual_order_migration_and_old_writer(replay):
+    from core.ledger.schema import ensure_order_source
+
+    @replay
+    async def run(c, day):
+        await c.execute("ALTER TABLE broker_orders DROP COLUMN order_source")
+        old_insert = "INSERT INTO broker_orders VALUES(?,?,?,?,?,?,?,?,?,?,?,?)"
+        args = (KR, day, "7", "", None, "A", "sell", 1, 1, "100", "FILLED", time.time())
+        await c.execute(old_insert, args)
+        await ensure_order_source(c)
+        await ensure_order_source(c)
+        await c.execute(old_insert, (KR, day, "8", *args[3:]))
+        assert [r[0] for r in await rows(c, "SELECT order_source FROM broker_orders")] == [
+            "계좌주 수동 매매", "계좌주 수동 매매"]

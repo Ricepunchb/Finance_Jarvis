@@ -66,7 +66,12 @@ def _domestic_rows_to_1min_df(rows: List[Dict[str, Any]]) -> pd.DataFrame:
     ).dt.tz_localize(KST)
     for col in ("open", "high", "low", "close", "volume"):
         df[col] = pd.to_numeric(df[col], errors="coerce")
-    df = df[["date", "open", "high", "low", "close", "volume"]].sort_values("date").reset_index(drop=True)
+    df = df[["date", "open", "high", "low", "close", "volume"]].sort_values("date")
+    # KRX 정규장(09:00:00 ~ 15:30:00) 외 시간외/NXT 야간(19:30, 20:00 등) 봉 및 거래량 0 평탄 허수봉 제거
+    hhmmss = df["date"].dt.strftime("%H%M%S")
+    in_regular = (hhmmss >= _KRX_OPEN_HOUR_1) & (hhmmss <= _KRX_CLOSE_HOUR_1)
+    flat_zero_vol = (df["volume"].fillna(0) <= 0) & (df["open"] == df["high"]) & (df["high"] == df["low"]) & (df["low"] == df["close"])
+    df = df[in_regular & (~flat_zero_vol)].drop_duplicates(subset=["date"], keep="last").reset_index(drop=True)
     return df
 
 
@@ -101,24 +106,35 @@ def _overseas_rows_to_30min_df(rows: List[Dict[str, Any]]) -> pd.DataFrame:
     df["date"] = pd.to_datetime(df["kymd"] + df["khms"], format="%Y%m%d%H%M%S").dt.tz_localize(KST)
     for col in ("open", "high", "low", "close", "volume"):
         df[col] = pd.to_numeric(df[col], errors="coerce")
-    df = df[["date", "open", "high", "low", "close", "volume"]].sort_values("date").reset_index(drop=True)
+    df = df[["date", "open", "high", "low", "close", "volume"]].sort_values("date")
+    # 거래량 0 평탄 허수봉만 제거 (미국 정규장은 KST 22:30~06:00이므로 KRX 정규장 필터를 적용하면 안 됨)
+    flat_zero_vol = (df["volume"].fillna(0) <= 0) & (df["open"] == df["high"]) & (df["high"] == df["low"]) & (df["low"] == df["close"])
+    df = df[~flat_zero_vol].drop_duplicates(subset=["date"], keep="last").reset_index(drop=True)
     return df
 
 
-def _resample_to_30min(df_1min: pd.DataFrame) -> pd.DataFrame:
-    """1분봉 -> 09:00 KST 앵커 30분봉. 아직 다 안 찬 마지막 버킷은 버린다."""
+def _resample_to_30min(df_1min: pd.DataFrame, *, drop_partial_first: bool = False) -> pd.DataFrame:
+    """1분봉 -> 09:00 KST 앵커 30분봉. 아직 다 안 찬 마지막 버킷(및 증분 조회 시 잘린 첫 버킷)은 버린다."""
     if df_1min.empty:
         return df_1min
+    min_dt = df_1min["date"].min()
+    max_dt = df_1min["date"].max()
     indexed = df_1min.set_index("date")
     resampled = indexed.resample("30min", origin="start_day", offset="9h").agg(
         {"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"}
     ).dropna(subset=["close"])
     if resampled.empty:
         return resampled.reset_index()
+    # 마지막 미완성 버킷 제거
     last_bucket_start = resampled.index[-1]
     last_bucket_end = last_bucket_start + timedelta(minutes=30)
-    if df_1min["date"].max() < last_bucket_end - timedelta(minutes=1):
+    if max_dt < last_bucket_end - timedelta(minutes=1):
         resampled = resampled.iloc[:-1]
+    # 증분 페이지 조회 시 맨 앞 버킷이 30분 경계(예: 09:42~09:59)에서 잘려 있으면 기존 완전 봉을 덮어쓰지 않도록 제거
+    if drop_partial_first and not resampled.empty:
+        first_bucket_start = resampled.index[0]
+        if min_dt > first_bucket_start + timedelta(minutes=1):
+            resampled = resampled.iloc[1:]
     return resampled.reset_index()
 
 
@@ -213,12 +229,32 @@ async def get_intraday_signal_domestic(
             return {"direction": "HOLD", "strength": 0.0, "detail": "분봉 백필 실패"}
         cached = await db.get_cached_intraday_bars(conn, symbol, "domestic", since_ts)
 
-    # 최근 30분(당일분봉)만 증분 갱신 — 매 사이클 저비용 호출
+    # 최근 60~90분(당일분봉 최대 3페이지) 증분 갱신 — 정규장 외 시간외 봉 혼입 및 잘린 첫 봉 덮어쓰기 방지
     try:
         now = datetime.now(tz=KST)
-        recent_rows = await kis_domestic.get_minute_chart_today(client, symbol, now.strftime("%H%M%S"))
+        today_ymd = now.strftime("%Y%m%d")
+        hour_cursor = now.strftime("%H%M%S")
+        recent_rows: List[Dict[str, Any]] = []
+        for _ in range(3):
+            page = await kis_domestic.get_minute_chart_today(
+                client, symbol, hour_cursor, include_past="N"
+            )
+            if not page:
+                break
+            today_page = [r for r in page if str(r.get("stck_bsop_date") or "") == today_ymd]
+            if not today_page:
+                break
+            recent_rows.extend(today_page)
+            earliest = min(today_page, key=lambda r: str(r.get("stck_cntg_hour") or ""))["stck_cntg_hour"]
+            if earliest <= _KRX_OPEN_HOUR_1 or len(page) < 30:
+                break
+            earliest_dt = datetime.strptime(earliest, "%H%M%S")
+            next_cursor = (earliest_dt - timedelta(minutes=1)).strftime("%H%M%S")
+            if next_cursor >= hour_cursor:
+                break
+            hour_cursor = next_cursor
         df_1min = _domestic_rows_to_1min_df(recent_rows)
-        df_30min = _resample_to_30min(df_1min)
+        df_30min = _resample_to_30min(df_1min, drop_partial_first=True)
         if not df_30min.empty:
             await db.save_intraday_bars(conn, symbol, "domestic", _bars_to_cache_rows(df_30min, symbol, "domestic"))
             cached = await db.get_cached_intraday_bars(conn, symbol, "domestic", since_ts)

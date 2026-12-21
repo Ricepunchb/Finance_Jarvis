@@ -6,7 +6,7 @@ output/output1/output2를 꺼내는 정도만 처리). 실패 판단(rt_cd)은 �
 KisApiError 를 통해 확인할 수 있게 한다 — 조용히 삼키는 에러 처리는 자동매매에서
 가장 위험한 패턴이기 때문.
 """
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional, Tuple
 
 from core import tr_ids
 from core.config import settings
@@ -15,7 +15,73 @@ from core.kis_common import KisApiError, ensure_ok as _ensure_ok
 
 Side = Literal["buy", "sell"]
 
-__all__ = ["KisApiError", "Side"]  # kis_overseas.py 등 다른 모듈이 그대로 재사용
+VALID_ORDER_EXCHANGES = frozenset({"KRX", "NXT", "SOR"})
+VALID_QUERY_EXCHANGES = frozenset({"ALL", "KRX", "NXT", "SOR"})
+_EXCHANGE_ROW_KEYS = (
+    "excg_id_dvsn_cd",
+    "EXCG_ID_DVSN_CD",
+    "ord_excg_id_dvsn_cd",
+    "ORD_EXCG_ID_DVSN_CD",
+    "excg_dvsn_cd",
+    "EXCG_DVSN_CD",
+)
+
+
+class PagedRows(list):
+    """list 호환 반환 타입: 연속 조회 페이지 수, 완료 여부, 거래소 범위를 함께 보관한다."""
+
+    def __init__(
+        self,
+        items: List[Dict[str, Any]],
+        *,
+        pages: int = 1,
+        complete: bool = True,
+        exchange_scope: str = "",
+    ):
+        super().__init__(items)
+        self.pages = pages
+        self.complete = complete
+        self.exchange_scope = exchange_scope
+
+
+def normalize_exchange_code(value: Optional[str], *, allow_all: bool = False) -> Optional[str]:
+    if value is None:
+        return None
+    code = str(value).strip().upper()
+    if not code:
+        return None
+    allowed = VALID_QUERY_EXCHANGES if allow_all else VALID_ORDER_EXCHANGES
+    return code if code in allowed else None
+
+
+def extract_order_exchange(row: Optional[Dict[str, Any]]) -> Tuple[bool, Optional[str]]:
+    """브로커 주문 행에서 거래소 구분을 추출한다.
+
+    반환: (행에 거래소 필드가 명시됐는지 여부, 검증된 거래소 코드 또는 None).
+    필드가 명시됐는데 값이 비어있거나 미지원 코드면 (True, None)을 반환해
+    호출부가 임의 KRX 폴백을 막고 미확정(UNKNOWN/hold) 처리할 수 있게 한다.
+    """
+    if not isinstance(row, dict):
+        return False, None
+    present = False
+    for k in _EXCHANGE_ROW_KEYS:
+        if k in row:
+            present = True
+            norm = normalize_exchange_code(row.get(k), allow_all=False)
+            if norm:
+                return True, norm
+    return present, None
+
+
+__all__ = [
+    "KisApiError",
+    "PagedRows",
+    "Side",
+    "VALID_ORDER_EXCHANGES",
+    "VALID_QUERY_EXCHANGES",
+    "extract_order_exchange",
+    "normalize_exchange_code",
+]  # kis_overseas.py 등 다른 모듈이 그대로 재사용
 
 
 async def get_price(client: AsyncKISClient, symbol: str) -> Dict[str, Any]:
@@ -247,17 +313,32 @@ async def get_news_titles(
     return _ensure_ok(response).get("output", [])
 
 
-def _require_complete(body: dict, key: str) -> None:
-    """승인 검증에는 누락된 응답이나 첫 페이지만 사용하지 않는다."""
-    headers = body.get("_resp_headers") or {}
-    more = any(k.lower() == "tr_cont" and v in ("M", "F") for k, v in headers.items())
-    if more or not isinstance(body.get(key), list):
-        raise ValueError("KIS 응답 누락 또는 연속 조회 필요")
+async def _trading_pages(client, key, *, strict, **request):
+    """Only publish an entire validated set. Do not mutate the original request."""
+    result, seen = [], set()
+    for page in range(1, 101):
+        body = _ensure_ok(await client.request(**request))
+        headers = body.get("_resp_headers") or {}
+        more = any(k.lower() == "tr_cont" and str(v).strip() in ("M", "F") for k, v in headers.items())
+        if not strict:
+            return {**body, "_pages": page, "_complete": not more}
+        if not isinstance(body.get(key), list):
+            raise ValueError("KIS 응답 누락")
+        result.extend(body[key])
+        if not more:
+            return {**body, key: result, "_pages": page, "_complete": True}
+        cursor = tuple(body.get(k) or "" for k in ("ctx_area_fk100", "ctx_area_nk100"))
+        if cursor in seen or not any(str(x).strip() for x in cursor):
+            raise ValueError("KIS 연속 조회 커서 누락 또는 반복")
+        seen.add(cursor)
+        request["params"] = dict(request["params"], CTX_AREA_FK100=cursor[0], CTX_AREA_NK100=cursor[1])
+        request["headers"] = {"tr_cont": "N"}
+    raise ValueError("KIS 연속 조회 페이지 한도 초과")
 
 
 async def get_balance(client: AsyncKISClient, *, strict: bool = False) -> Dict[str, Any]:
     """계좌 잔고조회. {"holdings": [...], "summary": {...}} 형태로 반환한다."""
-    response = await client.request(
+    body = await _trading_pages(client, "output1", strict=strict,
         method="GET",
         path="/uapi/domestic-stock/v1/trading/inquire-balance",
         tr_id=tr_ids.inquire_balance_tr_id(),
@@ -275,9 +356,13 @@ async def get_balance(client: AsyncKISClient, *, strict: bool = False) -> Dict[s
             "CTX_AREA_NK100": "",
         },
     )
-    body = _ensure_ok(response)
     if strict:
-        _require_complete(body, "output1")
+        seen = set()
+        for row in body["output1"]:
+            symbol = row.get("pdno")
+            if not symbol or symbol in seen or row.get("hldg_qty") in (None, ""):
+                raise ValueError("국내 보유내역 누락 또는 중복")
+            seen.add(symbol)
         if not body.get("output2"):
             raise ValueError("KIS 잔고 요약 누락")
     return {"holdings": body.get("output1", []), "summary": (body.get("output2") or [{}])[0]}
@@ -325,12 +410,17 @@ async def order_cash(
     side: Side,
     qty: int,
     price: Optional[int] = None,
+    *,
+    excg_id_dvsn_cd: str = "KRX",
 ) -> Dict[str, Any]:
     """현금 주식 주문. price=None이면 시장가(01), 지정하면 지정가(00).
 
     반환값은 KIS output ({"ODNO": ..., "ORD_TMD": ..., ...}) — 호출자는 반드시
     이 ODNO를 order_intents에 즉시 기록해야 한다 (idempotency의 유일한 근거).
     """
+    excg = normalize_exchange_code(excg_id_dvsn_cd, allow_all=False)
+    if not excg:
+        raise ValueError(f"유효하지 않은 국내 주문 거래소 코드: {excg_id_dvsn_cd!r}")
     order_dvsn = "01" if price is None else "00"
     tr_id = tr_ids.order_cash_buy_tr_id() if side == "buy" else tr_ids.order_cash_sell_tr_id()
     response = await client.request(
@@ -344,7 +434,7 @@ async def order_cash(
             "ORD_DVSN": order_dvsn,
             "ORD_QTY": str(qty),
             "ORD_UNPR": str(price) if price is not None else "0",
-            "EXCG_ID_DVSN_CD": "KRX",
+            "EXCG_ID_DVSN_CD": excg,
             "SLL_TYPE": "01" if side == "sell" else "",
             "CNDT_PRIC": "",
         },
@@ -354,7 +444,7 @@ async def order_cash(
 
 async def get_cancelable_orders(client: AsyncKISClient, *, strict: bool = False) -> List[Dict[str, Any]]:
     """정정취소가능주문조회. 긴급정지(전량취소) 시 취소 대상 목록을 얻는 데 사용."""
-    response = await client.request(
+    body = await _trading_pages(client, "output", strict=strict,
         method="GET",
         path="/uapi/domestic-stock/v1/trading/inquire-psbl-rvsecncl",
         tr_id=tr_ids.INQUIRE_PSBL_RVSECNCL_TR_ID,
@@ -367,10 +457,12 @@ async def get_cancelable_orders(client: AsyncKISClient, *, strict: bool = False)
             "CTX_AREA_NK100": "",
         },
     )
-    body = _ensure_ok(response)
-    if strict:
-        _require_complete(body, "output")
-    return body.get("output", [])
+    return PagedRows(
+        body.get("output", []),
+        pages=int(body.get("_pages", 1)),
+        complete=bool(body.get("_complete", not strict)),
+        exchange_scope="ALL",
+    )
 
 
 async def cancel_order(
@@ -378,8 +470,13 @@ async def cancel_order(
     symbol: str,
     krx_fwdg_ord_orgno: str,
     orgn_odno: str,
+    *,
+    excg_id_dvsn_cd: str = "KRX",
 ) -> Dict[str, Any]:
-    """미체결 주문 전량취소."""
+    """미체결 주문 전량취소. 원주문의 거래소 경로(KRX/NXT/SOR)를 검증 후 전송한다."""
+    excg = normalize_exchange_code(excg_id_dvsn_cd, allow_all=False)
+    if not excg:
+        raise ValueError(f"미확인 원주문 거래소 경로로 취소 불가: {excg_id_dvsn_cd!r}")
     response = await client.request(
         method="POST",
         path="/uapi/domestic-stock/v1/trading/order-rvsecncl",
@@ -394,7 +491,7 @@ async def cancel_order(
             "ORD_QTY": "0",
             "ORD_UNPR": "0",
             "QTY_ALL_ORD_YN": "Y",  # 잔량 전부 취소
-            "EXCG_ID_DVSN_CD": "KRX",
+            "EXCG_ID_DVSN_CD": excg,
         },
     )
     return _ensure_ok(response).get("output", {})
@@ -406,8 +503,13 @@ async def revise_order(
     krx_fwdg_ord_orgno: str,
     orgn_odno: str,
     new_price: int,
+    *,
+    excg_id_dvsn_cd: str = "KRX",
 ) -> Dict[str, Any]:
     """미체결 잔량 전량에 대한 거래소 원자적 가격 정정(RVSE_CNCL_DVSN_CD='01')."""
+    excg = normalize_exchange_code(excg_id_dvsn_cd, allow_all=False)
+    if not excg:
+        raise ValueError(f"미확인 원주문 거래소 경로로 정정 불가: {excg_id_dvsn_cd!r}")
     response = await client.request(
         method="POST",
         path="/uapi/domestic-stock/v1/trading/order-rvsecncl",
@@ -422,23 +524,32 @@ async def revise_order(
             "ORD_QTY": "0",
             "ORD_UNPR": str(int(new_price)),
             "QTY_ALL_ORD_YN": "Y",  # 잔량 전부 정정
-            "EXCG_ID_DVSN_CD": "KRX",
+            "EXCG_ID_DVSN_CD": excg,
         },
     )
     return _ensure_ok(response).get("output", {})
 
 
-async def get_daily_ccld(
+async def get_daily_ccld_with_meta(
     client: AsyncKISClient,
     start_date: str,
     end_date: str,
-    symbol: str = "", *, strict: bool = False,
-) -> List[Dict[str, Any]]:
-    """일별주문체결조회 (3개월 이내). 재기동 시 order_intents 대조(reconciliation)에 사용.
+    symbol: str = "",
+    *,
+    strict: bool = False,
+    excg_id_dvsn_cd: Optional[str] = None,
+) -> Dict[str, Any]:
+    """일별주문체결조회 + 연속 조회 메타데이터(pages, complete, exchange_scope).
 
-    ccld_dvsn="00"(전체: 체결+미체결) 으로 조회해야 미체결 주문도 놓치지 않는다.
+    실전 계좌는 기본 EXCG_ID_DVSN_CD='ALL'로 KRX/NXT/SOR 전체를 조회해 SOR 체결 누락을 막는다.
+    모의 계좌는 기본 'KRX'를 사용한다.
     """
-    response = await client.request(
+    default_scope = "KRX" if settings.IS_MOCK else "ALL"
+    exchange_scope = normalize_exchange_code(excg_id_dvsn_cd or default_scope, allow_all=True)
+    if not exchange_scope:
+        raise ValueError(f"유효하지 않은 일별조회 거래소 구분: {excg_id_dvsn_cd!r}")
+    body = await _trading_pages(
+        client, "output1", strict=strict,
         method="GET",
         path="/uapi/domestic-stock/v1/trading/inquire-daily-ccld",
         tr_id=tr_ids.inquire_daily_ccld_tr_id(),
@@ -455,14 +566,49 @@ async def get_daily_ccld(
             "ORD_GNO_BRNO": "",
             "ODNO": "",
             "INQR_DVSN_1": "",
+            "EXCG_ID_DVSN_CD": exchange_scope,
             "CTX_AREA_FK100": "",
             "CTX_AREA_NK100": "",
         },
     )
-    body = _ensure_ok(response)
-    if strict:
-        _require_complete(body, "output1")
-    return body.get("output1", [])
+    pages = int(body.get("_pages", 1))
+    complete = bool(body.get("_complete", not strict))
+    rows = PagedRows(
+        body.get("output1", []),
+        pages=pages,
+        complete=complete,
+        exchange_scope=exchange_scope,
+    )
+    return {
+        "rows": rows,
+        "pages": pages,
+        "complete": complete,
+        "exchange_scope": exchange_scope,
+    }
+
+
+async def get_daily_ccld(
+    client: AsyncKISClient,
+    start_date: str,
+    end_date: str,
+    symbol: str = "",
+    *,
+    strict: bool = False,
+    excg_id_dvsn_cd: Optional[str] = None,
+) -> PagedRows:
+    """일별주문체결조회 (3개월 이내). 재기동 시 order_intents 대조(reconciliation)에 사용.
+
+    ccld_dvsn="00"(전체: 체결+미체결), 실전 excg_id_dvsn_cd="ALL"(전체 거래소)로 조회한다.
+    """
+    meta = await get_daily_ccld_with_meta(
+        client,
+        start_date=start_date,
+        end_date=end_date,
+        symbol=symbol,
+        strict=strict,
+        excg_id_dvsn_cd=excg_id_dvsn_cd,
+    )
+    return meta["rows"]
 
 
 async def get_period_rights(
@@ -560,16 +706,23 @@ async def get_program_trade_by_stock(client: AsyncKISClient, symbol: str) -> Lis
 
 
 async def get_market_program_today(
-    client: AsyncKISClient, mrkt_cls_code: str = "1"
+    client: AsyncKISClient, mrkt_cls_code: str = "1", exch_div_cls_code: str = "J",
 ) -> List[Dict[str, Any]]:
     """프로그램매매 투자자매매동향(당일)(HHPPG046600C1). mrkt_cls_code: '1'=코스피, '4'=코스닥."""
     response = await client.request(
         method="GET",
         path="/uapi/domestic-stock/v1/quotations/investor-program-trade-today",
         tr_id=tr_ids.INVESTOR_PROGRAM_TODAY_TR_ID,
-        params={"MRKT_DIV_CLS_CODE": mrkt_cls_code},
+        params={
+            "MRKT_DIV_CLS_CODE": mrkt_cls_code,
+            "EXCH_DIV_CLS_CODE": exch_div_cls_code,
+        },
     )
-    out = _ensure_ok(response).get("output", [])
+    ok = _ensure_ok(response)
+    # KIS 실제 응답은 output1에 투자자별 목록을 반환한다 (구 목/문서 output 호환 폴백 유지)
+    out = ok.get("output1")
+    if not isinstance(out, list):
+        out = ok.get("output", [])
     return out if isinstance(out, list) else []
 
 

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import logging
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Dict, List, Literal, Optional
 
 import pandas as pd
@@ -31,6 +31,7 @@ class MarketRegime:
     below_sma20: bool
     market_program_net: Optional[float] = None
     reason: str = ""
+    program_status: str = "not_requested"
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -39,6 +40,7 @@ class MarketRegime:
             "intraday_change_pct": round(self.intraday_change_pct, 5),
             "below_sma20": self.below_sma20,
             "market_program_net": self.market_program_net,
+            "program_status": self.program_status,
             "reason": self.reason,
         }
 
@@ -182,15 +184,29 @@ async def fetch_domestic_market_regime(
     except Exception as e:
         logger.debug(f"시장 레짐 벤치마크({bench}) 현재가 조회 실패 - 일봉 폴백: {e}")
 
+    program_status = "disabled"
     if settings.ENABLE_KIS_FLOW_API:
         try:
             rows = await kis_domestic.get_market_program_today(client, mrkt_cls_code="1")
+            program_status = "fields_missing" if rows else "empty"
             if rows:
-                # KIS 필드: whol_smtn_ntby_tr_pbmn(전체합계순매수거래대금) 또는 ntby_tr_pbmn
-                raw_net = rows[0].get("whol_smtn_ntby_tr_pbmn") or rows[0].get("ntby_tr_pbmn")
-                if raw_net not in (None, ""):
-                    market_prog_net = float(raw_net)
+                # 실제 KIS HHPPG046600C1 output1: invr_cls_code '8888'(기관) + '9100'(외국인) all_ntby_amt 합산
+                smart_rows = [
+                    r for r in rows
+                    if str(r.get("invr_cls_code") or "") in ("8888", "9100")
+                    and r.get("all_ntby_amt") not in (None, "")
+                ]
+                if smart_rows:
+                    market_prog_net = sum(float(r["all_ntby_amt"]) for r in smart_rows)
+                else:
+                    # 하위호환: 단일 합계 필드(whol_smtn_ntby_tr_pbmn / ntby_tr_pbmn)
+                    raw_net = rows[0].get("whol_smtn_ntby_tr_pbmn")
+                    if raw_net in (None, ""):
+                        raw_net = rows[0].get("ntby_tr_pbmn")
+                    if raw_net not in (None, ""):
+                        market_prog_net = float(raw_net)
         except Exception as e:
+            program_status = "error"
             logger.debug(f"시장 전체 프로그램 매매동향 조회 폴백: {e}")
 
     regime = evaluate_market_regime(
@@ -199,6 +215,7 @@ async def fetch_domestic_market_regime(
         intraday_change_pct=intraday_change,
         market_program_net=market_prog_net,
     )
+    regime = replace(regime, program_status="ok" if market_prog_net is not None else program_status)
     if cache is not None:
         cache.set("domestic", regime)
     return regime

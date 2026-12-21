@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import time
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Literal, Optional
@@ -250,7 +251,7 @@ async def get_minute_chart(
     return normalized
 
 
-async def get_holdings(client: AsyncMeritzClient) -> List[Dict[str, Any]]:
+async def get_holdings(client: AsyncMeritzClient, *, strict: bool = False) -> List[Dict[str, Any]]:
     """해외주식 보유잔고 조회 (`GET /accounts/v1/me/overseas/holdings`)."""
     all_holdings: List[Dict[str, Any]] = []
     tr_cont = ""
@@ -268,9 +269,14 @@ async def get_holdings(client: AsyncMeritzClient) -> List[Dict[str, Any]]:
             path="/accounts/v1/me/overseas/holdings",
             params=params or None,
         )
+        if strict and not isinstance(response.get("data"), list):
+            raise ValueError("해외 잔고 누락")
         rows = response.get("data") or []
         if isinstance(rows, list):
             for h in rows:
+                if strict and (not isinstance(h, dict) or not (h.get("ovrs_stck_symb_iscd") or h.get("pdno"))
+                               or h.get("rmnd_dqty", h.get("cblc_qty13")) in (None, "")):
+                    raise ValueError("해외 보유내역 필드 누락")
                 if not isinstance(h, dict):
                     continue
                 sym = (h.get("ovrs_stck_symb_iscd") or h.get("pdno") or "").strip()
@@ -289,13 +295,26 @@ async def get_holdings(client: AsyncMeritzClient) -> List[Dict[str, Any]]:
                     }
                 )
 
+        if strict and str(response.get("rsp_cd")) == "5762" and not response.get("tr_cont_key"):
+            raise ValueError("해외 보유내역 다음 페이지 누락")
         if str(response.get("rsp_cd")) == "5762" and response.get("tr_cont_key"):
             tr_cont = "1"
             tr_cont_key = str(response["tr_cont_key"])
         else:
             break
 
+    else:
+        if strict:
+            raise ValueError("해외 잔고 페이지 미완료")
+    if strict and len({h["pdno"] for h in all_holdings}) != len(all_holdings):
+        raise ValueError("해외 보유내역 중복")
     return all_holdings
+
+
+async def sellable_qty(client, symbol):
+    rows = await get_holdings(client, strict=True)
+    row = next((r for r in rows if r["pdno"] == symbol), None)
+    return max(0, int(float(row["ord_psbl_qty1"]))) if row else 0
 
 
 async def get_currencies(client: AsyncMeritzClient) -> List[Dict[str, Any]]:
@@ -314,7 +333,7 @@ async def get_present_balance_krw(client: AsyncMeritzClient) -> Dict[str, Any]:
     메리츠 해외 전용 계좌이므로 기본 tot_asst_amt는 순수 USD 총자산으로 반환한다.
     원화 환산치는 tot_asst_krw 필드로 제공한다.
     """
-    holdings = await get_holdings(client)
+    holdings = await get_holdings(client, strict=True)
     currencies = await get_currencies(client)
 
     tot_asst_krw = 0.0
@@ -394,20 +413,15 @@ async def get_buyable_cash(
         params={"intg_marg_iqry_yn": "N"},
     )
     rows = response.get("data") or []
-    usd_row: Dict[str, Any] = {}
-    if isinstance(rows, list):
-        for r in rows:
-            if isinstance(r, dict) and r.get("crcd") == "USD":
-                usd_row = r
-                break
-        if not usd_row and rows and isinstance(rows[0], dict):
-            usd_row = rows[0]
-
+    usd = [r for r in rows if isinstance(r, dict) and r.get("crcd") == "USD"]
+    if len(usd) != 1 or usd[0].get("oder_crnc_oder_able_camt") in (None, ""):
+        raise ValueError("USD 주문가능액 누락 또는 중복")
+    usd_row = usd[0]
     exrt = float(usd_row.get("exrt") or 0.0)
-    # 순수 USD 주문가능액 (원화 증거금 배제)
-    able_usd = float(usd_row.get("oder_crnc_oder_able_camt") or 0.0)
-    if able_usd <= 0 and float(usd_row.get("frcr_amt") or 0.0) > 0:
-        able_usd = float(usd_row.get("frcr_amt") or 0.0)
+    # 외화 잔액에는 미체결 주문에 묶인 금액이 포함될 수 있다.
+    able_usd = float(usd_row["oder_crnc_oder_able_camt"])
+    if not math.isfinite(able_usd) or able_usd < 0:
+        raise ValueError("USD 주문가능액 오류")
     max_qty = int(able_usd // float(price)) if price and float(price) > 0 else 0
 
     return {
@@ -440,15 +454,22 @@ async def order(
     clean_sym = symbol.strip().upper()
     vndr_idno = _resolve_vndr_idno(ovrs_excg_cd)
     price_adjusted = round(float(price), 2) if float(price) >= 1.0 else round(float(price), 4)
+    if not clean_sym or side not in ("buy", "sell") or qty <= 0 or qty != int(qty) or not math.isfinite(price_adjusted) or price_adjusted <= 0:
+        raise MeritzApiError(rsp_cd="INVALID_ORDER", message="종목·주문 방향·수량·지정가 확인 필요")
     price_str = _format_order_price(price_adjusted)
 
     if side == "buy":
         notional_usd = float(qty) * price_adjusted
-        if settings.MAX_ORDER_NOTIONAL_USD > 0 and notional_usd > settings.MAX_ORDER_NOTIONAL_USD + 1e-6:
+        from core.us_market.strategy import CASH_PARKING_ETFS
+        is_cash_park = clean_sym in CASH_PARKING_ETFS
+        eff_max_notional = (
+            settings.MAX_ORDER_NOTIONAL_USD * 2.0 if int(qty) == 1 else settings.MAX_ORDER_NOTIONAL_USD
+        )
+        if not is_cash_park and settings.MAX_ORDER_NOTIONAL_USD > 0 and notional_usd > eff_max_notional + 1e-6:
             raise MeritzApiError(
                 rsp_cd="MAX_NOTIONAL_EXCEEDED",
                 message=(
-                    f"1회 해외 주문 한도(${settings.MAX_ORDER_NOTIONAL_USD:,.2f}) 초과: "
+                    f"1회 해외 주문 한도(${eff_max_notional:,.2f}) 초과: "
                     f"{clean_sym} {qty}주 @ ${price} = ${notional_usd:,.2f}"
                 ),
             )
@@ -462,9 +483,12 @@ async def order(
                     probe = await get_buyable_cash(client, ovrs_excg_cd, clean_sym, price)
                     avail_usd = float(probe.get("ovrs_ord_psbl_amt") or 0.0)
                 except Exception as e:
-                    logger.warning(f"매수 전 순수 USD 잔고 가드 검사 중 경고: {e}")
-                    avail_usd = None
-            if avail_usd is not None and notional_usd > avail_usd + 1e-4:
+                    logger.warning(f"매수 전 순수 USD 잔고 가드 검사 실패 — 안전 차단(Fail-Closed): {e}")
+                    raise MeritzApiError(
+                        rsp_cd="USD_CASH_VERIFY_FAILED",
+                        message=f"[원화 자동환전 방지] 순수 USD 가용 예수금 실시간 확인 실패로 매수 차단: {e}",
+                    ) from e
+            if not math.isfinite(avail_usd) or notional_usd > avail_usd + 1e-4:
                 raise MeritzApiError(
                     rsp_cd="NO_USD_CASH_AUTO_FX_PREVENTED",
                     message=(
@@ -505,6 +529,8 @@ async def order(
 
     if warn_code != "0":
         warn_msg = str(data.get("warn_msg") or response.get("rsp_sub_msg") or "").strip()
+        if data.get("oder_no") or data.get("odno") or data.get("ODNO"):
+            raise MeritzApiError(rsp_cd="BAD_RESPONSE", message="경고와 접수번호 동시 수신", raw=response)
         if warn_code in OVERSEAS_RESEND_WARN_CODES:
             logger.warning(
                 f"메리츠 해외주문 경고 확인 재전송 ({clean_sym}, warn_cls_code={warn_code}): {warn_msg}"
@@ -591,6 +617,7 @@ async def get_ccnl(
     start_date: str = "",
     end_date: str = "",
     ovrs_excg_cd: str = "%",
+    *, strict: bool = False,
 ) -> List[Dict[str, Any]]:
     """해외주식 주문체결내역 조회.
 
@@ -604,16 +631,30 @@ async def get_ccnl(
         sta = start_date.replace("-", "")
         fin = end_date.replace("-", "")
         try:
-            res = await client.request(
-                method="GET",
-                path="/trading/v1/overseas/orders/history",
-                params={"oder_sta_date": sta, "oder_fin_date": fin, "cntg_cls_code": "0"},
-            )
-            rows = res.get("data") or []
+            params = {"oder_sta_date": sta, "oder_fin_date": fin, "cntg_cls_code": "0"}
+            seen = set()
+            for _ in range(30):
+                res = await client.request(
+                    method="GET", path="/trading/v1/overseas/orders/history", params=dict(params),
+                )
+                if strict and not isinstance(res.get("data"), list):
+                    raise ValueError("해외 주문내역 응답 누락")
+                rows.extend(res.get("data") or [])
+                if not strict or str(res.get("rsp_cd")) != "5762":
+                    break
+                cursor = str(res.get("tr_cont_key") or "").strip()
+                if not cursor or cursor in seen:
+                    raise ValueError("해외 주문내역 연속 조회 실패")
+                seen.add(cursor)
+                params.update(tr_cont="1", tr_cont_key=cursor)
+            else:
+                raise ValueError("해외 주문내역 페이지 한도 초과")
         except Exception as e:
+            if strict:
+                raise
             logger.warning(f"메리츠 기간별 해외 주문내역 조회 실패({sta}~{fin}): {e}")
 
-    if not rows:
+    if not rows and not (strict and start_date and end_date):
         try:
             response = await client.request(
                 method="GET",
@@ -641,6 +682,8 @@ async def get_ccnl(
     normalized: List[Dict[str, Any]] = []
     for r in rows:
         if not isinstance(r, dict):
+            if strict:
+                raise ValueError("해외 주문내역 행 형식 오류")
             continue
         raw_sym = (r.get("ovrs_stck_symb_iscd") or r.get("pdno") or r.get("iscd") or "").strip()
         sym = raw_sym.split(".")[0].strip()
@@ -656,16 +699,20 @@ async def get_ccnl(
             sll_buy_cd = raw_side
 
         ord_tmd = str(r.get("oder_pros_time") or r.get("ord_tmd") or "").strip()
-        if not ord_tmd and r.get("oder_exec_ymdh"):
-            # "2026-08-26 12:48:23" -> "124823"
+        ord_dt = str(r.get("oder_date") or r.get("ord_dt") or "").replace("-", "").strip()[:8]
+        if r.get("oder_exec_ymdh"):
+            # "2026-08-26 12:48:23" -> ord_dt="20260826", ord_tmd="124823"
             parts = str(r["oder_exec_ymdh"]).split()
-            if len(parts) == 2:
+            if len(parts) >= 1 and not ord_dt:
+                ord_dt = parts[0].replace("-", "")[:8]
+            if len(parts) == 2 and not ord_tmd:
                 ord_tmd = parts[1].replace(":", "")[:6]
 
         normalized.append(
             {
                 **r,
                 "odno": str(r.get("oder_no") if r.get("oder_no") is not None else r.get("odno", "")),
+                "ord_dt": ord_dt,
                 "pdno": sym,
                 "ovrs_excg_cd": excg,
                 "sll_buy_dvsn_cd": sll_buy_cd,

@@ -8,6 +8,8 @@ Redis 대신 SQLite를 쓰는 이유: 개인 단일 프로세스 시스템에서
 """
 from datetime import datetime, timedelta
 import json
+import logging
+import math
 from pathlib import Path
 import re
 import time
@@ -18,6 +20,9 @@ from zoneinfo import ZoneInfo
 import aiosqlite
 
 from core.config import settings
+from core.ledger.schema import SCHEMA as LEDGER_SCHEMA, ensure_order_source
+
+logger = logging.getLogger(__name__)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS portfolio_symbols (
@@ -80,6 +85,7 @@ CREATE TABLE IF NOT EXISTS order_intents (
     arrival_price REAL,
     execution_style TEXT,
     revise_count INTEGER NOT NULL DEFAULT 0,
+    exchange_code TEXT,
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL,
     UNIQUE (symbol, cycle_id)
@@ -92,6 +98,13 @@ CREATE TABLE IF NOT EXISTS fills (
     price REAL NOT NULL,
     filled_at REAL NOT NULL,
     source TEXT NOT NULL            -- WS | REST_POLL
+);
+
+-- 주문 시점 원가를 보존한다. 체결 후 잔고 동기화로 원가가 사라져도 손실을 계산한다.
+CREATE TABLE IF NOT EXISTS sell_context (
+    intent_id TEXT PRIMARY KEY REFERENCES order_intents(intent_id),
+    basis REAL NOT NULL,
+    partial_exit INTEGER NOT NULL
 );
 
 -- 싱글턴 key-value: run flag, kill-switch, heartbeat, 락 정보, 일일손실 누적 등
@@ -172,7 +185,11 @@ CREATE TABLE IF NOT EXISTS rebalance_events (
     error TEXT,
     created_at REAL NOT NULL,
     decided_at REAL,
-    decided_by TEXT                    -- 'human' | 'circuit_breaker' | 'auto'
+    decided_by TEXT,                   -- 'human' | 'circuit_breaker' | 'auto'
+    effective_at REAL,
+    superseded_by_event_id INTEGER,
+    ever_executable INTEGER NOT NULL DEFAULT 0,
+    discarded_reason TEXT
 );
 
 -- 종목 발굴 후보 풀. LLM은 이 안에서만 신규 편입을 제안할 수 있다 (환각 티커 방지) —
@@ -394,16 +411,89 @@ CREATE TABLE IF NOT EXISTS us_news_watchlist (
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL
 );
-"""
+
+-- P0-4: 자동 주문 실행 품질 텔레메트리 (결정 시세·시세 나이·접수 시세·부분체결·최종 비용)
+CREATE TABLE IF NOT EXISTS execution_telemetry (
+    intent_id TEXT PRIMARY KEY REFERENCES order_intents(intent_id),
+    decision_price REAL,
+    decision_quote_ts REAL,
+    quote_age_sec REAL,
+    ack_price REAL,
+    ack_ts REAL,
+    partial_fill_count INTEGER NOT NULL DEFAULT 0,
+    final_fee REAL NOT NULL DEFAULT 0,
+    final_tax REAL NOT NULL DEFAULT 0,
+    net_amount REAL,
+    exchange_code TEXT,
+    updated_at REAL NOT NULL
+);
+
+-- P1-3: 종목별 수동 개입·처분 담당자·재진입 허용 정책 (VST/OZEM/FBY 등 명시 제어)
+CREATE TABLE IF NOT EXISTS symbol_override_policies (
+    symbol TEXT PRIMARY KEY,
+    market TEXT NOT NULL DEFAULT 'domestic',
+    disposal_owner TEXT NOT NULL DEFAULT 'AGENT',           -- 'AGENT' | 'MANUAL'
+    allow_new_buy INTEGER NOT NULL DEFAULT 1,
+    allow_reentry_after_manual_sell INTEGER NOT NULL DEFAULT 0, -- 기본 False(재진입 보류)
+    expires_at REAL,
+    reason TEXT,
+    updated_at REAL NOT NULL
+);
+
+-- P1-5: 외부 현금흐름 원장 (입출금·배당·이자·비용) 및 일일 순자산 스냅샷 (GIPS TWR용)
+CREATE TABLE IF NOT EXISTS cash_flows (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    market TEXT NOT NULL,
+    flow_date TEXT NOT NULL,
+    flow_type TEXT NOT NULL,           -- 'DEPOSIT' | 'WITHDRAWAL' | 'DIVIDEND' | 'INTEREST' | 'FEE' | 'TAX'
+    amount REAL NOT NULL,              -- 유입 양수, 유출/비용 음수(또는 유형별 부호)
+    currency TEXT NOT NULL DEFAULT 'KRW',
+    source TEXT NOT NULL DEFAULT 'manual',
+    verified INTEGER NOT NULL DEFAULT 0,
+    note TEXT,
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_cash_flows_market_date ON cash_flows(market, flow_date);
+
+CREATE TABLE IF NOT EXISTS daily_nav_snapshots (
+    market TEXT NOT NULL,
+    trading_day TEXT NOT NULL,
+    cash_balance REAL NOT NULL,
+    holdings_value REAL NOT NULL,
+    nav REAL NOT NULL,
+    currency TEXT NOT NULL DEFAULT 'KRW',
+    reconciled_with_broker INTEGER NOT NULL DEFAULT 0,
+    recorded_at REAL NOT NULL,
+    PRIMARY KEY (market, trading_day)
+);
+
+-- 거래일 단위 종목 발굴 점수 이력 (다일 숙성 버퍼 / 1일 하입 감쇠용)
+CREATE TABLE IF NOT EXISTS discovery_score_history (
+    symbol TEXT NOT NULL,
+    scored_date TEXT NOT NULL,
+    score REAL NOT NULL,
+    angle TEXT,
+    angle_label TEXT,
+    raw_components_json TEXT,
+    last_close REAL,
+    recorded_at REAL NOT NULL,
+    PRIMARY KEY (symbol, scored_date)
+);
+CREATE INDEX IF NOT EXISTS idx_dsh_date ON discovery_score_history(scored_date);
+""" + LEDGER_SCHEMA
 
 
 async def get_connection() -> aiosqlite.Connection:
     Path(settings.DB_PATH).parent.mkdir(parents=True, exist_ok=True)
     conn = await aiosqlite.connect(settings.DB_PATH)
-    await conn.execute("PRAGMA journal_mode=WAL;")
-    await conn.execute("PRAGMA foreign_keys=ON;")
-    conn.row_factory = aiosqlite.Row
-    return conn
+    try:
+        await conn.execute("PRAGMA journal_mode=WAL;")
+        await conn.execute("PRAGMA foreign_keys=ON;")
+        conn.row_factory = aiosqlite.Row
+        return conn
+    except BaseException:
+        await conn.close()
+        raise
 
 
 async def init_db() -> None:
@@ -420,6 +510,7 @@ async def init_db() -> None:
 async def _migrate_add_missing_columns(conn: aiosqlite.Connection) -> None:
     """CREATE TABLE IF NOT EXISTS는 이미 존재하는 테이블의 컬럼을 추가해주지 않으므로,
     기존 DB 파일에 새로 추가된 컬럼을 놓치지 않도록 가벼운 마이그레이션을 직접 처리한다."""
+    await ensure_order_source(conn)
     cur = await conn.execute("PRAGMA table_info(decision_log)")
     columns = {row["name"] for row in await cur.fetchall()}
     if "context_json" not in columns:
@@ -440,6 +531,18 @@ async def _migrate_add_missing_columns(conn: aiosqlite.Connection) -> None:
         await conn.execute("ALTER TABLE positions ADD COLUMN entry_opened_at REAL")
     if "partial_tp_taken" not in columns:
         await conn.execute("ALTER TABLE positions ADD COLUMN partial_tp_taken INTEGER DEFAULT 0")
+    # WS와 REST 어느 쪽에서 먼저 기록해도 첫 체결과 같은 트랜잭션에서 한 번만 갱신한다.
+    await conn.execute("""
+        CREATE TRIGGER IF NOT EXISTS partial_exit_on_fill AFTER INSERT ON fills
+        WHEN EXISTS (SELECT 1 FROM sell_context WHERE intent_id=NEW.intent_id AND partial_exit=1)
+         AND NOT EXISTS (SELECT 1 FROM fills WHERE intent_id=NEW.intent_id AND fill_id<>NEW.fill_id)
+        BEGIN
+            UPDATE positions SET peak_price_since_entry=NEW.price, partial_tp_taken=1
+            WHERE qty>0 AND symbol=(SELECT symbol FROM order_intents WHERE intent_id=NEW.intent_id)
+              AND entry_opened_at <= (SELECT created_at FROM order_intents WHERE intent_id=NEW.intent_id);
+        END
+    """)
+
 
     cur = await conn.execute("PRAGMA table_info(target_weights)")
     columns = {row["name"] for row in await cur.fetchall()}
@@ -478,17 +581,31 @@ async def _migrate_add_missing_columns(conn: aiosqlite.Connection) -> None:
         await conn.execute("ALTER TABLE order_intents ADD COLUMN execution_style TEXT")
     if "revise_count" not in columns:
         await conn.execute("ALTER TABLE order_intents ADD COLUMN revise_count INTEGER NOT NULL DEFAULT 0")
+    if "exchange_code" not in columns:
+        await conn.execute("ALTER TABLE order_intents ADD COLUMN exchange_code TEXT")
+
+    cur = await conn.execute("PRAGMA table_info(rebalance_events)")
+    reb_cols = {row["name"] for row in await cur.fetchall()}
+    if "effective_at" not in reb_cols:
+        await conn.execute("ALTER TABLE rebalance_events ADD COLUMN effective_at REAL")
+    if "superseded_by_event_id" not in reb_cols:
+        await conn.execute("ALTER TABLE rebalance_events ADD COLUMN superseded_by_event_id INTEGER")
+    if "ever_executable" not in reb_cols:
+        await conn.execute("ALTER TABLE rebalance_events ADD COLUMN ever_executable INTEGER NOT NULL DEFAULT 0")
+    if "discarded_reason" not in reb_cols:
+        await conn.execute("ALTER TABLE rebalance_events ADD COLUMN discarded_reason TEXT")
 
 
 # --- engine_state (singleton key-value) ---
 
-async def set_state(conn: aiosqlite.Connection, key: str, value: str) -> None:
+async def set_state(conn: aiosqlite.Connection, key: str, value: str, *, commit: bool = True) -> None:
     await conn.execute(
         "INSERT INTO engine_state(key, value) VALUES (?, ?) "
         "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
         (key, value),
     )
-    await conn.commit()
+    if commit:
+        await conn.commit()
 
 
 async def get_state(conn: aiosqlite.Connection, key: str) -> Optional[str]:
@@ -548,6 +665,19 @@ async def mark_winddown_sell_started(conn: aiosqlite.Connection, symbol: str) ->
         "WHERE symbol = ? AND winding_down_at IS NOT NULL", (time.time(), symbol),
     )
     await conn.commit()
+
+
+async def is_active_weight_from_proposer(
+    conn: aiosqlite.Connection, symbol: str, proposed_by: str,
+) -> bool:
+    """현재 active_target_weights에 등록된 종목이 특정 proposer(예: system_3sleeve)에 의한 것인지 확인."""
+    cur = await conn.execute(
+        "SELECT 1 FROM active_target_weights a "
+        "JOIN target_weights t ON a.source_proposal_id = t.id "
+        "WHERE a.symbol = ? AND t.proposed_by = ? LIMIT 1",
+        (symbol, proposed_by),
+    )
+    return (await cur.fetchone()) is not None
 
 
 async def finish_symbol_removal(
@@ -692,12 +822,19 @@ async def get_cached_news_sentiment(
     symbol: Optional[str] = None,
     published_at: Optional[float] = None,
 ) -> Optional[Dict[str, Any]]:
-    # 1. 현재 계좌 DB 정확한 URL 조회
-    cur = await conn.execute(
-        "SELECT sentiment_score, sentiment_reasoning FROM news_cache WHERE url = ? "
-        "AND sentiment_score IS NOT NULL",
-        (url,),
-    )
+    # 1. 현재 계좌 DB 정확한 URL 조회 (종목이 주어진 경우 동일 종목 기사만 매칭해 다종목 기사 오염 차단)
+    if symbol:
+        cur = await conn.execute(
+            "SELECT sentiment_score, sentiment_reasoning FROM news_cache WHERE url = ? AND symbol = ? "
+            "AND sentiment_score IS NOT NULL",
+            (url, symbol),
+        )
+    else:
+        cur = await conn.execute(
+            "SELECT sentiment_score, sentiment_reasoning FROM news_cache WHERE url = ? "
+            "AND sentiment_score IS NOT NULL",
+            (url,),
+        )
     row = await cur.fetchone()
     if row:
         return dict(row)
@@ -706,16 +843,23 @@ async def get_cached_news_sentiment(
     db_dir = Path(settings.DB_PATH).parent
     try:
         for peer_path in db_dir.glob("jarvis_*.db"):
-            if peer_path.resolve() == Path(settings.DB_PATH).resolve():
+            if peer_path.name == "jarvis_intel.db" or peer_path.resolve() == Path(settings.DB_PATH).resolve():
                 continue
             try:
                 async with aiosqlite.connect(peer_path) as peer_conn:
                     peer_conn.row_factory = aiosqlite.Row
-                    p_cur = await peer_conn.execute(
-                        "SELECT symbol, source, url, published_at, raw_text, sentiment_score, sentiment_reasoning "
-                        "FROM news_cache WHERE url = ? AND sentiment_score IS NOT NULL",
-                        (url,),
-                    )
+                    if symbol:
+                        p_cur = await peer_conn.execute(
+                            "SELECT symbol, source, url, published_at, raw_text, sentiment_score, sentiment_reasoning "
+                            "FROM news_cache WHERE url = ? AND symbol = ? AND sentiment_score IS NOT NULL",
+                            (url, symbol),
+                        )
+                    else:
+                        p_cur = await peer_conn.execute(
+                            "SELECT symbol, source, url, published_at, raw_text, sentiment_score, sentiment_reasoning "
+                            "FROM news_cache WHERE url = ? AND sentiment_score IS NOT NULL",
+                            (url,),
+                        )
                     p_row = await p_cur.fetchone()
                     if p_row:
                         p_dict = dict(p_row)
@@ -766,7 +910,7 @@ async def get_cached_news_sentiment(
         # 3-2. 피어 DB에서 동일 종목 유사 제목 기사 비교
         try:
             for peer_path in db_dir.glob("jarvis_*.db"):
-                if peer_path.resolve() == Path(settings.DB_PATH).resolve():
+                if peer_path.name == "jarvis_intel.db" or peer_path.resolve() == Path(settings.DB_PATH).resolve():
                     continue
                 try:
                     async with aiosqlite.connect(peer_path) as peer_conn:
@@ -827,13 +971,15 @@ async def propose_target_weight(
     proposed_by: str,
     rationale: str = "",
     rebalance_event_id: Optional[int] = None,
+    *, commit: bool = True,
 ) -> int:
     cur = await conn.execute(
         "INSERT INTO target_weights(symbol, weight, status, proposed_by, rationale, proposed_at, "
         "rebalance_event_id) VALUES (?, ?, 'PROPOSED', ?, ?, ?, ?)",
         (symbol, weight, proposed_by, rationale, time.time(), rebalance_event_id),
     )
-    await conn.commit()
+    if commit:
+        await conn.commit()
     return cur.lastrowid
 
 
@@ -845,7 +991,7 @@ async def get_pending_weight_proposals(conn: aiosqlite.Connection) -> List[Dict[
     return [dict(row) for row in rows]
 
 
-async def decide_target_weight(conn: aiosqlite.Connection, proposal_id: int, approve: bool) -> None:
+async def decide_target_weight(conn: aiosqlite.Connection, proposal_id: int, approve: bool, *, commit: bool = True) -> None:
     cur = await conn.execute(
         "UPDATE target_weights SET status = ?, decided_at = ? WHERE id = ? "
         "AND status = 'PROPOSED' AND rebalance_event_id IS NULL",
@@ -857,7 +1003,8 @@ async def decide_target_weight(conn: aiosqlite.Connection, proposal_id: int, app
     try:
         if approve:
             await _activate_weights(conn, "id", proposal_id)
-        await conn.commit()
+        if commit:
+            await conn.commit()
     except BaseException:
         await conn.rollback()
         raise
@@ -930,6 +1077,58 @@ class RebalanceConflict(ValueError):
     """제안 이후 포트폴리오 또는 주문 상태가 변경되어 재평가가 필요하다."""
 
 
+def next_executable_at(ts: float, market: str = "domestic") -> float:
+    """제안/승인 시각 ts 기준으로 해당 계획이 실제로 실행 가능한 최초 정규장 시각(epoch)을 계산한다."""
+    if market == "overseas":
+        from core.utils.us_calendar import is_us_trading_day, regular_close
+        tz = ZoneInfo("America/New_York")
+        dt = datetime.fromtimestamp(ts, tz)
+        day = dt.date()
+        open_t = dt.replace(hour=9, minute=30, second=0, microsecond=0)
+        close_clock = regular_close(day)
+        close_t = dt.replace(hour=close_clock.hour, minute=close_clock.minute, second=0, microsecond=0)
+        if is_us_trading_day(day):
+            if open_t <= dt < close_t:
+                return ts
+            if dt < open_t:
+                return open_t.timestamp()
+        day = day + timedelta(days=1)
+        while not is_us_trading_day(day):
+            day += timedelta(days=1)
+        return datetime(day.year, day.month, day.day, 9, 30, tzinfo=tz).timestamp()
+
+    from core.utils.krx_calendar import is_krx_trading_day
+    tz = ZoneInfo("Asia/Seoul")
+    dt = datetime.fromtimestamp(ts, tz)
+    day = dt.date()
+    open_t = dt.replace(hour=9, minute=0, second=0, microsecond=0)
+    close_t = dt.replace(hour=15, minute=30, second=0, microsecond=0)
+    if is_krx_trading_day(day):
+        if open_t <= dt < close_t:
+            return ts
+        if dt < open_t:
+            return open_t.timestamp()
+    day = day + timedelta(days=1)
+    while not is_krx_trading_day(day):
+        day += timedelta(days=1)
+    return datetime(day.year, day.month, day.day, 9, 0, tzinfo=tz).timestamp()
+
+
+async def mark_active_rebalance_executable(conn: aiosqlite.Connection, now: Optional[float] = None) -> int:
+    """정규장 사이클 실행 시 effective_at에 도달한 최신 유효 계획을 ever_executable=1로 기록한다."""
+    ts = time.time() if now is None else now
+    cur = await conn.execute(
+        "UPDATE rebalance_events SET ever_executable=1 "
+        "WHERE status IN ('APPROVED', 'AUTO_APPLIED') "
+        "AND superseded_by_event_id IS NULL "
+        "AND ever_executable=0 AND (effective_at IS NULL OR effective_at <= ?)",
+        (ts,),
+    )
+    if cur.rowcount:
+        await conn.commit()
+    return int(cur.rowcount)
+
+
 async def apply_rebalance_event(
     conn: aiosqlite.Connection, event_id: int, approve: bool, decided_by: str, *, client=None,
 ) -> None:
@@ -987,10 +1186,31 @@ async def apply_rebalance_event(
         )
         if applied:
             await _activate_weights(conn, "rebalance_event_id", event_id)
+            mkt = "overseas" if settings.BROKER.lower() == "meritz" else "domestic"
+            eff_at = next_executable_at(now, mkt)
+            ever_exec = 1 if eff_at <= now else 0
+            # 이전 유효 계획 중 아직 실행 가능 시각(effective_at)이 오지 않아 한 번도 실행 기회를
+            # 얻지 못한 계획은 superseded_before_session으로 폐기 표시(학습 표본 분리)
+            await conn.execute(
+                "UPDATE rebalance_events "
+                "SET superseded_by_event_id=?, "
+                "    ever_executable=CASE WHEN COALESCE(effective_at, 0) > ? THEN 0 ELSE 1 END, "
+                "    discarded_reason=CASE WHEN COALESCE(effective_at, 0) > ? "
+                "         THEN 'superseded_before_session' ELSE discarded_reason END "
+                "WHERE id<>? AND status IN ('APPROVED','AUTO_APPLIED') AND superseded_by_event_id IS NULL",
+                (event_id, now, now, event_id),
+            )
+        else:
+            eff_at = None
+            ever_exec = 0
         status = "BLOCKED" if conflict else ("APPROVED" if applied else "REJECTED")
+        discard_reason = (
+            "conflict_blocked" if conflict else (None if applied else "rejected")
+        )
         await conn.execute(
-            "UPDATE rebalance_events SET status=?, decided_at=?, decided_by=?, error=? WHERE id=?",
-            (status, now, decided_by, conflict, event_id),
+            "UPDATE rebalance_events SET status=?, decided_at=?, decided_by=?, error=?, "
+            "effective_at=?, ever_executable=?, discarded_reason=? WHERE id=?",
+            (status, now, decided_by, conflict, eff_at, ever_exec, discard_reason, event_id),
         )
         await conn.commit()
     except BaseException:
@@ -1151,7 +1371,7 @@ async def get_symbol_thesis(conn: aiosqlite.Connection, symbol: str) -> Optional
 # --- positions ---
 
 async def upsert_position(
-    conn: aiosqlite.Connection, symbol: str, qty: float, avg_price: float, currency: str = "KRW"
+    conn: aiosqlite.Connection, symbol: str, qty: float, avg_price: float, currency: str = "KRW", *, commit: bool = True
 ) -> None:
     """KIS 잔고조회로 포지션을 덮어쓰는 유일한 지점. 트레일링 익절의 "진입 후 고점" 상태를
     여기서 관리한다 — 0->양수 전환은 새 진입(초기화), 양수->0 전환은 완전청산(초기화), 그
@@ -1186,10 +1406,17 @@ async def upsert_position(
         "entry_opened_at=excluded.entry_opened_at, partial_tp_taken=excluded.partial_tp_taken",
         (symbol, qty, avg_price, currency, time.time(), entry_avg_price, peak_price, entry_opened_at, partial_tp_taken),
     )
-    await conn.commit()
+    if commit:
+        await conn.commit()
 
 
-async def sync_positions_from_balance(
+async def sync_positions_from_balance(conn, held, overseas):
+    from core.ledger.store import writer
+    async with writer(conn) as c:
+        await apply_positions(c, held, overseas)
+
+
+async def apply_positions(
     conn: aiosqlite.Connection, held: Dict[str, Tuple[float, float, str]], overseas: bool
 ) -> None:
     """브로커 잔고(ground truth)로 positions를 동기화한다. held: symbol -> (qty, avg_price, currency).
@@ -1200,12 +1427,14 @@ async def sync_positions_from_balance(
     upsert_position의 "완전청산 -> 진입 상태 초기화" 분기를 태운다.
     이것은 "보유 사실"만 다룬다 — 관심/제외 여부(active_target_weights)와는 무관하다."""
     for symbol, (qty, avg_price, currency) in held.items():
-        await upsert_position(conn, symbol, qty, avg_price, currency=currency)
+        if not symbol or not math.isfinite(qty) or qty < 0 or not math.isfinite(avg_price) or avg_price < 0:
+            raise ValueError("잘못된 잔고 행")
+        await upsert_position(conn, symbol, qty, avg_price, currency=currency, commit=False)
     cur = await conn.execute("SELECT symbol, currency FROM positions WHERE qty > 0")
     for row in await cur.fetchall():
         if row["symbol"] in held or (row["currency"] != "KRW") != overseas:
             continue
-        await upsert_position(conn, row["symbol"], 0.0, 0.0, currency=row["currency"])
+        await upsert_position(conn, row["symbol"], 0.0, 0.0, currency=row["currency"], commit=False)
 
 
 async def update_position_peak(conn: aiosqlite.Connection, symbol: str, current_price: float) -> None:
@@ -1281,6 +1510,10 @@ async def create_order_intent(
     arrival_price: Optional[float] = None,
     execution_style: Optional[str] = None,
     expected_target: Optional[float] = None,
+    sell_basis: float = 0.0,
+    partial_exit: bool = False,
+    exchange_code: Optional[str] = None,
+    decision_quote_ts: Optional[float] = None,
 ) -> str:
     """주문 요청을 KIS에 보내기 *전에* 반드시 호출해 커밋까지 완료해야 한다.
 
@@ -1290,21 +1523,285 @@ async def create_order_intent(
     """
     intent_id = str(uuid.uuid4())
     now = time.time()
+    eff_arrival = arrival_price if arrival_price and arrival_price > 0 else (price if price and price > 0 else None)
+    eff_excg = (exchange_code or ("KRX" if market == "domestic" else "")).strip().upper() or None
     client_match_key = make_client_match_key(symbol, side, qty, price)
     cur = await conn.execute(
         "INSERT INTO order_intents(intent_id, cycle_id, symbol, market, side, qty, order_type, "
         "price, status, kis_order_no, client_match_key, reason, arrival_price, execution_style, "
-        "revise_count, created_at, updated_at) "
-        "SELECT ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', NULL, ?, ?, ?, ?, 0, ?, ? "
-        "WHERE ? IS NULL OR COALESCE((SELECT weight FROM active_target_weights WHERE symbol=?), 0)=?",
+        "revise_count, exchange_code, created_at, updated_at) "
+        "SELECT ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', NULL, ?, ?, ?, ?, 0, ?, ?, ? "
+        "WHERE (? IS NULL OR COALESCE((SELECT weight FROM active_target_weights WHERE symbol=?), 0)=?) "
+        "AND NOT EXISTS (SELECT 1 FROM order_intents WHERE symbol=? AND market=? "
+        "AND (status IN ('PENDING','UNKNOWN','PARTIALLY_FILLED') OR (status='SUBMITTED' AND (kis_order_no IS NULL OR ?)))) "
+        "AND NOT EXISTS (SELECT 1 FROM ledger_holds WHERE market=? AND symbol=? AND ?)",
         (intent_id, cycle_id, symbol, market, side, qty, order_type, price,
-         client_match_key, reason, arrival_price, execution_style, now, now,
-         expected_target, symbol, expected_target),
+         client_match_key, reason, eff_arrival, execution_style, eff_excg, now, now,
+         expected_target, symbol, expected_target, symbol, market, settings.ORDER_LEDGER_ENABLED,
+         market, symbol, settings.ORDER_LEDGER_ENABLED),
     )
+    if cur.rowcount and side == "sell":
+        await conn.execute(
+            "INSERT INTO sell_context VALUES (?,COALESCE(NULLIF(?,0),"
+            "(SELECT avg_price FROM positions WHERE symbol=?),0),?)",
+            (intent_id, sell_basis, symbol, int(partial_exit)),
+        )
+    if cur.rowcount:
+        quote_age = max(0.0, now - decision_quote_ts) if decision_quote_ts else None
+        await conn.execute(
+            "INSERT OR IGNORE INTO execution_telemetry("
+            "intent_id, decision_price, decision_quote_ts, quote_age_sec, exchange_code, updated_at) "
+            "VALUES(?, ?, ?, ?, ?, ?)",
+            (intent_id, eff_arrival, decision_quote_ts or now, quote_age, eff_excg, now),
+        )
     await conn.commit()
     if not cur.rowcount:
-        raise StaleTargetError(f"{symbol} 목표 비중 변경으로 주문 보류")
+        raise StaleTargetError(f"{symbol} 목표 변경·미확정 주문·원장 대조 보류 확인 필요")
     return intent_id
+
+
+async def record_execution_telemetry(
+    conn: aiosqlite.Connection,
+    intent_id: str,
+    *,
+    decision_price: Optional[float] = None,
+    decision_quote_ts: Optional[float] = None,
+    quote_age_sec: Optional[float] = None,
+    ack_price: Optional[float] = None,
+    ack_ts: Optional[float] = None,
+    partial_fill_count: Optional[int] = None,
+    final_fee: Optional[float] = None,
+    final_tax: Optional[float] = None,
+    net_amount: Optional[float] = None,
+    exchange_code: Optional[str] = None,
+    commit: bool = True,
+) -> None:
+    """실행 품질 텔레메트리를 의도별로 기록/보강한다."""
+    now = time.time()
+    await conn.execute(
+        "INSERT INTO execution_telemetry("
+        "intent_id, decision_price, decision_quote_ts, quote_age_sec, ack_price, ack_ts, "
+        "partial_fill_count, final_fee, final_tax, net_amount, exchange_code, updated_at) "
+        "VALUES(?, ?, ?, ?, ?, ?, COALESCE(?, 0), COALESCE(?, 0), COALESCE(?, 0), ?, ?, ?) "
+        "ON CONFLICT(intent_id) DO UPDATE SET "
+        "decision_price = COALESCE(excluded.decision_price, execution_telemetry.decision_price), "
+        "decision_quote_ts = COALESCE(excluded.decision_quote_ts, execution_telemetry.decision_quote_ts), "
+        "quote_age_sec = COALESCE(excluded.quote_age_sec, execution_telemetry.quote_age_sec), "
+        "ack_price = COALESCE(excluded.ack_price, execution_telemetry.ack_price), "
+        "ack_ts = COALESCE(excluded.ack_ts, execution_telemetry.ack_ts), "
+        "partial_fill_count = CASE WHEN ? IS NOT NULL THEN ? ELSE execution_telemetry.partial_fill_count END, "
+        "final_fee = CASE WHEN ? IS NOT NULL THEN ? ELSE execution_telemetry.final_fee END, "
+        "final_tax = CASE WHEN ? IS NOT NULL THEN ? ELSE execution_telemetry.final_tax END, "
+        "net_amount = COALESCE(excluded.net_amount, execution_telemetry.net_amount), "
+        "exchange_code = COALESCE(excluded.exchange_code, execution_telemetry.exchange_code), "
+        "updated_at = excluded.updated_at",
+        (
+            intent_id, decision_price, decision_quote_ts, quote_age_sec, ack_price, ack_ts,
+            partial_fill_count, final_fee, final_tax, net_amount, exchange_code, now,
+            partial_fill_count, partial_fill_count,
+            final_fee, final_fee,
+            final_tax, final_tax,
+        ),
+    )
+    if commit:
+        await conn.commit()
+
+
+# --- P1-3: 종목별 수동 개입·처분·재진입 정책 ---
+
+async def get_symbol_override_policy(
+    conn: aiosqlite.Connection, symbol: str, *, now: Optional[float] = None
+) -> Optional[Dict[str, Any]]:
+    cur = await conn.execute(
+        "SELECT * FROM symbol_override_policies WHERE symbol = ?",
+        (symbol.strip().upper(),),
+    )
+    row = await cur.fetchone()
+    if row is None:
+        return None
+    d = dict(row)
+    ts = time.time() if now is None else now
+    if d.get("expires_at") is not None and float(d["expires_at"]) <= ts:
+        return None
+    return d
+
+
+async def list_symbol_override_policies(conn: aiosqlite.Connection) -> List[Dict[str, Any]]:
+    cur = await conn.execute("SELECT * FROM symbol_override_policies ORDER BY updated_at DESC")
+    return [dict(r) for r in await cur.fetchall()]
+
+
+async def upsert_symbol_override_policy(
+    conn: aiosqlite.Connection,
+    symbol: str,
+    *,
+    market: str = "domestic",
+    disposal_owner: str = "AGENT",
+    allow_new_buy: bool = True,
+    allow_reentry_after_manual_sell: bool = False,
+    expires_at: Optional[float] = None,
+    reason: Optional[str] = None,
+) -> Dict[str, Any]:
+    sym = symbol.strip().upper()
+    owner = disposal_owner.strip().upper()
+    if owner not in ("AGENT", "MANUAL"):
+        raise ValueError(f"disposal_owner는 AGENT 또는 MANUAL이어야 합니다: {disposal_owner}")
+    now = time.time()
+    await conn.execute(
+        "INSERT INTO symbol_override_policies("
+        "symbol, market, disposal_owner, allow_new_buy, allow_reentry_after_manual_sell, "
+        "expires_at, reason, updated_at) VALUES(?,?,?,?,?,?,?,?) "
+        "ON CONFLICT(symbol) DO UPDATE SET "
+        "market=excluded.market, disposal_owner=excluded.disposal_owner, "
+        "allow_new_buy=excluded.allow_new_buy, "
+        "allow_reentry_after_manual_sell=excluded.allow_reentry_after_manual_sell, "
+        "expires_at=excluded.expires_at, reason=excluded.reason, updated_at=excluded.updated_at",
+        (sym, market, owner, int(bool(allow_new_buy)), int(bool(allow_reentry_after_manual_sell)),
+         expires_at, reason, now),
+    )
+    await conn.commit()
+    return await get_symbol_override_policy(conn, sym) or {}
+
+
+async def delete_symbol_override_policy(conn: aiosqlite.Connection, symbol: str) -> None:
+    await conn.execute("DELETE FROM symbol_override_policies WHERE symbol = ?", (symbol.strip().upper(),))
+    await conn.commit()
+
+
+async def check_buy_blocked_by_override_policy(
+    conn: aiosqlite.Connection, symbol: str, *, market: str = "domestic", now: Optional[float] = None
+) -> Optional[str]:
+    """수동 개입 정책 또는 계좌주 수동 매도 후 재진입 보류 규칙으로 신규 매수가 차단되는지 검사한다.
+    반환: 차단 사유 문자열(None이면 매수 허용).
+    기본 규칙: 계좌주 수동 매도(attribution='MANUAL_OWNER')가 관측된 종목은
+    명시적으로 allow_reentry_after_manual_sell=True가 설정되지 않는 한 재진입을 보류한다.
+    """
+    sym = symbol.strip().upper()
+    policy = await get_symbol_override_policy(conn, sym, now=now)
+    if policy is not None:
+        if not bool(policy.get("allow_new_buy", 1)):
+            return f"override_policy:allow_new_buy=False ({policy.get('reason') or ''})"
+        if bool(policy.get("allow_reentry_after_manual_sell", 0)):
+            return None
+
+    # 계좌주 수동 매도 체결이 있고, 그 이후 보유 잔고가 0이며 명시적 재진입 허용이 없으면 재진입 차단
+    cur = await conn.execute(
+        "SELECT o.trading_day, o.order_no FROM broker_orders o "
+        "LEFT JOIN broker_order_meta bm USING(market,trading_day,order_no) "
+        "LEFT JOIN positions p ON UPPER(p.symbol)=UPPER(o.symbol) "
+        "WHERE o.market=? AND UPPER(o.symbol)=? AND o.intent_id IS NULL "
+        "AND COALESCE(bm.attribution,'MANUAL_OWNER')='MANUAL_OWNER' "
+        "AND o.side='sell' AND o.executed>0 AND COALESCE(p.qty,0)<=0 "
+        "ORDER BY o.observed DESC LIMIT 1",
+        (market, sym),
+    )
+    manual_sell = await cur.fetchone()
+    if manual_sell is not None:
+        return (
+            f"manual_sell_reentry_hold: 계좌주 수동 매도({manual_sell['trading_day']}/{manual_sell['order_no']}) 후 "
+            f"자동 재진입 보류(allow_reentry_after_manual_sell=False)"
+        )
+    return None
+
+
+# --- P1-5: 외부 현금흐름 & 일일 NAV 스냅샷 & 기초 명세 체크포인트 ---
+
+async def record_cash_flow(
+    conn: aiosqlite.Connection,
+    market: str,
+    flow_date: str,
+    flow_type: str,
+    amount: float,
+    *,
+    currency: Optional[str] = None,
+    source: str = "manual",
+    verified: bool = False,
+    note: str = "",
+) -> int:
+    cur_code = currency or ("USD" if market == "overseas" else "KRW")
+    cur = await conn.execute(
+        "INSERT INTO cash_flows(market,flow_date,flow_type,amount,currency,source,verified,note,created_at) "
+        "VALUES(?,?,?,?,?,?,?,?,?)",
+        (market, flow_date, flow_type.upper(), float(amount), cur_code, source, int(bool(verified)), note, time.time()),
+    )
+    await conn.commit()
+    return int(cur.lastrowid)
+
+
+async def list_cash_flows(
+    conn: aiosqlite.Connection, market: str, *, start_date: Optional[str] = None, end_date: Optional[str] = None
+) -> List[Dict[str, Any]]:
+    sql = "SELECT * FROM cash_flows WHERE market=?"
+    args: List[Any] = [market]
+    if start_date:
+        sql += " AND flow_date>=?"
+        args.append(start_date)
+    if end_date:
+        sql += " AND flow_date<=?"
+        args.append(end_date)
+    sql += " ORDER BY flow_date ASC, id ASC"
+    cur = await conn.execute(sql, args)
+    return [dict(r) for r in await cur.fetchall()]
+
+
+async def record_daily_nav_snapshot(
+    conn: aiosqlite.Connection,
+    market: str,
+    trading_day: str,
+    cash_balance: float,
+    holdings_value: float,
+    *,
+    currency: Optional[str] = None,
+    reconciled_with_broker: bool = False,
+) -> None:
+    cur_code = currency or ("USD" if market == "overseas" else "KRW")
+    nav = float(cash_balance) + float(holdings_value)
+    await conn.execute(
+        "INSERT OR REPLACE INTO daily_nav_snapshots("
+        "market,trading_day,cash_balance,holdings_value,nav,currency,reconciled_with_broker,recorded_at) "
+        "VALUES(?,?,?,?,?,?,?,?)",
+        (market, trading_day, float(cash_balance), float(holdings_value), nav,
+         cur_code, int(bool(reconciled_with_broker)), time.time()),
+    )
+    await conn.commit()
+
+
+async def list_daily_nav_snapshots(
+    conn: aiosqlite.Connection, market: str, *, start_date: Optional[str] = None, end_date: Optional[str] = None
+) -> List[Dict[str, Any]]:
+    sql = "SELECT * FROM daily_nav_snapshots WHERE market=?"
+    args: List[Any] = [market]
+    if start_date:
+        sql += " AND trading_day>=?"
+        args.append(start_date)
+    if end_date:
+        sql += " AND trading_day<=?"
+        args.append(end_date)
+    sql += " ORDER BY trading_day ASC"
+    cur = await conn.execute(sql, args)
+    return [dict(r) for r in await cur.fetchall()]
+
+
+async def record_baseline_statement(
+    conn: aiosqlite.Connection,
+    market: str,
+    statement_date: str,
+    symbol: str,
+    qty: float,
+    *,
+    cash_balance: float = 0.0,
+    currency: Optional[str] = None,
+    source: str = "broker_statement",
+    note: str = "",
+) -> None:
+    cur_code = currency or ("USD" if market == "overseas" else "KRW")
+    await conn.execute(
+        "INSERT OR REPLACE INTO ledger_baseline_statements("
+        "market,statement_date,symbol,qty,cash_balance,currency,source,verified_at,note) "
+        "VALUES(?,?,?,?,?,?,?,?,?)",
+        (market, statement_date, symbol, float(qty), float(cash_balance), cur_code, source, time.time(), note),
+    )
+    await conn.commit()
 
 
 async def record_order_revision(
@@ -1327,7 +1824,7 @@ async def record_order_revision(
 async def record_rest_fill(conn: aiosqlite.Connection, intent_id: str, total_qty: float, price: float) -> float:
     """REST 체결내역 기준 누적 체결수량/평균가를 fills에 반영한다. 웹소켓이 놓친 체결을 채우기 위한 것.
     이미 기록된 수량(WS 포함)을 넘는 증분만 넣어 중복 기록을 피하며, 새로 기록된 증분 수량을 반환한다."""
-    if total_qty <= 0 or price <= 0:
+    if not (math.isfinite(total_qty) and math.isfinite(price)) or total_qty <= 0 or price <= 0:
         return 0.0
     cur = await conn.execute(
         "SELECT COALESCE(SUM(qty), 0) AS q, COALESCE(SUM(qty*price), 0) AS amount "
@@ -1341,7 +1838,10 @@ async def record_rest_fill(conn: aiosqlite.Connection, intent_id: str, total_qty
     # 누적 평단을 증분 체결가로 그대로 쓰면 앞선 부분 체결이 이중 가중된다.
     delta_price = (total_qty * price - float(prior["amount"])) / delta_qty
     if delta_price <= 0:
-        raise ValueError("누적 체결금액이 기존 기록과 맞지 않습니다.")
+        logger.warning(
+            f"record_rest_fill 누적 체결금액 불일치(intent={intent_id}, delta_price={delta_price:.4f}) — 보고 평단({price}) 재확인 필요"
+        )
+        raise ValueError("누적 체결금액 역전")
     cur = await conn.execute(
         "INSERT INTO fills(intent_id, qty, price, filled_at, source) "
         "SELECT ?, ?, ?, ?, 'REST_POLL' WHERE "
@@ -1372,7 +1872,7 @@ async def get_unresolved_intents(conn: aiosqlite.Connection, min_age_sec: float 
     """reconciliation 대상: 아직 최종 상태가 아닌 intent들(국장 부분체결 포함). min_age_sec>0이면 방금 낸 주문
     (브로커 체결내역에 아직 안 잡혔을 수 있음)은 제외한다 — 사이클 중 주기 대조용."""
     cur = await conn.execute(
-        "SELECT * FROM order_intents WHERE (status IN ('PENDING', 'SUBMITTED') OR (market='domestic' AND status='PARTIALLY_FILLED')) AND created_at <= ?",
+        "SELECT * FROM order_intents WHERE status IN ('PENDING','SUBMITTED','PARTIALLY_FILLED','UNKNOWN') AND created_at <= ?",
         (time.time() - min_age_sec,),
     )
     rows = await cur.fetchall()
@@ -1432,7 +1932,7 @@ async def list_fills_for_intents(conn: aiosqlite.Connection, intent_ids: List[st
         chunk = intent_ids[i:i + 500]
         placeholders = ",".join("?" * len(chunk))
         cur = await conn.execute(
-            f"SELECT * FROM fills WHERE intent_id IN ({placeholders}) ORDER BY filled_at ASC", chunk
+            f"SELECT * FROM priced_fills WHERE intent_id IN ({placeholders}) ORDER BY filled_at ASC", chunk
         )
         out.extend(dict(row) for row in await cur.fetchall())
     return out
@@ -1799,29 +2299,65 @@ async def get_symbol_semantic_profile(
     conn: aiosqlite.Connection, symbol: str, lookback_days: int = 7
 ) -> Dict[str, Any]:
     """종목의 최근 뉴스 감성 및 증권사 리포트 LLM 분석 결과를 통합한 정형 시맨틱 프로필을 반환한다."""
+    clean_sym = symbol.strip().upper()
     cutoff_ts = time.time() - lookback_days * 86400
+    cutoff_date = (datetime.now(tz=ZoneInfo("Asia/Seoul")) - timedelta(days=14)).strftime("%Y%m%d")
 
-    # 1. 뉴스 감성 집계 (news_cache)
-    cur = await conn.execute(
-        "SELECT sentiment_score, sentiment_reasoning, fetched_at "
-        "FROM news_cache WHERE symbol = ? AND fetched_at >= ? "
-        "ORDER BY fetched_at DESC LIMIT 20",
-        (symbol, cutoff_ts),
-    )
-    news_rows = await cur.fetchall()
+    news_rows: List[Dict[str, Any]] = []
+    report_rows: List[Dict[str, Any]] = []
+
+    # 1. 공유 인텔리전스 DB(jarvis_intel.db) 최우선 조회 (consumer 계좌의 로컬 news_cache 동결 대응)
+    try:
+        from core.intel.db import get_intel_connection, resolve_intel_db_path
+        intel_path = resolve_intel_db_path()
+        if intel_path.exists() and intel_path.stat().st_size > 0:
+            intel_conn = await get_intel_connection()
+            try:
+                cur_n = await intel_conn.execute(
+                    "SELECT sentiment_score, sentiment_reasoning, created_at AS fetched_at "
+                    "FROM news_event_nodes WHERE symbol = ? AND created_at >= ? "
+                    "AND sentiment_score IS NOT NULL "
+                    "ORDER BY created_at DESC LIMIT 20",
+                    (clean_sym, cutoff_ts),
+                )
+                news_rows = [dict(r) for r in await cur_n.fetchall()]
+
+                cur_r = await intel_conn.execute(
+                    "SELECT broker, title, opinion, target_price, price_at_write, write_date, analysis_json "
+                    "FROM shared_research_reports "
+                    "WHERE symbol = ? AND REPLACE(write_date, '-', '') >= ? "
+                    "ORDER BY REPLACE(write_date, '-', '') DESC LIMIT 5",
+                    (clean_sym, cutoff_date),
+                )
+                report_rows = [dict(r) for r in await cur_r.fetchall()]
+            finally:
+                await intel_conn.close()
+    except Exception:
+        pass
+
+    # 2. 뉴스 감성 로컬 폴백 (news_cache)
+    if not news_rows:
+        cur = await conn.execute(
+            "SELECT sentiment_score, sentiment_reasoning, fetched_at "
+            "FROM news_cache WHERE symbol = ? AND fetched_at >= ? "
+            "ORDER BY fetched_at DESC LIMIT 20",
+            (clean_sym, cutoff_ts),
+        )
+        news_rows = [dict(r) for r in await cur.fetchall()]
+
     news_scores = [float(r["sentiment_score"]) for r in news_rows if r["sentiment_score"] is not None]
     avg_news_sentiment = (sum(news_scores) / len(news_scores)) if news_scores else None
     latest_news_reasoning = news_rows[0]["sentiment_reasoning"] if news_rows else None
 
-    # 2. 증권사 리포트 분석 (research_reports)
-    cutoff_date = (datetime.now(tz=ZoneInfo("Asia/Seoul")) - timedelta(days=14)).strftime("%Y%m%d")
-    cur = await conn.execute(
-        "SELECT broker, title, opinion, target_price, price_at_write, write_date, analysis_json "
-        "FROM research_reports WHERE symbol = ? AND write_date >= ? "
-        "ORDER BY write_date DESC LIMIT 5",
-        (symbol, cutoff_date),
-    )
-    report_rows = await cur.fetchall()
+    # 3. 증권사 리포트 로컬 우선/보강 조회 (YYYY-MM-DD 및 YYYYMMDD 포맷 정규화)
+    if not report_rows:
+        cur = await conn.execute(
+            "SELECT broker, title, opinion, target_price, price_at_write, write_date, analysis_json "
+            "FROM research_reports WHERE symbol = ? AND REPLACE(write_date, '-', '') >= ? "
+            "ORDER BY REPLACE(write_date, '-', '') DESC LIMIT 5",
+            (clean_sym, cutoff_date),
+        )
+        report_rows = [dict(r) for r in await cur.fetchall()]
 
     latest_stance = None
     latest_summary = None
@@ -1838,8 +2374,9 @@ async def get_symbol_semantic_profile(
             try:
                 ad = json.loads(r["analysis_json"])
                 st = (ad.get("stance") or "").upper()
-                if st in stance_counts:
-                    stance_counts[st] += 1
+                mapped_st = "CAUTION" if st == "NEGATIVE" else st
+                if mapped_st in stance_counts:
+                    stance_counts[mapped_st] += 1
                 if latest_stance is None and st:
                     latest_stance = st
                     latest_summary = ad.get("summary")
@@ -1859,11 +2396,16 @@ async def get_symbol_semantic_profile(
     }
 
 
-async def get_latest_insight_digest(conn: aiosqlite.Connection) -> Optional[Dict[str, Any]]:
-    """가장 최근 완료된 인사이트 배치의 AI 다이제스트 JSON을 파싱하여 반환한다."""
+async def get_latest_insight_digest(
+    conn: aiosqlite.Connection, max_age_hours: float = 48.0
+) -> Optional[Dict[str, Any]]:
+    """가장 최근 완료된 인사이트 배치의 AI 다이제스트 JSON을 신선도(TTL) 검증 후 반환한다."""
+    min_ts = time.time() - max(1.0, float(max_age_hours)) * 3600.0
     cur = await conn.execute(
         "SELECT digest_json FROM insight_batches WHERE status IN ('DONE', 'PARTIAL') "
-        "AND digest_json IS NOT NULL ORDER BY started_at DESC LIMIT 1"
+        "AND digest_json IS NOT NULL AND COALESCE(finished_at, started_at) >= ? "
+        "ORDER BY started_at DESC LIMIT 1",
+        (min_ts,),
     )
     row = await cur.fetchone()
     if not row or not row["digest_json"]:
@@ -2141,6 +2683,7 @@ async def upsert_us_watchlist_item(
     alert_enabled: int = 1,
     peak_price: Optional[float] = None,
     notes: Optional[str] = None,
+    *, commit: bool = True,
 ) -> None:
     """미국장 모니터링 종목 추가 또는 갱신."""
     clean_sym = symbol.strip().upper()
@@ -2186,7 +2729,8 @@ async def upsert_us_watchlist_item(
                 held_qty or 0.0, target_weight, alert_enabled, init_peak, notes or "", now, now
             ),
         )
-    await conn.commit()
+    if commit:
+        await conn.commit()
 
 
 async def delete_us_watchlist_item(conn: aiosqlite.Connection, symbol: str) -> bool:
@@ -2593,6 +3137,104 @@ async def delete_us_news_watchlist_item(conn: aiosqlite.Connection, symbol: str)
     if cur.rowcount > 0:
         return True, "DELETED"
     return False, "NOT_FOUND"
+
+
+async def record_discovery_scores(
+    conn: aiosqlite.Connection,
+    entries: List[Dict[str, Any]],
+    *,
+    scored_date: str,
+    retention_days: int = 30,
+    recorded_at: Optional[float] = None,
+) -> int:
+    """거래일 정규화(`scored_date='YYYY-MM-DD'`) 단위로 발굴 점수를 UPSERT하고 오래된 이력을 정리한다.
+
+    같은 거래일 내 여러 번(09/12/15/21시) 스캔해도 동일 `(symbol, scored_date)` 행을 덮어써서
+    하루 4회 스캔이 4거래일 지속으로 부풀려지는 왜곡을 방지한다.
+    """
+    from datetime import date, timedelta
+
+    now_ts = float(recorded_at) if recorded_at is not None else time.time()
+    count = 0
+    for e in entries:
+        sym = str(e.get("symbol") or "").strip().upper()
+        raw_score = e.get("score")
+        if not sym or raw_score is None:
+            continue
+        try:
+            score_val = float(raw_score)
+        except (TypeError, ValueError):
+            continue
+        raw_comp = e.get("raw_components")
+        raw_comp_json = json.dumps(raw_comp, ensure_ascii=False, default=str) if isinstance(raw_comp, dict) else None
+        last_close = e.get("last_close")
+        try:
+            last_close_val = float(last_close) if last_close is not None else None
+        except (TypeError, ValueError):
+            last_close_val = None
+        await conn.execute(
+            """
+            INSERT INTO discovery_score_history
+                (symbol, scored_date, score, angle, angle_label, raw_components_json, last_close, recorded_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(symbol, scored_date) DO UPDATE SET
+                score = excluded.score,
+                angle = excluded.angle,
+                angle_label = excluded.angle_label,
+                raw_components_json = excluded.raw_components_json,
+                last_close = excluded.last_close,
+                recorded_at = excluded.recorded_at
+            """,
+            (
+                sym,
+                scored_date,
+                score_val,
+                str(e.get("angle") or "") or None,
+                str(e.get("angle_label") or "") or None,
+                raw_comp_json,
+                last_close_val,
+                now_ts,
+            ),
+        )
+        count += 1
+
+    if retention_days > 0:
+        try:
+            cutoff_date = (date.fromisoformat(scored_date) - timedelta(days=retention_days)).isoformat()
+            await conn.execute("DELETE FROM discovery_score_history WHERE scored_date < ?", (cutoff_date,))
+        except ValueError:
+            pass
+
+    await conn.commit()
+    return count
+
+
+async def load_discovery_score_history(
+    conn: aiosqlite.Connection,
+    *,
+    lookback_dates: int = 10,
+) -> List[Dict[str, Any]]:
+    """최근 `lookback_dates`개 관측 거래일의 종목 발굴 점수 이력을 최신순으로 반환한다."""
+    limit = max(1, int(lookback_dates))
+    cur_dates = await conn.execute(
+        "SELECT DISTINCT scored_date FROM discovery_score_history ORDER BY scored_date DESC LIMIT ?",
+        (limit,),
+    )
+    dates = [row[0] for row in await cur_dates.fetchall()]
+    if not dates:
+        return []
+    placeholders = ",".join("?" for _ in dates)
+    cur = await conn.execute(
+        f"""
+        SELECT symbol, scored_date, score, angle, angle_label, raw_components_json, last_close, recorded_at
+        FROM discovery_score_history
+        WHERE scored_date IN ({placeholders})
+        ORDER BY scored_date DESC, symbol ASC
+        """,
+        dates,
+    )
+    return [dict(row) for row in await cur.fetchall()]
+
 
 
 

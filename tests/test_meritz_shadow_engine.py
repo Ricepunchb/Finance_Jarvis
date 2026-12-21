@@ -126,7 +126,7 @@ def test_reconciliation_resolves_shadow_intents():
 
 
 def test_reconciliation_24h_unfilled_buy_does_not_create_phantom_fill_when_position_matches_existing_fills():
-    """기존 보유분(12주)과 기록된 체결(12주)이 이미 일치하면 24시간 지난 미체결 매수는 CANCELLED 처리되어야 한다."""
+    """잔고가 일치해도 조회에서 빠진 주문을 임의 취소하거나 체결로 처리하지 않는다."""
     import time as _time
 
     async def run():
@@ -153,7 +153,8 @@ def test_reconciliation_24h_unfilled_buy_does_not_create_phantom_fill_when_posit
             await reconciliation.reconcile_unresolved_intents(AsyncMock(), conn, min_age_sec=0)
 
         row = await (await conn.execute("SELECT status FROM order_intents WHERE intent_id = ?", (id_stale,))).fetchone()
-        assert row["status"] == "CANCELLED"
+        assert row["status"] == "SUBMITTED"
+        assert await (await conn.execute("SELECT 1 FROM ledger_holds WHERE detail='broker record missing'")).fetchone()
         fills = await (await conn.execute("SELECT * FROM fills WHERE intent_id = ?", (id_stale,))).fetchall()
         assert len(fills) == 0
         await conn.close()

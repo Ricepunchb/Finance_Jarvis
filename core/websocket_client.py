@@ -299,7 +299,10 @@ class KISWebSocketClient:
                 return  # 구독하지 않은 tr_id — 무시
             payload = parts[3]
             enc = self._enc_state.get(tr_id)
-            if enc is not None and raw[0] == "1":
+            if raw[0] == "1":
+                if enc is None:
+                    logger.warning("KIS 웹소켓 암호화 프레임 수신했으나 복호화 키 없음 tr_id=%s", tr_id)
+                    return
                 payload = _aes_cbc_base64_dec(enc[0], enc[1], payload)
             row = dict(zip(columns, payload.split("^")))
             if tr_id == WS_EXECUTION_TR_ID and self.on_tick is not None:
@@ -324,8 +327,24 @@ class KISWebSocketClient:
 
         body = msg.get("body", {})
         output = body.get("output", {})
-        if header.get("encrypt") == "Y" and "key" in output and "iv" in output:
-            self._enc_state[header.get("tr_id")] = (output["key"], output["iv"])
+        tr_id = header.get("tr_id")
+        rt_cd = str(body.get("rt_cd", ""))
+        msg_cd = str(body.get("msg_cd", ""))
+        msg1 = str(body.get("msg1", ""))
+        if rt_cd and rt_cd != "0":
+            logger.warning(
+                "KIS 웹소켓 구독/시스템 오류 tr_id=%s rt_cd=%s msg_cd=%s msg1=%s",
+                tr_id, rt_cd, msg_cd, msg1,
+            )
+        elif isinstance(output, dict) and output.get("key") and output.get("iv"):
+            # KIS H0STCNI0 구독 ACK는 header.encrypt='N'이더라도 body.output에 key/iv를 내려준다.
+            self._enc_state[tr_id] = (output["key"], output["iv"])
+            logger.info(
+                "KIS 웹소켓 암호화 키 저장 완료 tr_id=%s encrypt_hdr=%s msg_cd=%s",
+                tr_id, header.get("encrypt"), msg_cd,
+            )
+        elif tr_id:
+            logger.info("KIS 웹소켓 구독 응답 tr_id=%s rt_cd=%s msg_cd=%s", tr_id, rt_cd, msg_cd)
 
     async def stop(self) -> None:
         self._stopping = True  # 진행 중이던 재연결 시도가 close() 이후에 새 연결을 여는 것을 막는다

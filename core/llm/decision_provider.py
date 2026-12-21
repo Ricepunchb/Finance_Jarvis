@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -25,6 +26,12 @@ _NEWS_VETO_CRITERIA: Dict[str, str] = {
     "BUY": "Strong positive catalyst for the stock price (earnings beat, major contract, buyback, upgrade).",
     "SELL": "Severe negative bad news that risks a sharp stock drop (earnings miss, lawsuit, probe, export ban, recall, fraud, dilution).",
     "HOLD": "Routine, neutral, or opinion news with minimal immediate stock price impact.",
+}
+
+_NEWS_VETO_CRITERIA_KO: Dict[str, str] = {
+    "BUY": "주가 상승을 이끄는 명확한 호재 (어닝 서프라이즈, 대형 수주, 자사주 매입/소각, 목표가 상향, 신제품·수출 호조).",
+    "SELL": "주가 급락을 유발할 중대 악재 (실적 쇼크, 횡령/배임, 압수수색, 수출규제, 대규모 리콜, 유상증자, 부도/파산).",
+    "HOLD": "단순 시황, 기대감 언급, 의견 칼럼, 주가 영향이 제한적인 일상적 뉴스.",
 }
 
 _SURPRISE_BAND_CRITERIA: Dict[str, str] = {
@@ -49,6 +56,7 @@ class LayaLocalDecisionProvider(DecisionProvider):
         self._mode = mode  # "router" (en+multilingual) | "multilingual" | "en"
         self._agent_en: Any = None
         self._agent_ml: Any = None
+        self._load_lock = threading.Lock()
 
     @property
     def model_name(self) -> str:
@@ -60,13 +68,14 @@ class LayaLocalDecisionProvider(DecisionProvider):
 
         dev = self._device or ("cuda" if torch.cuda.is_available() else "cpu")
         use_ml = self._mode == "multilingual" or (self._mode == "router" and is_korean)
-        if use_ml:
-            if self._agent_ml is None:
-                self._agent_ml = laya.load("convaiinnovations/laya", subfolder="multilingual", device=dev)
-            return self._agent_ml
-        if self._agent_en is None:
-            self._agent_en = laya.load("convaiinnovations/laya", subfolder=None, device=dev)
-        return self._agent_en
+        with self._load_lock:
+            if use_ml:
+                if self._agent_ml is None:
+                    self._agent_ml = laya.load("convaiinnovations/laya", subfolder="multilingual", device=dev)
+                return self._agent_ml
+            if self._agent_en is None:
+                self._agent_en = laya.load("convaiinnovations/laya", subfolder=None, device=dev)
+            return self._agent_en
 
     def _predict_sync(self, state: str, questions: Dict[str, Any]) -> Tuple[Dict[str, Any], float]:
         has_kr = bool(re.search(r"[가-힣]", state))
@@ -81,11 +90,16 @@ class LayaLocalDecisionProvider(DecisionProvider):
         self, symbol: str, title: str, summary: str
     ) -> DecisionResult:
         state = f"Symbol: {symbol}\nTitle: {title}\nSummary: {summary}"
+        has_kr = bool(re.search(r"[가-힣]", state))
         questions = {
             "sentiment": {
                 "type": "choice",
-                "instructions": "Classify the immediate stock price impact of this financial news.",
-                "criteria": _NEWS_VETO_CRITERIA,
+                "instructions": (
+                    "이 금융 뉴스가 해당 종목의 단기 주가에 미치는 영향을 분류하세요."
+                    if has_kr
+                    else "Classify the immediate stock price impact of this financial news."
+                ),
+                "criteria": _NEWS_VETO_CRITERIA_KO if has_kr else _NEWS_VETO_CRITERIA,
             }
         }
         answers, elapsed_ms = await asyncio.to_thread(self._predict_sync, state, questions)
@@ -274,6 +288,21 @@ class ShadowDecisionRouter(LLMProvider):
                     latency_ms=res.latency_ms,
                     status="ok",
                 )
+                # Laya SELL 편향(KR 57.8% 오탐) 방어: 고확신 SELL(>=0.50)은 Gemini Fast로 2차 교차 검증
+                if res.label == "SELL" and res.confidence >= 0.50:
+                    try:
+                        verified = await self._llm.analyze_news(symbol, title, summary)
+                        if isinstance(verified, dict) and verified.get("_error"):
+                            raise RuntimeError(str(verified["_error"]))
+                        return verified
+                    except Exception as ve:
+                        logger.warning(f"Laya SELL({res.confidence:.2f}) 2차 Gemini 검증 실패 — 강도 상한 캡 적용: {ve}")
+                        capped_conf = min(float(res.confidence), 0.55)
+                        return {
+                            "direction": res.label,
+                            "strength": capped_conf,
+                            "reasoning": f"[Open-Jev:{res.model}:unverified_cap] conf={res.confidence:.2f}->cap={capped_conf:.2f} ({res.latency_ms:.0f}ms)",
+                        }
                 return {
                     "direction": res.label,
                     "strength": res.confidence,
@@ -281,6 +310,14 @@ class ShadowDecisionRouter(LLMProvider):
                 }
             except Exception as e:
                 logger.warning(f"Open-Jev '{self._decision.model_name}' 실패 — Gemini Fast 폴백: {e}")
+                await self._tracker.record(
+                    task_type="news_sentiment",
+                    tier=ModelTier.DECISION.value,
+                    provider="open_jev",
+                    model=self._decision.model_name,
+                    latency_ms=0.0,
+                    status="error",
+                )
                 return await self._llm.analyze_news(symbol, title, summary)
 
         # shadow mode: Gemini 결과 반환 + Open-Jev 병행 기록

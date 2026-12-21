@@ -45,6 +45,7 @@ class AsyncKISClient:
         self._token_lock = asyncio.Lock()
         self._rate_lock = asyncio.Lock()
         self._next_request_at: float = 0.0  # time.monotonic() 기준, 다음 호출이 나갈 수 있는 가장 이른 시각
+        self._hashkey_deprecated: bool = False
 
     @property
     def token_cache_file(self) -> Path:
@@ -132,7 +133,9 @@ class AsyncKISClient:
                     raise Exception(f"토큰 발급 실패: {data}")
 
     async def get_hashkey(self, payload: Dict[str, Any]) -> Optional[str]:
-        """주문(POST) 시 보안 해시키를 발급합니다. 일시적 한도 초과 시 1회 재시도한다."""
+        """주문(POST) 시 보안 해시키를 발급합니다. KIS EGW00318(폐지) 응답 시 재시도 없이 즉시 생략한다."""
+        if self._hashkey_deprecated or not getattr(settings, "KIS_USE_HASHKEY", False):
+            return None
         url = f"{self.domain}/uapi/hashkey"
         headers = {
             "appkey": self.app_key,
@@ -149,6 +152,10 @@ class AsyncKISClient:
                     hk = data.get("HASH") if isinstance(data, dict) else None
                     if hk:
                         return str(hk)
+                    if isinstance(data, dict) and data.get("msg_cd") == "EGW00318":
+                        self._hashkey_deprecated = True
+                        logger.info("KIS hashkey 미지원/폐지(EGW00318) 확인 — 이후 hashkey 생략")
+                        return None
                     logger.warning(
                         f"KIS hashkey 발급 응답에 HASH 누락 (시도 {attempt}/2, status={response.status}): {str(data)[:200]}"
                     )
@@ -181,13 +188,11 @@ class AsyncKISClient:
         if headers:
             req_headers.update({k: str(v) for k, v in headers.items() if k is not None and v is not None})
 
-        # POST 요청(주문 등)일 경우 Hashkey 추가 (None이면 aiohttp 직렬화 TypeError 방지를 위해 생략)
-        if method.upper() == "POST" and data is not None:
+        # POST 요청(주문 등): KIS_USE_HASHKEY=True인 경우에만 hashkey 발급 시도 (기본 False: EGW00318 폐지 반영)
+        if method.upper() == "POST" and data is not None and getattr(settings, "KIS_USE_HASHKEY", False) and not self._hashkey_deprecated:
             hk = await self.get_hashkey(data)
             if hk:
                 req_headers["hashkey"] = hk
-            else:
-                logger.warning(f"KIS POST({path}) hashkey 미발급 — hashkey 헤더 없이 요청 진행")
 
         # 최종 방어: aiohttp 3.14+에서 non-str 헤더 키/값 직렬화 TypeError 원천 차단
         req_headers = {str(k): str(v) for k, v in req_headers.items() if k is not None and v is not None}
@@ -210,6 +215,7 @@ class AsyncKISClient:
                         "_http_status": status,
                     }
                 if isinstance(result, dict):
+                    result["_http_status"] = status
                     result["_resp_headers"] = dict(response.headers)
                     # 토큰 만료 에러(EGW00123 등) 감지 시: 캐시 무효화 및 1회 강제 재발급 후 즉시 재시도
                     if result.get("msg_cd") in ("EGW00123", "EGW00121", "EGW00122"):
@@ -230,6 +236,7 @@ class AsyncKISClient:
                                     "_http_status": retry_status,
                                 }
                             if isinstance(result, dict):
+                                result["_http_status"] = retry_status
                                 result["_resp_headers"] = dict(retry_resp.headers)
 
             msg_cd = result.get("msg_cd") if isinstance(result, dict) else None

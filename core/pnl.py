@@ -126,8 +126,10 @@ def build_trades(
                 if hint_krw:
                     basis_hint_krw = float(hint_krw)
                     basis_hint_local = float(hint_krw) / trade_fx
-                elif exit_check.get("avg_price") or pos_ctx.get("avg_price"):
-                    hint_local = float(exit_check.get("avg_price") or pos_ctx.get("avg_price"))
+                elif exit_check.get("eval_avg_price") or exit_check.get("avg_price") or pos_ctx.get("avg_price"):
+                    hint_local = float(
+                        exit_check.get("eval_avg_price") or exit_check.get("avg_price") or pos_ctx.get("avg_price")
+                    )
                     basis_hint_local = hint_local
                     basis_hint_krw = hint_local * trade_fx
             else:
@@ -236,6 +238,7 @@ def realized_events(
             s["avg_krw"] = (s["qty"] * s["avg_krw"] + q * p * fx) / new_qty
             s["qty"] = new_qty
             continue
+        basis_unknown = False
         estimated = t["estimated"]
         if t.get("basis_hint_krw") is not None and t["basis_hint_krw"] > EPS:
             cost_local, cost_krw = t["basis_hint_local"], t["basis_hint_krw"]
@@ -244,13 +247,14 @@ def realized_events(
             if s["qty"] + EPS < q:
                 estimated = True
         else:
+            basis_unknown = True
             cost_local, cost_krw = p, p * fx  # 원가를 알 수 없음 -> 손익 0으로 두고 추정 표시
             estimated = True
         events.append({
             "ts": t["ts"], "date": t["date"], "symbol": t["symbol"], "market": t["market"],
             "qty": q, "price": p, "cost_local": cost_local,
             "pnl_local": (p - cost_local) * q, "pnl_krw": (p * fx - cost_krw) * q,
-            "estimated": estimated, "reason": t.get("reason"), "intent_id": t["intent_id"], "seq": t.get("seq"),
+            "basis_unknown": basis_unknown, "estimated": estimated, "reason": t.get("reason"), "intent_id": t["intent_id"], "seq": t.get("seq"),
         })
         s["qty"] = max(0.0, s["qty"] - q)
     return events, state
@@ -411,11 +415,11 @@ def filter_equity_outliers(points: List[Tuple[float, float]]) -> Tuple[List[Tupl
     return kept, len(points) - len(kept)
 
 
-def equity_by_day(equity_points: List[Tuple[float, float]]) -> List[Dict[str, Any]]:
-    """계좌 총자산(KRW)을 KST 일자별 마지막 값으로. 입출금은 추적되지 않으므로 참고용."""
+def equity_by_day(equity_points: List[Tuple[float, float]], market: str = "domestic") -> List[Dict[str, Any]]:
+    """계좌 총자산을 거래소 현지 일자별 마지막 값으로 집계한다 (국내=KST, 해외=ET). 입출금은 추적되지 않으므로 참고용."""
     last: Dict[str, float] = {}
     for ts, value in equity_points:
-        last[kst_date(ts)] = value
+        last[local_date(market, ts)] = value
     return [{"date": d, "equity_krw": v} for d, v in sorted(last.items())]
 
 
@@ -484,3 +488,132 @@ def summarize_symbols(
 
 def max_drawdown(daily: List[Dict[str, Any]]) -> float:
     return min((d["drawdown"] for d in daily), default=0.0)
+
+
+# --- P1-5: GIPS 시간가중수익률(TWR) 및 손익 기여 분해 항등식 ---
+
+_EXTERNAL_FLOW_TYPES = frozenset({"DEPOSIT", "WITHDRAWAL"})
+
+
+def compute_gips_twr(
+    daily_navs: List[Dict[str, Any]],
+    cash_flows: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """GIPS 기준 외부 현금흐름 경계 구간 수익률 연쇄 계산(True Time-Weighted Return).
+
+    각 일자 t의 구간 수익률은 r_t = (NAV_t - CF_ext_t) / NAV_{t-1} - 1 이다.
+    (CF_ext_t는 입금 양수, 출금 음수; 배당·이자·수수료는 내부 성과 요소이므로 외부 현금흐름에 넣지 않는다.)
+    """
+    ordered = sorted(
+        daily_navs,
+        key=lambda r: str(r.get("trading_day") or r.get("date") or ""),
+    )
+    if not ordered:
+        return {
+            "twr": None,
+            "max_drawdown": None,
+            "net_external_cash_flow": 0.0,
+            "start_nav": None,
+            "end_nav": None,
+            "all_reconciled": False,
+            "sub_periods": [],
+        }
+
+    ext_cf_by_day: Dict[str, float] = defaultdict(float)
+    for cf in cash_flows:
+        ftype = str(cf.get("flow_type") or "").upper()
+        if ftype not in _EXTERNAL_FLOW_TYPES:
+            continue
+        day = str(cf.get("flow_date") or "").replace("-", "")[:8]
+        amt = float(cf.get("amount") or 0.0)
+        # WITHDRAWAL이 양수로 저장된 경우를 방어해 음수로 정규화
+        if ftype == "WITHDRAWAL" and amt > 0:
+            amt = -amt
+        ext_cf_by_day[day] += amt
+
+    wealth = 1.0
+    peak = 1.0
+    mdd = 0.0
+    prev_nav: Optional[float] = None
+    sub_periods: List[Dict[str, Any]] = []
+    total_ext_cf = 0.0
+    all_reconciled = True
+
+    for idx, row in enumerate(ordered):
+        raw_day = str(row.get("trading_day") or row.get("date") or "")
+        day_key = raw_day.replace("-", "")[:8]
+        nav = float(row.get("nav") or 0.0)
+        reconciled = bool(row.get("reconciled_with_broker", False))
+        all_reconciled = all_reconciled and reconciled
+
+        ext_cf = ext_cf_by_day.get(day_key, 0.0) if idx > 0 else 0.0
+        total_ext_cf += ext_cf
+        sub_ret: Optional[float] = None
+        if prev_nav is not None and prev_nav > EPS:
+            sub_ret = (nav - ext_cf) / prev_nav - 1.0
+            wealth *= (1.0 + sub_ret)
+            if wealth > peak:
+                peak = wealth
+            dd = (wealth / peak) - 1.0 if peak > EPS else 0.0
+            if dd < mdd:
+                mdd = dd
+        sub_periods.append({
+            "trading_day": day_key,
+            "nav": nav,
+            "external_cash_flow": ext_cf,
+            "sub_return": sub_ret,
+            "wealth_index": wealth,
+            "drawdown": (wealth / peak) - 1.0 if peak > EPS else 0.0,
+            "reconciled": reconciled,
+        })
+        prev_nav = nav
+
+    return {
+        "twr": (wealth - 1.0) if len(ordered) >= 2 else 0.0,
+        "max_drawdown": mdd,
+        "net_external_cash_flow": total_ext_cf,
+        "start_nav": float(ordered[0].get("nav") or 0.0),
+        "end_nav": float(ordered[-1].get("nav") or 0.0),
+        "all_reconciled": all_reconciled,
+        "sub_periods": sub_periods,
+    }
+
+
+def decompose_pnl_attribution(
+    *,
+    start_nav: float,
+    end_nav: float,
+    external_cash_flow: float,
+    agent_pnl: float,
+    manual_pnl: float,
+    cash_interest: float = 0.0,
+    dividend_pnl: float = 0.0,
+    fx_pnl: float = 0.0,
+    fees_and_taxes: float = 0.0,
+    tolerance: float = 1.0,
+) -> Dict[str, Any]:
+    """계좌 총손익 = 자동 + 수동 + 현금/이자 + 배당 + 환율 − 비용 항등식을 검증한다."""
+    total_account_pnl = float(end_nav) - float(start_nav) - float(external_cash_flow)
+    explained_pnl = (
+        float(agent_pnl)
+        + float(manual_pnl)
+        + float(cash_interest)
+        + float(dividend_pnl)
+        + float(fx_pnl)
+        - float(fees_and_taxes)
+    )
+    residual = total_account_pnl - explained_pnl
+    return {
+        "total_account_pnl": total_account_pnl,
+        "explained_pnl": explained_pnl,
+        "residual": residual,
+        "reconciled": abs(residual) <= float(tolerance),
+        "components": {
+            "agent_pnl": float(agent_pnl),
+            "manual_pnl": float(manual_pnl),
+            "cash_interest": float(cash_interest),
+            "dividend_pnl": float(dividend_pnl),
+            "fx_pnl": float(fx_pnl),
+            "fees_and_taxes": float(fees_and_taxes),
+        },
+    }

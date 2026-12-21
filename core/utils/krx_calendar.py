@@ -7,7 +7,7 @@
 3. 근로자의 날 (5월 1일)
 4. 연말 최종 매매일 다음 날 (통상 12월 31일, 31일이 주말이면 직전 평일)
 """
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Optional, Set
 from zoneinfo import ZoneInfo
 
@@ -69,6 +69,17 @@ def is_krx_trading_day(d: Optional[date] = None) -> bool:
         return False
 
     return True
+
+
+def last_krx_trading_day(d: Optional[date] = None) -> date:
+    """주어진 날짜(기본값: 오늘 KST)가 휴장일이면 직전 KRX 거래일을 반환한다.
+    거래일이면 그대로 반환한다."""
+    cur = d if d is not None else datetime.now(tz=KST).date()
+    for _ in range(15):
+        if is_krx_trading_day(cur):
+            return cur
+        cur -= timedelta(days=1)
+    return cur
 
 
 def is_krx_market_open_now(dt: Optional[datetime] = None) -> bool:

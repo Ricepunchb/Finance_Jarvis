@@ -16,18 +16,22 @@ from __future__ import annotations
 
 import logging
 import time
+from datetime import datetime
 from typing import Any, Dict, List, Optional
+from zoneinfo import ZoneInfo
 
 import aiosqlite
 
 from core import db, kis_domestic, meritz_overseas
 from core.config import settings
+from core.order_safety import TradingHalted, guarded_send
 from core.execution import parse_kis_asking_price
 from core.kis_common import KisApiError
 from core.meritz_client import MeritzApiError
 from core.utils.tick_size import adjust_to_tick_size, is_krx_etf
 
 logger = logging.getLogger(__name__)
+KST = ZoneInfo("Asia/Seoul")
 
 
 def _normalize_odno(odno: Optional[str]) -> str:
@@ -41,6 +45,39 @@ def _compute_price_drift_pct(side: str, order_price: float, current_price: float
     if side == "buy":
         return (current_price - order_price) / order_price
     return (order_price - current_price) / order_price
+
+
+async def _mark_unverified_open_order(
+    conn: aiosqlite.Connection,
+    intent: Dict[str, Any],
+    reason_code: str,
+    detail: str,
+) -> None:
+    """원주문 조회 누락 또는 거래소 경로 미확인 시 재전송을 막고 원장 대조를 기다린다."""
+    if not settings.ORDER_LEDGER_ENABLED:
+        return
+    await conn.execute(
+        "UPDATE order_intents SET status='UNKNOWN', updated_at=unixepoch() "
+        "WHERE intent_id=? AND status IN ('SUBMITTED','PARTIALLY_FILLED')",
+        (intent["intent_id"],),
+    )
+    await conn.execute(
+        "INSERT INTO ledger_holds(market,symbol,reason,detail,since) VALUES(?,?,?,?,unixepoch()) "
+        "ON CONFLICT(market,symbol,reason) DO UPDATE SET detail=excluded.detail",
+        (intent.get("market") or "domestic", intent["symbol"], reason_code, detail),
+    )
+    await conn.commit()
+
+
+def _resolve_domestic_route(broker_row: Dict[str, Any], intent: Dict[str, Any]) -> Optional[str]:
+    """원주문의 거래소 경로(KRX/NXT/SOR)를 검증한다.
+    브로커 응답에 거래소 필드가 존재하지만 유효하지 않으면 None을 반환(임의 KRX 폴백 차단).
+    """
+    present, excg = kis_domestic.extract_order_exchange(broker_row)
+    if present:
+        return excg
+    intent_excg = kis_domestic.normalize_exchange_code(intent.get("exchange_code"), allow_all=False)
+    return intent_excg or "KRX"
 
 
 async def _manage_domestic_open_orders(
@@ -58,7 +95,7 @@ async def _manage_domestic_open_orders(
         return summary
 
     try:
-        cancelable_rows = await kis_domestic.get_cancelable_orders(client)
+        cancelable_rows = await kis_domestic.get_cancelable_orders(client, strict=True)
     except Exception as e:
         logger.warning(f"[OrderManager] KIS 정정취소가능주문 조회 실패 - 이번 사이클 스킵: {e}")
         return summary
@@ -72,31 +109,56 @@ async def _manage_domestic_open_orders(
     for intent in open_intents:
         summary["checked"] += 1
         odno_norm = _normalize_odno(intent.get("kis_order_no"))
+        age_sec = now_ts - float(intent.get("created_at") or now_ts)
         if not odno_norm or odno_norm not in by_odno:
+            if age_sec >= stale_cancel_sec:
+                await _mark_unverified_open_order(
+                    conn,
+                    intent,
+                    "UNVERIFIED_OPEN_ORDER",
+                    f"odno={intent.get('kis_order_no') or 'missing'} absent from cancelable list after {age_sec:.0f}s",
+                )
             summary["skipped"] += 1
             continue
 
         broker_row = by_odno[odno_norm]
         psbl_qty = float(broker_row.get("psbl_qty") or 0)
         orgno = str(broker_row.get("ord_gno_brno") or broker_row.get("krx_fwdg_ord_orgno") or "").strip()
-        if psbl_qty <= 0 or not orgno:
+        if (psbl_qty <= 0 or not orgno or psbl_qty > intent["qty"]
+                or broker_row.get("pdno") not in ("", None, intent["symbol"])):
+            summary["skipped"] += 1
+            continue
+
+        excg_route = _resolve_domestic_route(broker_row, intent)
+        if not excg_route:
+            await _mark_unverified_open_order(
+                conn,
+                intent,
+                "UNVERIFIED_ROUTE",
+                f"odno={intent.get('kis_order_no')} unverified exchange route in cancelable row",
+            )
+            logger.warning(
+                f"[OrderManager] '{intent['symbol']}' 원주문 거래소 경로 미확인 — 정정/취소 보류 (odno={intent.get('kis_order_no')})"
+            )
             summary["skipped"] += 1
             continue
 
         symbol = intent["symbol"]
         side = intent["side"]
         order_price = float(intent.get("price") or 0)
-        age_sec = now_ts - float(intent.get("created_at") or now_ts)
         revise_count = int(intent.get("revise_count") or 0)
 
         # 1. 장기 미체결 만료 취소 (다음 사이클에 최신 조건으로 재평가)
         if age_sec >= stale_cancel_sec:
             try:
-                await kis_domestic.cancel_order(client, symbol, orgno, intent["kis_order_no"])
-                await db.update_order_intent(conn, intent["intent_id"], status="CANCELLED")
+                ack = await kis_domestic.cancel_order(
+                    client, symbol, orgno, intent["kis_order_no"], excg_id_dvsn_cd=excg_route
+                )
+                await _cancel_ack(conn, intent["intent_id"], ack)
                 summary["cancelled"] += 1
                 logger.info(
-                    f"[OrderManager] '{symbol}' 장기 미체결({age_sec:.0f}s) 만료 취소 완료 (odno={intent['kis_order_no']})"
+                    f"[OrderManager] '{symbol}' 장기 미체결({age_sec:.0f}s) 만료 취소 요청 접수 "
+                    f"(odno={intent['kis_order_no']}, excg={excg_route})"
                 )
             except KisApiError as e:
                 # 이미 체결되었을 가능성이 있으므로 킬스위치 카운트 없이 로그만 기록
@@ -137,11 +199,13 @@ async def _manage_domestic_open_orders(
         # 추격 허용폭 초과 시 무리하게 따라가지 않고 깔끔하게 취소
         if drift_pct > max_chase_pct:
             try:
-                await kis_domestic.cancel_order(client, symbol, orgno, intent["kis_order_no"])
-                await db.update_order_intent(conn, intent["intent_id"], status="CANCELLED")
+                ack = await kis_domestic.cancel_order(
+                    client, symbol, orgno, intent["kis_order_no"], excg_id_dvsn_cd=excg_route
+                )
+                await _cancel_ack(conn, intent["intent_id"], ack)
                 summary["cancelled"] += 1
                 logger.info(
-                    f"[OrderManager] '{symbol}' 추격 한도 초과({drift_pct:+.2%} > {max_chase_pct:+.2%}) 미체결 취소"
+                    f"[OrderManager] '{symbol}' 추격 한도 초과({drift_pct:+.2%} > {max_chase_pct:+.2%}) 미체결 취소 (excg={excg_route})"
                 )
             except KisApiError as e:
                 logger.info(f"[OrderManager] '{symbol}' 추격초과 취소 거절(체결 완료 가능성): {e.msg1}")
@@ -149,7 +213,9 @@ async def _manage_domestic_open_orders(
             continue
 
         # 0 < drift <= max_chase_pct 이고 아직 정정 이력 없음 -> 거래소 원자적 정정 1회 실행
-        if drift_pct > 0 and revise_count < 1:
+        # 단, PARTIALLY_FILLED 주문은 정정 시 신규 ODNO가 발급되어 기존 fills 누적 차감 회계와 충돌하므로 정정 제외
+        if (drift_pct > 0 and revise_count < 1 and psbl_qty == intent["qty"]
+                and intent.get("status") != "PARTIALLY_FILLED"):
             clean_new_price = int(
                 adjust_to_tick_size(
                     target_price,
@@ -161,8 +227,10 @@ async def _manage_domestic_open_orders(
             )
             if clean_new_price > 0 and clean_new_price != int(order_price):
                 try:
-                    rev_res = await kis_domestic.revise_order(
-                        client, symbol, orgno, intent["kis_order_no"], clean_new_price
+                    rev_res = await guarded_send(conn, None, kis_domestic.revise_order,
+                        client, symbol, orgno, intent["kis_order_no"], clean_new_price,
+                        excg_id_dvsn_cd=excg_route,
+                        revision_id=intent["intent_id"], original_no=intent["kis_order_no"],
                     )
                     new_odno = rev_res.get("ODNO") or rev_res.get("odno")
                     await db.record_order_revision(
@@ -170,8 +238,10 @@ async def _manage_domestic_open_orders(
                     )
                     summary["revised"] += 1
                     logger.info(
-                        f"[OrderManager] '{symbol}' 원자적 정정 완료: {order_price:,.0f} -> {clean_new_price:,.0f}원"
+                        f"[OrderManager] '{symbol}' 원자적 정정 완료({excg_route}): {order_price:,.0f} -> {clean_new_price:,.0f}원"
                     )
+                except TradingHalted:
+                    summary["skipped"] += 1
                 except KisApiError as e:
                     logger.info(f"[OrderManager] '{symbol}' 원자적 정정 거절(체결 완료 가능성): {e.msg1}")
                     summary["skipped"] += 1
@@ -210,18 +280,30 @@ async def _manage_overseas_open_orders(
 
         symbol = intent["symbol"]
         exchange = (symbol_info.get(symbol) or {}).get("exchange") or "NASD"
-        qty = int(float(intent.get("qty") or 0))
-        if qty <= 0:
-            summary["skipped"] += 1
-            continue
-
+        from core.ledger.model import key, trading_day
+        day = trading_day(intent["created_at"], "overseas")
         try:
-            await meritz_overseas.cancel_order(
-                client, exchange, symbol, odno, qty, shadow=False
+            records = await meritz_overseas.get_ccnl(client, start_date=day, end_date=day, strict=True)
+            matches = [r for r in records if key(r.get("odno")) == key(odno) and r.get("pdno") == symbol
+                       and str(r.get("ord_dt") or "").replace("-", "") == day]
+            if len(matches) != 1 or any(key(r.get("orgl_oder_no")) == key(odno) for r in records):
+                summary["skipped"] += 1
+                continue
+            from core.ledger.model import shares
+            remaining_qty = shares(matches[0].get("nccs_qty"))
+            if not 0 < remaining_qty <= intent["qty"]:
+                summary["skipped"] += 1
+                continue
+            oder_date = day
+            ack = await meritz_overseas.cancel_order(
+                client, exchange, symbol, odno, remaining_qty, oder_date=oder_date, shadow=False
             )
-            await db.update_order_intent(conn, intent["intent_id"], status="CANCELLED")
+            await _cancel_ack(conn, intent["intent_id"], ack)
             summary["cancelled"] += 1
-            logger.info(f"[OrderManager] 해외 '{symbol}' 장기 미체결({age_sec:.0f}s) 만료 취소 완료 (odno={odno})")
+            logger.info(
+                f"[OrderManager] 해외 '{symbol}' 장기 미체결({age_sec:.0f}s) 만료 취소 요청 접수 "
+                f"(odno={odno}, qty={remaining_qty}, oder_date={oder_date})"
+            )
         except (MeritzApiError, ValueError) as e:
             logger.info(f"[OrderManager] 해외 '{symbol}' 만료 취소 거절(체결/취소 완료 가능성): {e}")
             summary["skipped"] += 1
@@ -247,7 +329,9 @@ async def manage_open_orders(
 
     cur = await conn.execute(
         "SELECT * FROM order_intents WHERE status IN ('SUBMITTED', 'PARTIALLY_FILLED') "
-        "AND order_type = 'limit' AND kis_order_no IS NOT NULL"
+        "AND order_type = 'limit' AND kis_order_no IS NOT NULL "
+        "AND NOT EXISTS (SELECT 1 FROM ledger_holds h WHERE h.market=order_intents.market "
+        "AND h.symbol=order_intents.symbol AND ?)", (settings.ORDER_LEDGER_ENABLED,)
     )
     rows = [dict(r) for r in await cur.fetchall()]
     if not rows:
@@ -269,3 +353,22 @@ async def manage_open_orders(
         stale_cancel_sec=eff_stale_cancel,
         max_chase_pct=eff_max_chase,
     )
+
+
+async def _cancel_ack(conn, intent_id, ack=None):
+    """A cancellation acknowledgement can race with the final fill."""
+    if settings.ORDER_LEDGER_ENABLED and isinstance(ack, dict):
+        number = ack.get("ODNO") or ack.get("odno")
+        if number:
+            await conn.execute(
+                "INSERT INTO order_events(intent_id,kind,order_no,parent_no,qty,price,created_at) "
+                "SELECT intent_id,'CANCEL_ACK',?,kis_order_no,qty,price,unixepoch() "
+                "FROM order_intents WHERE intent_id=?", (str(number), intent_id),
+            )
+    if not settings.ORDER_LEDGER_ENABLED:
+        return await db.update_order_intent(conn, intent_id, status="CANCELLED")
+    await conn.execute(
+        "UPDATE order_intents SET status='UNKNOWN', updated_at=unixepoch() "
+        "WHERE intent_id=? AND status IN ('SUBMITTED','PARTIALLY_FILLED')", (intent_id,),
+    )
+    await conn.commit()

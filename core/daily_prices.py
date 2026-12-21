@@ -25,6 +25,7 @@ REFRESH_TTL_SEC = 600          # 같은 종목을 10분 안에 다시 KIS에 묻
 DOMESTIC_CHUNK_DAYS = 120      # KIS 일봉은 호출당 약 100행 -> 달력일 120일(약 85거래일)씩 끊어 조회
 OVERSEAS_MAX_PAGES = 6
 _last_fetch: Dict[str, float] = {}
+_last_fetch_since: Dict[str, str] = {}
 
 
 def _fmt(date_str: str) -> str:
@@ -125,13 +126,16 @@ async def ensure_daily_bars(
     for symbol, info in symbols.items():
         market = info.get("market") or "domestic"
         stored = await db.get_daily_bars(conn, symbol, market, since)
-        recently_fetched = time.time() - _last_fetch.get(symbol, 0.0) < REFRESH_TTL_SEC
-        if not force and stored and recently_fetched:
-            status[symbol] = "cached"
-            continue
         # 이력이 since부터 이어져 있으면 마지막 저장일 근처만 증분 조회한다 (과거 일자는 불변)
         covers_since = bool(stored) and stored[0]["date"] <= (
             datetime.strptime(since, "%Y-%m-%d") + timedelta(days=7)).strftime("%Y-%m-%d")
+        recently_fetched = time.time() - _last_fetch.get(symbol, 0.0) < REFRESH_TTL_SEC
+        last_since = _last_fetch_since.get(symbol)
+        if not force and stored and recently_fetched and (
+            covers_since or (last_since is not None and last_since <= since)
+        ):
+            status[symbol] = "cached"
+            continue
         fetch_since = since
         if covers_since and not force:
             fetch_since = (datetime.strptime(stored[-1]["date"], "%Y-%m-%d") - timedelta(days=5)).strftime("%Y-%m-%d")
@@ -168,6 +172,8 @@ async def ensure_daily_bars(
         if bars:
             await db.save_daily_bars(conn, symbol, market, bars)
         _last_fetch[symbol] = time.time()
+        prev_since = _last_fetch_since.get(symbol)
+        _last_fetch_since[symbol] = min(prev_since, since) if prev_since is not None else since
         status[symbol] = state if bars else ("stale" if stored else "failed")
     return status
 
