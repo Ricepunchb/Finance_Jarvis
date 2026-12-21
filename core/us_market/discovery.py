@@ -26,6 +26,9 @@ import pandas as pd
 from pydantic import BaseModel, Field
 
 from core import db
+from core.config import settings
+from core.us_market.discovery_news import discovery_alerts, news_points
+from core.us_market.dynamic_universe import US_DYNAMIC_TAG, read_dynamic_candidates
 from core.fundamentals.overseas_consensus import fetch_overseas_consensus, fetch_overseas_research
 from core.us_market.client import get_us_consensus_and_news, get_us_daily_bars, get_us_quote
 from core.us_market.signals import compute_technical_signal, extract_indicator_snapshot
@@ -37,6 +40,39 @@ US_SEED_PATH = Path("data/us_candidate_universe_seed.json")
 STATE_US_DISCOVERY_CACHE = "us_discovery_scored_cache_json"
 US_DISCOVERY_CACHE_TTL_SEC = 3600 * 4  # 4시간 캐시 유지
 DEFAULT_US_DISCOVERY_MIN_SCORE = 67.5  # 일일 종합점수 분포 기준 상위 12% 컷오프 (보수적 편입 기준)
+DYNAMIC_PICK_MIN_EVIDENCE = 2
+DYNAMIC_PICK_MIN_PRICE = 5.0
+
+
+def is_qualified_dynamic_pick(
+    item: Any,
+    min_score: float = DEFAULT_US_DISCOVERY_MIN_SCORE,
+) -> bool:
+    """동적 발굴(US_DYNAMIC) 종목이 추천·포트폴리오 진화 편입 자격을 충족하는지 검증한다."""
+    if isinstance(item, USCandidateScoreItem):
+        tag = item.universe_tag
+        score = item.total_score
+        price = item.current_price
+        impact = item.news_impact_type
+        evidence = item.discovery_evidence
+    else:
+        tag = item.get("universe_tag")
+        score = float(item.get("total_score") or 0.0)
+        price = float(item.get("current_price") or 0.0)
+        impact = str(item.get("news_impact_type") or "")
+        evidence = item.get("discovery_evidence") or []
+
+    if tag != US_DYNAMIC_TAG:
+        return True
+    threshold = max(DEFAULT_US_DISCOVERY_MIN_SCORE, float(min_score))
+    return (
+        np.isfinite(score)
+        and score >= threshold
+        and np.isfinite(price)
+        and price >= DYNAMIC_PICK_MIN_PRICE
+        and impact != "악재"
+        and len(evidence) >= DYNAMIC_PICK_MIN_EVIDENCE
+    )
 
 # S&P 500 대표 섹터 및 매크로 테마 ETF 정의
 US_SECTOR_ETFS: Dict[str, str] = {
@@ -96,6 +132,8 @@ class USCandidateScoreItem(BaseModel):
 
     # 뉴스 속보 & AI Surprise
     latest_news_title: str = ""
+    news_published_at: Optional[float] = None
+    news_source: str = ""
     news_surprise_score: int = 0
     news_impact_type: str = "중립"
 
@@ -112,6 +150,7 @@ class USCandidateScoreItem(BaseModel):
     current_target_weight: float = 0.0
     grade: str = "B"
     thesis: str = ""
+    discovery_evidence: List[Dict[str, Any]] = Field(default_factory=list)
     rank: int = 0
 
 
@@ -276,6 +315,8 @@ async def _evaluate_single_us_candidate(
         cur_price = float(quote.get("price") or cons.get("last_close") or 0.0)
         if cur_price <= 0 and not daily_df.empty and "close" in daily_df.columns:
             cur_price = float(daily_df["close"].iloc[-1])
+        if universe_tag == US_DYNAMIC_TAG and (not np.isfinite(cur_price) or cur_price <= 0):
+            return None
         change_1d = float(quote.get("change_pct") or 0.0)
         if change_1d == 0.0 and not daily_df.empty and "close" in daily_df.columns and len(daily_df) >= 2:
             c_last = float(daily_df["close"].iloc[-1])
@@ -369,10 +410,14 @@ async def _evaluate_single_us_candidate(
             else:
                 consensus_pts += 4.0          # 목표가 데이터 부재 시 기본 4점
 
-            # (b) 월가 투자의견 레이팅 (최대 10점) - 네이버/yfinance 스케일 정밀 분리
+            # (b) 월가 투자의견 레이팅 (최대 10점) - 출처 명시 기반 네이버/yfinance 스케일 분리
             if recomm_mean is not None:
                 rm = float(recomm_mean)
-                if rm <= 2.5:
+                recomm_src = str(cons.get("recomm_source") or "").lower()
+                if not recomm_src:
+                    recomm_src = "yfinance" if rm <= 2.5 else "naver"
+
+                if recomm_src == "yfinance":
                     # yfinance 스케일 (1.0 = Strong Buy ~ 5.0 = Strong Sell)
                     if rm <= 1.6:
                         consensus_pts += 10.0
@@ -383,11 +428,17 @@ async def _evaluate_single_us_candidate(
                     elif rm <= 2.4:
                         consensus_pts += 5.0
                         recomm_key = "moderate_buy"
-                    else:
+                    elif rm <= 3.4:
                         consensus_pts += 2.0
                         recomm_key = "hold"
+                    elif rm <= 4.1:
+                        consensus_pts += 0.5
+                        recomm_key = "sell"
+                    else:
+                        consensus_pts += 0.0
+                        recomm_key = "strong_sell"
                 else:
-                    # 네이버 스케일 (5.0점 만점 기준, 실측 3.5~4.4점 분포)
+                    # 네이버 스케일 (5.0 = Strong Buy ~ 1.0 = Strong Sell)
                     if rm >= 4.20:
                         consensus_pts += 10.0
                         recomm_key = "strong_buy"
@@ -397,9 +448,12 @@ async def _evaluate_single_us_candidate(
                     elif rm >= 3.60:
                         consensus_pts += 5.0
                         recomm_key = "moderate_buy"
-                    else:
+                    elif rm >= 2.80:
                         consensus_pts += 2.5
                         recomm_key = "hold"
+                    else:
+                        consensus_pts += 0.5
+                        recomm_key = "sell"
             else:
                 consensus_pts += 4.0
 
@@ -452,27 +506,11 @@ async def _evaluate_single_us_candidate(
         # 5. 뉴스 속보 & AI Surprise 점수 (15점 만점)
         # ------------------------------------------------------------------
         alert_info = recent_alerts_by_sym.get(sym)
-        news_title = ""
-        news_surp = 0
-        news_impact = "중립"
-        news_pts = 8.0  # 뉴스 부재 시 중립 기본 8점
-
-        if alert_info:
-            news_title = alert_info.get("title", "")
-            news_surp = int(alert_info.get("surprise_score") or 0)
-            news_impact = alert_info.get("impact_type", "중립")
-            if news_impact == "호재":
-                if news_surp >= 75:
-                    news_pts = 15.0
-                elif news_surp >= 60:
-                    news_pts = 12.5
-                else:
-                    news_pts = 10.5
-            elif news_impact == "악재":
-                if news_surp >= 75:
-                    news_pts = 2.0
-                else:
-                    news_pts = 5.0
+        alert = alert_info or {}
+        news_title = alert.get("title", "")
+        news_surp = int(alert.get("surprise_score") or 0)
+        news_impact = alert.get("impact_type") or "중립"
+        news_pts = news_points(alert)
 
         total_score = round(quant_pts + consensus_pts + sector_macro_pts + val_pts + news_pts, 1)
 
@@ -513,6 +551,7 @@ async def _evaluate_single_us_candidate(
             sector=sector,
             sector_etf=sector_etf,
             universe_tag=universe_tag,
+            discovery_evidence=item.get("discovery_evidence", []),
             exchange=exchange,
             current_price=round(cur_price, 2),
             change_1d_pct=round(change_1d, 2),
@@ -532,6 +571,8 @@ async def _evaluate_single_us_candidate(
             report_count=len(reports),
             latest_report_title=latest_rep_title,
             latest_news_title=news_title,
+            news_published_at=alert.get("published_at"),
+            news_source=alert.get("source", ""),
             news_surprise_score=news_surp,
             news_impact_type=news_impact,
             quant_tech_pts=quant_pts,
@@ -555,6 +596,9 @@ async def score_us_discovery_universe(
     force_refresh: bool = False,
 ) -> Dict[str, Any]:
     """미국장 후보 유니버스 전체를 5대 멀티팩터로 채점하여 랭킹 및 섹터 리더보드를 반환한다."""
+    now = time.time()
+    dynamic = await read_dynamic_candidates(now)
+    dynamic_expiries = {symbol: row["expires_at"] for symbol, row in dynamic.items()}
     # 1. 캐시 확인
     if not force_refresh:
         raw_cache = await db.get_state(conn, STATE_US_DISCOVERY_CACHE)
@@ -562,13 +606,25 @@ async def score_us_discovery_universe(
             try:
                 cached = json.loads(raw_cache)
                 scored_at = float(cached.get("scored_at") or 0.0)
-                if (time.time() - scored_at) < US_DISCOVERY_CACHE_TTL_SEC and cached.get("candidates"):
+                news = cached.get("news_feed") or {}
+                now = time.time()
+                ttl = US_DISCOVERY_CACHE_TTL_SEC if news.get("healthy") else 300
+                if (news.get("lookback_hours") == settings.NEWS_LOOKBACK_HOURS
+                        and cached.get("dynamic_expiries", {}) == dynamic_expiries
+                        and 0 <= now - scored_at < ttl and cached.get("candidates")
+                        and (not news.get("expires_at") or now < news["expires_at"])):
                     # 현재 활성 포트폴리오 비중 상태만 최신으로 동기화
                     active_weights = await db.get_active_target_weights(conn)
                     for c in cached["candidates"]:
                         sym = c["symbol"]
                         c["is_in_portfolio"] = sym in active_weights and active_weights[sym] > 0
                         c["current_target_weight"] = float(active_weights.get(sym, 0.0))
+                    cached["top_new_picks"] = [
+                        c for c in cached["candidates"] if not c["is_in_portfolio"]
+                        and c["total_score"] >= DEFAULT_US_DISCOVERY_MIN_SCORE
+                        and c["universe_tag"] != "US_CORE_ETF"
+                        and is_qualified_dynamic_pick(c)
+                    ][:5]
                     return cached
             except Exception:
                 pass
@@ -577,7 +633,7 @@ async def score_us_discovery_universe(
     sector_leaders = await analyze_us_sector_leadership()
     sector_map = {s.sector_etf: s for s in sector_leaders}
 
-    # 3. 후보 풀 로드 (시드 + 현재 활성 보유 종목 통합)
+    # 기본 후보와 계좌 종목을 우선하고, 포착 근거가 유효한 신규 종목을 더한다.
     seeds = load_us_seed_candidates()
     seed_map = {s["symbol"].upper(): s for s in seeds}
 
@@ -593,14 +649,10 @@ async def score_us_discovery_universe(
                 "universe_tag": "US_PORTFOLIO",
                 "exchange": "NASD",
             }
+    for symbol, item in dynamic.items():
+        seed_map.setdefault(symbol, item)
 
-    # 4. 최근 뉴스 서프라이즈 알림 조회 (종목별 최신 1건 매핑)
-    recent_alerts = await db.list_us_news_alerts(conn, limit=100)
-    recent_alerts_by_sym: Dict[str, Dict[str, Any]] = {}
-    for al in recent_alerts:
-        s = (al.get("symbol") or "").upper()
-        if s and s not in recent_alerts_by_sym:
-            recent_alerts_by_sym[s] = al
+    recent_alerts_by_sym, news_feed = await discovery_alerts(conn, time.time())
 
     # 5. 병렬 배치 스코어링 (yfinance 과부하 방지를 위해 6개씩 청크 실행)
     candidate_list = list(seed_map.values())
@@ -627,11 +679,15 @@ async def score_us_discovery_universe(
     # 신규 편입 추천 상위 후보 (현재 미보유 + 상위 12% 보수적 기준선 67.5점 이상 상위 5종목)
     top_new_picks = [
         it.model_dump() for it in scored_items
-        if not it.is_in_portfolio and it.total_score >= DEFAULT_US_DISCOVERY_MIN_SCORE and it.universe_tag != "US_CORE_ETF"
+        if not it.is_in_portfolio and it.total_score >= DEFAULT_US_DISCOVERY_MIN_SCORE
+        and it.universe_tag != "US_CORE_ETF"
+        and is_qualified_dynamic_pick(it)
     ][:5]
 
     payload = {
         "scored_at": time.time(),
+        "news_feed": news_feed,
+        "dynamic_expiries": dynamic_expiries,
         "total_evaluated": len(scored_items),
         "sector_leaders": [s.model_dump() for s in sector_leaders],
         "candidates": [it.model_dump() for it in scored_items],
@@ -646,19 +702,10 @@ async def propose_us_discovery_portfolio_weights(
     conn,
     max_new_additions: int = 2,
     new_pick_weight_each: float = 0.08,
-    min_discovery_score: float = DEFAULT_US_DISCOVERY_MIN_SCORE,
+    min_discovery_score: float = 55.0,
 ) -> USPortfolioEvolutionProposal:
-    """현재의 '고정종목관리 + 리밸런싱' 포트폴리오를 초기값(Init)으로 삼아,
-    발굴 엔진이 찾아낸 고득점(>=74점) 글로벌 유망 종목을 포트폴리오 목표 비중에 편입(ADD)하는
-    스마트 자산배분 진화안을 생성한다.
-
-    [안전 원칙]
-    - 기존 코어 및 손실 보호 대상 보유 종목은 강제 퇴출(0% 청산)하지 않고 유지한다.
-    - 신규 유망 종목(최대 max_new_additions개, 각 8% 기본 비중)을 추가하되,
-      전체 비중 합계가 정확히 100%(1.0)가 되도록 기존 목표 비중을 비례 스케일링(희석)하여
-      신규 달러 입금분이나 이익실현 재원이 자연스럽게 신규 주도주로 흘러가도록 설계한다.
-    """
-    from core.config import settings
+    """S 전원과 남은 자리의 A·B를 점수순으로 신규 편입한다."""
+    from core.us_market.evolution import select_additions
     from core.us_market.rebalance import DEFAULT_US_TARGET_WEIGHTS
     from core.us_market.strategy import (
         CASH_PARKING_ETFS,
@@ -680,21 +727,12 @@ async def propose_us_discovery_portfolio_weights(
     candidates = disc_data.get("candidates", [])
     cand_map = {c["symbol"]: c for c in candidates}
 
-    # 미보유 종목 중 고득점 상위 후보 추출 (코어 ETF 제외, 개별 성장/주도주 우선)
-    eligible_new = [
+    proposal_candidates = [
         c for c in candidates
-        if c["symbol"] not in init_weights
-        and float(c.get("total_score") or 0) >= min_discovery_score
-        and c.get("universe_tag") != "US_CORE_ETF"
-    ][:max_new_additions]
-
-    if not eligible_new:
-        # 만약 기준 점수 이상이 없으면 미보유 최상위 1종목이라도 후보로 제시
-        fallback_new = [
-            c for c in candidates
-            if c["symbol"] not in init_weights and c.get("universe_tag") != "US_CORE_ETF"
-        ][:1]
-        eligible_new = fallback_new
+        if c.get("universe_tag") != US_DYNAMIC_TAG
+        or is_qualified_dynamic_pick(c, min_score=max(DEFAULT_US_DISCOVERY_MIN_SCORE, min_discovery_score))
+    ]
+    eligible_new = select_additions(proposal_candidates, init_weights, max_new_additions, min_discovery_score)
 
     use_3sleeve = bool(getattr(settings, "US_THREE_SLEEVE_ENABLED", False))
     ts_cfg = get_active_us_three_sleeve_config() if use_3sleeve else None
@@ -752,7 +790,7 @@ async def propose_us_discovery_portfolio_weights(
             for s in new_inc_syms:
                 proposed[s] = per_new_inc
     else:
-        total_new_weight = round(len(eligible_new) * new_pick_weight_each, 4)
+        total_new_weight = min(0.5, len(eligible_new) * new_pick_weight_each)
         scale_factor = max(0.5, 1.0 - total_new_weight)
 
         for sym, w in init_weights.items():
@@ -760,7 +798,7 @@ async def propose_us_discovery_portfolio_weights(
 
         for c in eligible_new:
             s = c["symbol"]
-            proposed[s] = round(new_pick_weight_each, 4)
+            proposed[s] = round(total_new_weight / len(eligible_new), 4)
 
     # 합계 1.0 정밀 보정
     total_w = sum(proposed.values())
@@ -804,7 +842,7 @@ async def propose_us_discovery_portfolio_weights(
             f"신규 편입(ADD) 제안합니다{sleeve_note}."
         )
     else:
-        summary_reason = "현재 보유 포트폴리오가 최상위 점수를 유지 중이므로 기존 비중을 유지합니다."
+        summary_reason = "신규 편입 대상이 없어 기존 비중을 유지합니다."
 
     return USPortfolioEvolutionProposal(
         base_portfolio_count=len(init_weights),

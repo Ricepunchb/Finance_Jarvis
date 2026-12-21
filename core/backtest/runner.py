@@ -50,7 +50,11 @@ class BacktestRunner:
         from core.utils.symbol_mapper import is_overseas_symbol
 
         data_by_symbol: Dict[str, pd.DataFrame] = {}
-        for sym in config.symbols:
+        total_return = config.strategy_mode.strip().lower() == "us_3sleeve"
+        for sym in dict.fromkeys(config.symbols):
+            if total_return:
+                data_by_symbol[sym] = await self.data_manager.total_return_bars(sym, config.start_date, config.end_date)
+                continue
             is_ovs = is_overseas_symbol(sym)
             market = "overseas" if is_ovs else "domestic"
             exchange = "AMEX" if sym.upper() == "SPY" else ("NASD" if is_ovs else None)
@@ -64,14 +68,17 @@ class BacktestRunner:
         bench_is_ovs = is_overseas_symbol(bench_sym)
         bench_market = "overseas" if bench_is_ovs else config.benchmark_market
         bench_exchange = config.benchmark_exchange or ("AMEX" if bench_sym.upper() == "SPY" else ("NASD" if bench_is_ovs else None))
-        bench_df = await self.data_manager.get_ohlcv(
-            bench_sym,
-            config.start_date,
-            config.end_date,
-            market=bench_market,
-            exchange=bench_exchange,
-            include_padding=False,
-        )
+        if total_return and bench_is_ovs:
+            bench_df = data_by_symbol.get(bench_sym)
+            if bench_df is None:
+                bench_df = await self.data_manager.total_return_bars(bench_sym, config.start_date, config.end_date)
+            bench_df = bench_df.loc[bench_df.date >= config.start_date].copy()
+            bench_df["close"] = bench_df["adj_close"]
+        else:
+            bench_df = await self.data_manager.get_ohlcv(
+                bench_sym, config.start_date, config.end_date, market=bench_market,
+                exchange=bench_exchange, include_padding=False,
+            )
 
         # 2. 백테스트 시뮬레이션 실행
         engine = BacktestEngine(

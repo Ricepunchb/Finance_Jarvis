@@ -39,13 +39,14 @@ def calculate_backtest_metrics(
     n_days = len(df_strat)
     years = max(n_days / TRADING_DAYS_PER_YEAR, 0.01)
 
-    cagr_pct = float(((df_strat["equity"].iloc[-1] / df_strat["equity"].iloc[0]) ** (1.0 / years) - 1.0) * 100.0) if df_strat["equity"].iloc[0] > 0 else 0.0
+    cagr_pct = float(((df_strat["equity"].iloc[-1] / result.initial_cash) ** (1.0 / years) - 1.0) * 100.0) if result.initial_cash > 0 else 0.0
 
-    running_max = df_strat["equity"].cummax()
+    running_max = df_strat["equity"].cummax().clip(lower=result.initial_cash)
     drawdown = (df_strat["equity"] - running_max) / running_max
     mdd_pct = float(drawdown.min() * 100.0)
 
-    strat_rets = df_strat["daily_return"].iloc[1:]  # 첫날 수익률(0) 제외
+    strat_rets = df_strat["daily_return"].copy()
+    strat_rets.iloc[0] = equities[0] / result.initial_cash - 1 if result.initial_cash else 0
     daily_rf = risk_free_rate_annual / TRADING_DAYS_PER_YEAR
     ann_factor = math.sqrt(TRADING_DAYS_PER_YEAR)
 
@@ -54,8 +55,7 @@ def calculate_backtest_metrics(
     excess_ret = strat_rets - daily_rf
     sharpe = float((excess_ret.mean() / strat_rets.std()) * ann_factor) if strat_rets.std() > 0 else 0.0
 
-    downside = strat_rets[strat_rets < 0]
-    downside_std = downside.std() if len(downside) > 1 else 0.0
+    downside_std = float((excess_ret.clip(upper=0.0).pow(2).mean()) ** 0.5) if len(excess_ret) else 0.0
     sortino = float((excess_ret.mean() / downside_std) * ann_factor) if downside_std > 0 else 0.0
 
     # 3. 벤치마크(S&P 500 ETF) 비교 지표 계산

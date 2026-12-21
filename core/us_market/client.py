@@ -28,20 +28,27 @@ def get_us_market_status(now_dt: Optional[datetime] = None) -> Dict[str, Any]:
     now_ny = now_dt.astimezone(NY_TZ) if now_dt else datetime.now(tz=NY_TZ)
     now_kst = now_ny.astimezone(KST_TZ)
 
+    from core.utils.us_calendar import is_us_trading_day, regular_close
+
     is_weekend = now_ny.weekday() >= 5  # 5: 토, 6: 일
+    is_holiday = (not is_weekend) and (not is_us_trading_day(now_ny.date()))
     is_dst = now_ny.dst() != timedelta(0)  # 서머타임 여부 (True: EDT, False: EST)
 
     t = now_ny.time()
     t_pre_start = dtime(4, 0)
     t_reg_start = dtime(9, 30)
-    t_reg_end = dtime(16, 0)
+    t_reg_end = regular_close(now_ny.date())
     t_post_end = dtime(20, 0)
 
     if is_weekend:
         status = "CLOSED"
         status_label = "주말 휴장"
         is_regular_open = False
-    elif t_reg_start <= t <= t_reg_end:
+    elif is_holiday:
+        status = "CLOSED"
+        status_label = "미국 증시 휴장일"
+        is_regular_open = False
+    elif t_reg_start <= t < t_reg_end:
         status = "REGULAR"
         status_label = "🟢 정규장 거래 중"
         is_regular_open = True
@@ -49,7 +56,7 @@ def get_us_market_status(now_dt: Optional[datetime] = None) -> Dict[str, Any]:
         status = "PRE_MARKET"
         status_label = "🟡 프리마켓"
         is_regular_open = False
-    elif t_reg_end < t <= t_post_end:
+    elif t_reg_end <= t <= t_post_end:
         status = "AFTER_HOURS"
         status_label = "🟠 애프터마켓"
         is_regular_open = False
@@ -66,6 +73,7 @@ def get_us_market_status(now_dt: Optional[datetime] = None) -> Dict[str, Any]:
         "status_label": status_label,
         "is_regular_open": is_regular_open,
         "is_weekend": is_weekend,
+        "is_holiday": is_holiday,
         "is_dst": is_dst,
         "ny_time_str": now_ny.strftime("%Y-%m-%d %H:%M:%S EDT" if is_dst else "%Y-%m-%d %H:%M:%S EST"),
         "kst_time_str": now_kst.strftime("%Y-%m-%d %H:%M:%S KST"),
@@ -273,6 +281,11 @@ def _fetch_daily_bars_sync(symbol: str, period: str = "3mo") -> pd.DataFrame:
             "Volume": "volume",
             "Dividends": "dividends",
         })
+        if period == "max" and (
+            not {"adj_close", "dividends"} <= set(df.columns)
+            or df[["adj_close", "dividends"]].isna().any().any()
+        ):
+            raise ValueError("수정종가·배당 누락")
         if "adj_close" not in df.columns:
             df["adj_close"] = df["close"]
         if "dividends" not in df.columns:

@@ -208,7 +208,7 @@ async def get_us_core_anchor_weights(conn) -> Dict[str, float]:
     return {}
 
 
-async def save_us_core_anchor_weights(conn, weights: Dict[str, float]) -> Dict[str, float]:
+async def save_us_core_anchor_weights(conn, weights: Dict[str, float], *, commit: bool = True) -> Dict[str, float]:
     """전달된 목표 비중 중 코어 종목의 상대 비중을 정규화해 코어 앵커로 영속 저장한다."""
     from core.us_market.strategy import CASH_PARKING_ETFS, is_income_covered_call_etf
 
@@ -223,7 +223,7 @@ async def save_us_core_anchor_weights(conn, weights: Dict[str, float]) -> Dict[s
         return {}
     tot = sum(core_only.values())
     normed = {k: round(v / tot, 4) for k, v in core_only.items()}
-    await db.set_state(conn, STATE_US_CORE_ANCHOR, json.dumps(normed, ensure_ascii=False))
+    await db.set_state(conn, STATE_US_CORE_ANCHOR, json.dumps(normed, ensure_ascii=False), commit=commit)
     return normed
 
 
@@ -464,6 +464,7 @@ async def analyze_us_portfolio_drift(
     client: Optional[Any] = None,
     band_pct: float = DEFAULT_REBALANCE_BAND_PCT,
     target_weights: Optional[Dict[str, float]] = None,
+    persist_cash_baseline: bool = False,
 ) -> Dict[str, Any]:
     """미국 계좌의 현재 포지션, 가용 달러, 실시간 시세를 분석하여 비중 드리프트를 진단한다."""
     if getattr(settings, "DOMESTIC_ONLY", False) or getattr(settings, "BROKER", "kis").lower() != "meritz":
@@ -498,6 +499,7 @@ async def analyze_us_portfolio_drift(
     holdings_dict: Dict[str, Dict[str, Any]] = {}
     available_usd = 0.0
     live_cash_fetched = False
+    holdings_fetched = False
 
     from core.meritz_overseas import get_buyable_cash, get_present_balance_krw
     is_meritz = getattr(settings, "BROKER", "kis").lower() == "meritz"
@@ -510,13 +512,13 @@ async def analyze_us_portfolio_drift(
             for key in ("available_usd", "avail_usd", "cash_usd"):
                 val = float(totals.get(key) or 0.0)
                 if val > 0:
-                    available_usd = val
-                    live_cash_fetched = True
+                    available_usd = val  # 조회 화면 참고값
                     break
-            for h in bal.get("holdings", []):
+            for h in bal["holdings"]:
                 sym = str(h.get("symbol") or h.get("ovrs_pdno") or h.get("pdno") or "").upper().strip()
                 if sym:
                     holdings_dict[sym] = h
+            holdings_fetched = True
         except Exception as e:
             logger.warning(f"메리츠 잔고 실시간 조회 실패 - DB 캐시 사용: {e}")
 
@@ -524,14 +526,14 @@ async def analyze_us_portfolio_drift(
         try:
             probe = await get_buyable_cash(client, "NASD", "SGOV", 100.0)
             ord_psbl = float(probe.get("ovrs_ord_psbl_amt") or 0.0)
-            if ord_psbl >= 0.0 and probe.get("ovrs_ord_psbl_amt") is not None:
+            if math.isfinite(ord_psbl) and ord_psbl >= 0 and probe.get("ovrs_ord_psbl_amt") not in (None, ""):
                 available_usd = ord_psbl
                 live_cash_fetched = True
         except Exception as e:
             logger.debug(f"메리츠 순수 USD 주문가능금액 정밀 조회 실패(잔고 폴백 유지): {e}")
 
     # 잔고 조회가 실패하거나 클라이언트가 없으면 DB positions 및 state 사용
-    if not holdings_dict:
+    if not holdings_fetched:
         db_positions = await db.get_positions(conn)
         for sym_key, p in db_positions.items():
             sym = str(sym_key).upper()
@@ -545,7 +547,7 @@ async def analyze_us_portfolio_drift(
                     "avg_entry_price": avg_p,
                 }
 
-    if available_usd <= 0:
+    if not live_cash_fetched and available_usd <= 0:
         saved_cash = await db.get_state(conn, "us_last_known_available_usd")
         if saved_cash:
             try:
@@ -575,14 +577,35 @@ async def analyze_us_portfolio_drift(
     quotes: Dict[str, float] = {}
     names: Dict[str, str] = {}
 
+    def _holding_avg_price(h_map: Dict[str, Any]) -> float:
+        return float(
+            h_map.get("avg_entry_price")
+            or h_map.get("avg_price")
+            or h_map.get("avg_unpr3")
+            or h_map.get("avrg_unpr")
+            or 0.0
+        )
+
+    missing_quotes = []
     for sym, q in zip(symbols, quotes_list):
-        if isinstance(q, dict) and q.get("price"):
-            quotes[sym] = float(q["price"])
-            if q.get("name"):
-                names[sym] = q["name"]
+        holding = holdings_dict.get(sym, {})
+        quote = q if isinstance(q, dict) else {}
+        if quote.get("name"):
+            names[sym] = quote["name"]
+        for raw in (quote.get("price"), holding.get("psnt_prc"), holding.get("now_pric2"),
+                    holding.get("ovrs_now_pric1"), holding.get("prpr")):
+            try:
+                price = float(raw)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(price) and price > 0:
+                quotes[sym] = price
+                break
         else:
-            # 기본값 fallback
-            quotes[sym] = float(holdings_dict.get(sym, {}).get("avg_entry_price") or 100.0)
+            # 평단은 참고 평가에만 사용한다. 현재가가 없는 보유·목표 종목은 주문을 막는다.
+            quotes[sym] = _holding_avg_price(holding)
+            if sym in held_symbols or targets.get(sym, 0) > 0:
+                missing_quotes.append(sym)
 
     # 3. 각 종목별 평가금액 및 총 자산(Total Equity USD) 계산
     pos_evals: Dict[str, float] = {}
@@ -599,13 +622,13 @@ async def analyze_us_portfolio_drift(
     total_stock_eval_usd = sum(pos_evals.values())
     total_equity_usd = total_stock_eval_usd + available_usd
     if total_equity_usd <= 0:
-        total_equity_usd = 1000.0  # 방어적 기본값
+        total_equity_usd = 0.0
 
-    # 4. 이전 가용 달러 대비 입금(Inflow) 감지 후 최신 가용 달러 DB 갱신
+    # 4. 이전 가용 달러 대비 입금(Inflow) 감지 (읽기 전용 조회에서는 기준값을 덮어쓰지 않음)
     last_known_cash_str = await db.get_state(conn, "us_last_known_available_usd")
     last_known_cash = float(last_known_cash_str) if last_known_cash_str else available_usd
     inflow_detected_usd = max(0.0, available_usd - last_known_cash)
-    if live_cash_fetched:
+    if holdings_fetched and live_cash_fetched and persist_cash_baseline:
         await db.set_state(conn, "us_last_known_available_usd", str(round(available_usd, 2)))
 
     # 5. 종목별 비중 및 드리프트 계산
@@ -671,7 +694,7 @@ async def analyze_us_portfolio_drift(
         excess_val = (cur_w - trim_target_w) * total_equity_usd
 
         h_info = holdings_dict.get(sym, {})
-        avg_entry = float(h_info.get("avg_entry_price") or h_info.get("avg_price") or 0.0)
+        avg_entry = _holding_avg_price(h_info)
         pnl = ((cur_price - avg_entry) / avg_entry * 100) if avg_entry > 0 and cur_price > 0 else 0.0
 
         if tgt_w == 0.0 and cur_qty > 0:
@@ -727,7 +750,14 @@ async def analyze_us_portfolio_drift(
         elif stat_label == "DEFICIT":
             deficit_list.append(status_obj)
 
+    from core.order_safety import live_block_reason
+    verified = holdings_fetched and live_cash_fetched and total_equity_usd > 0 and not missing_quotes
+    blocked = await live_block_reason(conn, "overseas") if not settings.SHADOW_MODE else None
     return {
+        "live_verified": verified,
+        "execution_block": blocked,
+        "order_shadow": settings.SHADOW_MODE,
+        "missing_quotes": missing_quotes,
         "total_equity_usd": round(total_equity_usd, 2),
         "total_stock_eval_usd": round(total_stock_eval_usd, 2),
         "available_usd": round(available_usd, 2),
@@ -749,6 +779,12 @@ def build_us_rebalance_plan(
     force_inflow_rebalance: bool = False,
 ) -> USRebalancePlan:
     """드리프트 진단 결과를 바탕으로 세금 절감형 매매 계획을 수립한다."""
+    if drift_data.get("live_verified") is False:
+        missing = drift_data.get("missing_quotes")
+        warning = "시세 확인 필요 · " + ", ".join(missing) if missing else "실시간 잔고·USD 주문가능액 확인 필요"
+        return USRebalancePlan(trigger_type="MANUAL", status="BLOCKED",
+                               total_equity_usd=drift_data["total_equity_usd"],
+                               available_usd=drift_data["available_usd"], warning=warning)
     total_equity = drift_data["total_equity_usd"]
     available_usd = drift_data["available_usd"]
     inflow_usd = drift_data["inflow_detected_usd"]
@@ -842,6 +878,8 @@ def build_us_rebalance_plan(
     buy_budget = available_usd + total_sell_usd
 
     # 저비중 종목들에게 결손액(gap) 비율로 매수 예산 배분 (10일 쿨다운 중인 인컴 ETF는 매수 제외)
+    from core.us_market.strategy import CASH_PARKING_ETFS
+    max_notional_usd = float(getattr(settings, "MAX_ORDER_NOTIONAL_USD", 0) or 0)
     cooldown_set = {str(s).strip().upper() for s in drift_data.get("income_cooldown_symbols", [])}
     raw_candidates = deficit_positions if deficit_positions else [p for p in positions if p.drift_pct < 0]
     candidates = [p for p in raw_candidates if p.symbol.strip().upper() not in cooldown_set]
@@ -856,15 +894,23 @@ def build_us_rebalance_plan(
             if remaining_budget < 15.0 or p.current_price <= 0:
                 continue
 
+            is_cash_park = p.symbol.strip().upper() in CASH_PARKING_ETFS
             gap_usd = abs(p.drift_pct) * total_equity
-            # 비례 배분 금액
+            # 비례 배분 금액 (결손액 gap_usd 상한으로 단일 종목 몰빵 방지)
             weight_ratio = gap_usd / total_deficit_usd
-            alloc_usd = min(remaining_budget, buy_budget * weight_ratio)
+            alloc_usd = min(remaining_budget, buy_budget * weight_ratio, gap_usd)
+            if not is_cash_park and max_notional_usd > 0:
+                alloc_usd = min(alloc_usd, max_notional_usd)
 
             # 정수 1주 단위 계산
             buy_qty = int(math.floor(alloc_usd / p.current_price))
-            if buy_qty <= 0 and remaining_budget >= p.current_price:
-                # 최소 1주는 살 수 있는 경우 1주 매수
+            if (
+                buy_qty <= 0
+                and remaining_budget >= p.current_price
+                and gap_usd >= p.current_price * 0.5
+                and (is_cash_park or max_notional_usd <= 0 or p.current_price <= max_notional_usd)
+            ):
+                # 결손액의 절반 이상을 채우는 수준이고 주문 한도 이내면 최소 1주 매수
                 buy_qty = 1
 
             if buy_qty > 0:
@@ -888,30 +934,46 @@ def build_us_rebalance_plan(
                     )
 
     # 3-Sleeve 유휴 달러(배당금/부분익절 잔여 현금) SGOV 자동 파킹
-    from core.us_market.strategy import CASH_PARKING_ETFS
     if getattr(settings, "US_THREE_SLEEVE_ENABLED", False) and getattr(settings, "US_PARK_IDLE_CASH_IN_SGOV", True):
         residual_after_buys = round(available_usd + total_sell_usd - total_buy_usd, 2)
         sgov_pos = next((p for p in positions if p.symbol in CASH_PARKING_ETFS and p.current_price > 0), None)
-        already_buying_sgov = any(it.symbol in CASH_PARKING_ETFS and it.action == "BUY" for it in items)
-        if sgov_pos is not None and not already_buying_sgov and residual_after_buys >= sgov_pos.current_price * 1.01:
+        existing_sgov_item = next(
+            (it for it in items if it.symbol in CASH_PARKING_ETFS and it.action == "BUY"),
+            None,
+        )
+        if sgov_pos is not None and residual_after_buys >= sgov_pos.current_price * 1.01:
             park_qty = int(math.floor(residual_after_buys / sgov_pos.current_price))
             if park_qty > 0:
                 cost = round(park_qty * sgov_pos.current_price, 2)
                 total_buy_usd += cost
-                post_w = round((sgov_pos.eval_value_usd + cost) / total_equity, 4)
-                items.append(
-                    USRebalanceItem(
-                        symbol=sgov_pos.symbol,
-                        exchange=sgov_pos.exchange,
-                        action="BUY",
-                        qty=park_qty,
-                        estimated_price=sgov_pos.current_price,
-                        estimated_amount_usd=cost,
-                        reason=f"유휴 달러 SGOV 자동 파킹 ({sgov_pos.current_weight*100:.1f}% -> {post_w*100:.1f}%)",
-                        pre_weight=sgov_pos.current_weight,
-                        post_weight=post_w,
+                if existing_sgov_item is not None:
+                    existing_sgov_item.qty += park_qty
+                    existing_sgov_item.estimated_amount_usd = round(
+                        existing_sgov_item.qty * sgov_pos.current_price, 2
                     )
-                )
+                    new_post_w = round(
+                        (sgov_pos.eval_value_usd + existing_sgov_item.estimated_amount_usd) / total_equity, 4
+                    )
+                    existing_sgov_item.post_weight = new_post_w
+                    existing_sgov_item.reason = (
+                        f"저비중 채움 매수 + 유휴 달러 SGOV 자동 파킹 "
+                        f"({sgov_pos.current_weight*100:.1f}% -> {new_post_w*100:.1f}%)"
+                    )
+                else:
+                    post_w = round((sgov_pos.eval_value_usd + cost) / total_equity, 4)
+                    items.append(
+                        USRebalanceItem(
+                            symbol=sgov_pos.symbol,
+                            exchange=sgov_pos.exchange,
+                            action="BUY",
+                            qty=park_qty,
+                            estimated_price=sgov_pos.current_price,
+                            estimated_amount_usd=cost,
+                            reason=f"유휴 달러 SGOV 자동 파킹 ({sgov_pos.current_weight*100:.1f}% -> {post_w*100:.1f}%)",
+                            pre_weight=sgov_pos.current_weight,
+                            post_weight=post_w,
+                        )
+                    )
 
     projected_residual = round(available_usd + total_sell_usd - total_buy_usd, 2)
 
@@ -985,13 +1047,28 @@ async def execute_us_rebalance_plan(
     plan: USRebalancePlan,
     client: Optional[Any] = None,
     shadow_mode: Optional[bool] = None,
+    require_market_open: bool = True,
 ) -> Dict[str, Any]:
     """리밸런싱 계획을 정규장 시간에 매도 우선 -> 매수 순서로 안전하게 집행한다."""
     if not plan.items:
         return {"status": "SKIPPED", "executed_count": 0, "message": "실행할 매매 내역 없음"}
 
+    from core.order_safety import guarded_send, TradingHalted
     from core.meritz_overseas import get_buyable_cash, order
-    is_shadow = shadow_mode if shadow_mode is not None else getattr(settings, "SHADOW_MODE", False)
+    from core.order_safety import live_block_reason
+    from core.meritz_client import MeritzApiError
+    is_shadow = settings.SHADOW_MODE or bool(shadow_mode)
+    if settings.SHADOW_MODE and shadow_mode is False:
+        return {"status": "BLOCKED", "executed_count": 0, "message": "계좌 Shadow 해제 불가"}
+    if not is_shadow:
+        reason = await live_block_reason(conn, "overseas")
+        if client is None or reason or not 0 <= time.time() - plan.created_at <= 120:
+            return {"status": "BLOCKED", "executed_count": 0, "message": reason or "잔고 또는 계획 재확인 필요"}
+        from core.risk import RiskManager
+        if plan.total_equity_usd <= 0 or await RiskManager(conn).is_daily_loss_limit_hit(plan.total_equity_usd):
+            return {"status": "BLOCKED", "executed_count": 0, "message": "자산 또는 일일 손실 한도 확인 필요"}
+
+    cycle_id = await db.new_cycle(conn)
 
     sells = [it for it in plan.items if it.action == "SELL"]
     buys = [it for it in plan.items if it.action == "BUY"]
@@ -1003,10 +1080,21 @@ async def execute_us_rebalance_plan(
     for s in sells:
         intent_id = None
         try:
+            policy = await db.get_symbol_override_policy(conn, s.symbol)
+            if policy and policy.get("disposal_owner") == "MANUAL":
+                failed_orders.append({
+                    "symbol": s.symbol, "action": "SELL",
+                    "error": f"override_policy:disposal_owner=MANUAL ({policy.get('reason') or ''})",
+                })
+                continue
+            if not is_shadow:
+                from core.meritz_overseas import sellable_qty
+                if s.qty <= 0 or s.qty > await sellable_qty(client, s.symbol):
+                    raise ValueError("매도 가능수량 변동 — 계획 갱신 필요")
             try:
                 intent_id = await db.create_order_intent(
                     conn,
-                    cycle_id=0,
+                    cycle_id=cycle_id,
                     symbol=s.symbol,
                     side="sell",
                     qty=float(s.qty),
@@ -1014,12 +1102,19 @@ async def execute_us_rebalance_plan(
                     price=s.estimated_price,
                     reason=f"US Rebalance ({plan.trigger_type}): {s.reason}",
                     market="overseas",
+                    arrival_price=s.estimated_price,
+                    execution_style="US_REBALANCE_LIMIT",
+                    exchange_code=s.exchange,
+                    decision_quote_ts=plan.created_at,
                 )
             except Exception as ie:
-                logger.warning(f"'{s.symbol}' 리밸런싱 매도 intent 생성 스킵: {ie}")
+                logger.warning(f"'{s.symbol}' 리밸런싱 매도 intent 생성 실패: {ie}")
+                failed_orders.append({"symbol": s.symbol, "action": "SELL", "error": f"order_intent_failed: {ie}"})
+                continue
 
             if client is not None and not is_shadow:
-                res = await order(
+                res = await guarded_send(
+                    conn, intent_id, order,
                     client=client,
                     ovrs_excg_cd=s.exchange,
                     symbol=s.symbol,
@@ -1028,11 +1123,19 @@ async def execute_us_rebalance_plan(
                     price=s.estimated_price,
                     shadow=False,
                 )
-                odno = res.get("ODNO") or res.get("odno") or "FILLED"
+                odno = res.get("ODNO") or res.get("odno")
+                if not odno:
+                    raise ValueError("주문번호 누락 — 접수 확인 필요")
+                await db.record_execution_telemetry(
+                    conn, intent_id, ack_price=s.estimated_price, ack_ts=time.time(),
+                    exchange_code=s.exchange, commit=False,
+                )
             else:
                 odno = f"SIM_SELL_{int(time.time())}"
 
             if intent_id:
+                if is_shadow:
+                    await db.record_rest_fill(conn, intent_id, float(s.qty), s.estimated_price)
                 status = "FILLED" if is_shadow else "SUBMITTED"
                 await db.update_order_intent(conn, intent_id, status=status, kis_order_no=odno)
 
@@ -1047,14 +1150,19 @@ async def execute_us_rebalance_plan(
             await asyncio.sleep(0.3)
         except Exception as e:
             logger.error(f"'{s.symbol}' 리밸런싱 매도 실패: {e}")
-            if intent_id:
-                await db.update_order_intent(conn, intent_id, status="REJECTED")
+            if intent_id and not isinstance(e, TradingHalted):
+                await db.update_order_intent(conn, intent_id,
+                                             status="REJECTED" if isinstance(e, MeritzApiError) else "UNKNOWN")
             failed_orders.append({"symbol": s.symbol, "action": "SELL", "error": str(e)})
 
     # 2. 매수 주문 집행 (매도 체결 후 보유 달러 가드 적용)
     for b in buys:
         intent_id = None
         try:
+            buy_block = await db.check_buy_blocked_by_override_policy(conn, b.symbol, market="overseas")
+            if buy_block:
+                failed_orders.append({"symbol": b.symbol, "action": "BUY", "error": buy_block})
+                continue
             avail_usd = None
             if client is not None and not is_shadow:
                 # 실시간 달러 예수금 재확인 (원화 자동환전 방지)
@@ -1063,13 +1171,15 @@ async def execute_us_rebalance_plan(
                 max_q = int(chk.get("max_ord_psbl_qty") or 0)
                 actual_qty = min(b.qty, max_q)
                 if actual_qty <= 0:
-                    logger.warning(f"'{b.symbol}' 가용 달러 부족으로 매수 스킵")
+                    failed_orders.append({"symbol": b.symbol, "action": "BUY", "error": "가용 달러 부족"})
                     continue
 
+                if actual_qty < b.qty:
+                    failed_orders.append({"symbol": b.symbol, "action": "BUY", "error": "일부 수량만 가능"})
                 try:
                     intent_id = await db.create_order_intent(
                         conn,
-                        cycle_id=0,
+                        cycle_id=cycle_id,
                         symbol=b.symbol,
                         side="buy",
                         qty=float(actual_qty),
@@ -1077,11 +1187,18 @@ async def execute_us_rebalance_plan(
                         price=b.estimated_price,
                         reason=f"US Rebalance ({plan.trigger_type}): {b.reason}",
                         market="overseas",
+                        arrival_price=b.estimated_price,
+                        execution_style="US_REBALANCE_LIMIT",
+                        exchange_code=b.exchange,
+                        decision_quote_ts=plan.created_at,
                     )
                 except Exception as ie:
-                    logger.warning(f"'{b.symbol}' 리밸런싱 매수 intent 생성 스킵: {ie}")
+                    logger.warning(f"'{b.symbol}' 리밸런싱 매수 intent 생성 실패: {ie}")
+                    failed_orders.append({"symbol": b.symbol, "action": "BUY", "error": f"order_intent_failed: {ie}"})
+                    continue
 
-                res = await order(
+                res = await guarded_send(
+                    conn, intent_id, order,
                     client=client,
                     ovrs_excg_cd=b.exchange,
                     symbol=b.symbol,
@@ -1091,14 +1208,20 @@ async def execute_us_rebalance_plan(
                     shadow=False,
                     available_usd=avail_usd,
                 )
-                odno = res.get("ODNO") or res.get("odno") or "FILLED"
+                odno = res.get("ODNO") or res.get("odno")
+                if not odno:
+                    raise ValueError("주문번호 누락 — 접수 확인 필요")
+                await db.record_execution_telemetry(
+                    conn, intent_id, ack_price=b.estimated_price, ack_ts=time.time(),
+                    exchange_code=b.exchange, commit=False,
+                )
             else:
                 actual_qty = b.qty
                 odno = f"SIM_BUY_{int(time.time())}"
                 try:
                     intent_id = await db.create_order_intent(
                         conn,
-                        cycle_id=0,
+                        cycle_id=cycle_id,
                         symbol=b.symbol,
                         side="buy",
                         qty=float(actual_qty),
@@ -1106,11 +1229,18 @@ async def execute_us_rebalance_plan(
                         price=b.estimated_price,
                         reason=f"US Rebalance ({plan.trigger_type}): {b.reason}",
                         market="overseas",
+                        arrival_price=b.estimated_price,
+                        execution_style="US_REBALANCE_LIMIT",
+                        exchange_code=b.exchange,
+                        decision_quote_ts=plan.created_at,
                     )
                 except Exception as ie:
-                    logger.warning(f"'{b.symbol}' 리밸런싱 가상매수 intent 생성 스킵: {ie}")
+                    failed_orders.append({"symbol": b.symbol, "action": "BUY", "error": str(ie)})
+                    continue
 
             if intent_id:
+                if is_shadow:
+                    await db.record_rest_fill(conn, intent_id, float(actual_qty), b.estimated_price)
                 status = "FILLED" if is_shadow else "SUBMITTED"
                 await db.update_order_intent(conn, intent_id, status=status, kis_order_no=odno)
 
@@ -1125,20 +1255,20 @@ async def execute_us_rebalance_plan(
             await asyncio.sleep(0.3)
         except Exception as e:
             logger.error(f"'{b.symbol}' 리밸런싱 매수 실패: {e}")
-            if intent_id:
-                await db.update_order_intent(conn, intent_id, status="REJECTED")
+            if intent_id and not isinstance(e, TradingHalted):
+                await db.update_order_intent(conn, intent_id,
+                                             status="REJECTED" if isinstance(e, MeritzApiError) else "UNKNOWN")
             failed_orders.append({"symbol": b.symbol, "action": "BUY", "error": str(e)})
 
-    # 가용 달러 상태 갱신
-    await db.set_state(conn, "us_last_known_available_usd", str(plan.projected_residual_usd))
-    await db.set_state(conn, "us_last_rebalance_executed_at", str(time.time()))
+    if executed_orders and not is_shadow:
+        await db.set_state(conn, "us_last_rebalance_submitted_at", str(time.time()))
 
     # 실제 리밸런싱 주문이 집행되었을 때(가상 Shadow 제외) 텔레그램 리밸런싱 이벤트 알림 발송
     if executed_orders and not is_shadow:
         try:
             from core.us_market.notifier import notify_rebalance_event
             await notify_rebalance_event(
-                title=f"미국장 포트폴리오 리밸런싱 집행 ({plan.trigger_type})",
+                title=f"미국장 리밸런싱 접수 {len(executed_orders)}건 · 실패/미확인 {len(failed_orders)}건 · 체결 확인 중 ({plan.trigger_type})",
                 summary=plan.rationale,
                 executed_orders=executed_orders,
             )
@@ -1146,9 +1276,11 @@ async def execute_us_rebalance_plan(
             logger.warning(f"미국장 리밸런싱 텔레그램 알림 발송 중 예외: {tg_err}")
 
     return {
-        "status": "SUCCESS" if executed_orders else "FAILED",
+        "status": ("FAILED" if not executed_orders else "PARTIAL" if failed_orders else
+                   "SUCCESS" if is_shadow else "SUBMITTED"),
+        "submitted_count": 0 if is_shadow else len(executed_orders),
         "trigger_type": plan.trigger_type,
-        "executed_count": len(executed_orders),
+        "executed_count": len(executed_orders) if is_shadow else 0,
         "failed_count": len(failed_orders),
         "executed_orders": executed_orders,
         "failed_orders": failed_orders,

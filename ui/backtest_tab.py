@@ -77,9 +77,9 @@ def render(names: Optional[Dict[str, str]] = None) -> None:
         col_c1, col_c2, col_c3, col_c4 = st.columns(4)
         with col_c1:
             initial_cash = st.number_input(
-                "초기 자본금 (원)",
-                value=10_000_000,
-                step=1_000_000,
+                "초기 자본금 (USD)" if is_meritz else "초기 자본금 (원)",
+                value=10_000 if is_meritz else 10_000_000,
+                step=1_000 if is_meritz else 1_000_000,
                 format="%d",
             )
         with col_c2:
@@ -152,14 +152,15 @@ def render(names: Optional[Dict[str, str]] = None) -> None:
         else:
             strat_mode = "auto"
 
+        is_us_run = is_meritz or strat_mode in ("us_3sleeve", "us_adaptive")
         payload = {
             "symbols": symbols_list,
             "start_date": start_date.strftime("%Y-%m-%d"),
             "end_date": end_date.strftime("%Y-%m-%d"),
             "initial_cash": float(initial_cash),
-            "benchmark_symbol": bench_input.strip() or "360750",
-            "fee_rate": 0.00015,
-            "tax_rate": 0.0018,
+            "benchmark_symbol": bench_input.strip() or ("QQQ" if is_us_run else "360750"),
+            "fee_rate": 0.0005 if is_us_run else 0.00015,
+            "tax_rate": 0.0 if is_us_run else 0.0018,
             "slippage_pct": 0.0005,
             "stop_loss_pct": float(stop_loss_pct),
             "stop_loss_cooldown_days": int(cooldown_days),
@@ -187,6 +188,9 @@ def render(names: Optional[Dict[str, str]] = None) -> None:
         st.info("상단에서 종목과 기간을 선택하고 [백테스트 실행] 버튼을 눌러주세요.")
         return
 
+    cfg = res.get("config") or {}
+    is_us_res = is_meritz or cfg.get("strategy_mode") in ("us_3sleeve", "us_adaptive")
+    bench_sym_disp = cfg.get("benchmark_symbol", "QQQ" if is_us_res else "360750")
     metrics = res.get("metrics", {})
     strat = metrics.get("strategy", {})
     bench = metrics.get("benchmark", {})
@@ -205,7 +209,7 @@ def render(names: Optional[Dict[str, str]] = None) -> None:
     kpi_col1.metric(
         "누적 수익률 (Total Return)",
         f"{strat_ret:+.2f}%",
-        delta=f"{diff_ret:+.2f}%p vs S&P 500 ({bench_ret:+.2f}%)",
+        delta=f"{diff_ret:+.2f}%p vs {bench_sym_disp} ({bench_ret:+.2f}%)",
     )
 
     strat_cagr = strat.get("cagr_pct", 0.0)
@@ -213,7 +217,7 @@ def render(names: Optional[Dict[str, str]] = None) -> None:
     kpi_col2.metric(
         "연평균 복리 (CAGR)",
         f"{strat_cagr:+.2f}%",
-        delta=f"{strat_cagr - bench_cagr:+.2f}%p vs S&P 500 ({bench_cagr:+.2f}%)",
+        delta=f"{strat_cagr - bench_cagr:+.2f}%p vs {bench_sym_disp} ({bench_cagr:+.2f}%)",
     )
 
     strat_mdd = strat.get("mdd_pct", 0.0)
@@ -221,7 +225,7 @@ def render(names: Optional[Dict[str, str]] = None) -> None:
     kpi_col3.metric(
         "최대 낙폭 (MDD)",
         f"{strat_mdd:.2f}%",
-        delta=f"{strat_mdd - bench_mdd:+.2f}%p vs S&P 500 ({bench_mdd:.2f}%)",
+        delta=f"{strat_mdd - bench_mdd:+.2f}%p vs {bench_sym_disp} ({bench_mdd:.2f}%)",
         delta_color="inverse",
     )
 
@@ -230,10 +234,13 @@ def render(names: Optional[Dict[str, str]] = None) -> None:
     kpi_col4.metric(
         "샤프 지수 (Sharpe)",
         f"{strat_sharpe:.2f}",
-        delta=f"{strat_sharpe - bench_sharpe:+.2f} vs S&P 500 ({bench_sharpe:.2f})",
+        delta=f"{strat_sharpe - bench_sharpe:+.2f} vs {bench_sym_disp} ({bench_sharpe:.2f})",
     )
 
     sub_col1, sub_col2, sub_col3, sub_col4, sub_col5 = st.columns(5)
+    st.caption("전일 신호를 다음 거래일 시가에 반영합니다. 일봉만으로는 장중 고가·저가의 순서를 확인할 수 없습니다.")
+    if cfg.get("strategy_mode") == "us_3sleeve":
+        st.caption("수정종가로 신호를 계산하고 배당락일에 세후 배당을 현금으로 반영합니다. 실제 지급일과 차이가 날 수 있습니다.")
     strat_sortino = float(strat.get("sortino", 0.0))
     sub_col1.metric(
         "소티노 지수 (Sortino)",
@@ -241,7 +248,7 @@ def render(names: Optional[Dict[str, str]] = None) -> None:
         delta="목표 달성 (>= 1.9)" if strat_sortino >= 1.9 else f"{strat_sortino - 1.9:+.2f} vs 1.9",
     )
     beta_val = rel.get("beta")
-    sub_col2.metric("베타 (Beta vs S&P 500)", f"{beta_val:.2f}" if beta_val is not None else "N/A")
+    sub_col2.metric(f"베타 (Beta vs {bench_sym_disp})", f"{beta_val:.2f}" if beta_val is not None else "N/A")
     alpha_val = rel.get("alpha_pct")
     sub_col3.metric("젠센의 알파 (Alpha)", f"{alpha_val:+.2f}%" if alpha_val is not None else "N/A")
     win_rate = trades.get("win_rate_pct", 0.0)
@@ -250,15 +257,22 @@ def render(names: Optional[Dict[str, str]] = None) -> None:
     sub_col5.metric("손익비 (Profit Factor)", f"{profit_factor:.2f}")
 
     # 리스크 및 안전장치 통계
+    sl_pct_disp = int(round(float(cfg.get("stop_loss_pct", 0.06)) * 100))
+
+    def _fmt_money(v: float, signed: bool = False) -> str:
+        if is_us_res:
+            return f"{'+' if signed and v > 0 else ('-' if v < 0 else '')}${abs(v):,.2f}"
+        return f"{v:+,.0f}원" if signed else f"{v:,.0f}원"
+
     st.markdown(
         f"""
         <div style="background: rgba(127,127,127,0.08); border-radius: 10px; padding: 12px 18px; margin: 15px 0;">
             <b>안전장치 및 비용 통계:</b>
-            손절(-7% Stop Loss) 발동: <b>{trades.get('stop_loss_count', 0)}회</b> · 
-            ATR 트레일링 익절 발동: <b>{trades.get('trailing_stop_count', 0)}회</b> · 
-            총 체결: <b>{trades.get('total_trades', 0)}건</b> (매수 {trades.get('buy_trades', 0)} / 매도 {trades.get('sell_trades', 0)}) · 
-            수수료 및 거래세: <b>{trades.get('total_fees_and_taxes', 0.0):,.0f}원</b> · 
-            최종 자산: <b>{strat.get('final_equity', 0.0):,.0f}원</b>
+            손절(-{sl_pct_disp}% Stop Loss) 발동: <b>{trades.get('stop_loss_count', 0)}회</b> ·
+            ATR 트레일링 익절 발동: <b>{trades.get('trailing_stop_count', 0)}회</b> ·
+            총 체결: <b>{trades.get('total_trades', 0)}건</b> (매수 {trades.get('buy_trades', 0)} / 매도 {trades.get('sell_trades', 0)}) ·
+            수수료 및 거래세: <b>{_fmt_money(trades.get('total_fees_and_taxes', 0.0))}</b> ·
+            최종 자산: <b>{_fmt_money(strat.get('final_equity', 0.0))}</b>
         </div>
         """,
         unsafe_allow_html=True,
@@ -283,7 +297,7 @@ def render(names: Optional[Dict[str, str]] = None) -> None:
                 go.Scatter(
                     x=cdf["date"],
                     y=cdf["benchmark_equity"],
-                    name=f"S&P 500 ETF ({res['config'].get('benchmark_symbol', '360750')})",
+                    name=f"벤치마크 ({bench_sym_disp})",
                     line=dict(color="#ff7f0e", width=2, dash="dash"),
                 )
             )
@@ -298,7 +312,7 @@ def render(names: Optional[Dict[str, str]] = None) -> None:
         fig_equity.update_layout(
             hovermode="x unified",
             xaxis_title="일자",
-            yaxis_title="평가 자산 (원)",
+            yaxis_title="평가 자산 (USD)" if is_us_res else "평가 자산 (원)",
             margin=dict(l=20, r=20, t=30, b=20),
             legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
         )
@@ -321,7 +335,7 @@ def render(names: Optional[Dict[str, str]] = None) -> None:
                 go.Scatter(
                     x=cdf["date"],
                     y=cdf["benchmark_drawdown"],
-                    name="S&P 500 ETF 낙폭 (%)",
+                    name=f"벤치마크 ({bench_sym_disp}) 낙폭 (%)",
                     line=dict(color="#ff7f0e", width=1.5, dash="dash"),
                 )
             )
@@ -340,11 +354,11 @@ def render(names: Optional[Dict[str, str]] = None) -> None:
         tdf = pd.DataFrame(trade_list)
         tdf["종목"] = tdf["symbol"].apply(lambda s: symbol_label(s, names))
         tdf["구분"] = tdf["side"].apply(lambda s: "매수" if s == "BUY" else "매도")
-        tdf["체결가"] = tdf["price"].apply(lambda p: f"{p:,.0f}원")
+        tdf["체결가"] = tdf["price"].apply(lambda p: _fmt_money(p))
         tdf["수량"] = tdf["qty"].apply(lambda q: f"{q:,}주")
-        tdf["체결금액"] = tdf["notional"].apply(lambda n: f"{n:,.0f}원")
-        tdf["수수료/세금"] = (tdf["fee"] + tdf["tax"]).apply(lambda c: f"{c:,.0f}원")
-        tdf["실현손익"] = tdf["realized_pnl"].apply(lambda p: f"{p:+,.0f}원" if p != 0 else "-")
+        tdf["체결금액"] = tdf["notional"].apply(lambda n: _fmt_money(n))
+        tdf["수수료/세금"] = (tdf["fee"] + tdf["tax"]).apply(lambda c: _fmt_money(c))
+        tdf["실현손익"] = tdf["realized_pnl"].apply(lambda p: _fmt_money(p, signed=True) if p != 0 else "-")
         tdf["수익률"] = tdf["return_pct"].apply(lambda r: f"{r:+.2f}%" if r != 0 else "-")
 
         display_cols = [

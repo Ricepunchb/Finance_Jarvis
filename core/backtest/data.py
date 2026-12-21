@@ -29,6 +29,26 @@ class HistoricalDataManager:
         self.conn = conn
         self.client = client
 
+    async def total_return_bars(self, symbol: str, start: str, end: str) -> pd.DataFrame:
+        """일반 OHLCV 캐시만으로는 배당 누락과 무배당을 구분할 수 없다."""
+        from core.us_market.client import get_us_daily_bars
+
+        bars = await get_us_daily_bars(symbol, period="max")
+        required = ["open", "high", "low", "close", "adj_close", "dividends"]
+        if bars.empty or not set(required + ["date"]) <= set(bars.columns):
+            raise ValueError(f"{symbol} 수정종가·배당을 확인할 수 없습니다")
+        frame = bars.copy()
+        frame["date"] = pd.to_datetime(frame["date"].astype(str).str[:10])
+        first = pd.Timestamp(start) - pd.Timedelta(days=365)
+        frame = frame.loc[frame["date"].between(first, pd.Timestamp(end))].sort_values("date").copy()
+        frame[required] = frame[required].apply(pd.to_numeric, errors="coerce")
+        if (frame.empty or frame.date.duplicated().any()
+                or frame[required].replace([float("inf"), -float("inf")], float("nan")).isna().any().any()
+                or (frame[required[:-1]] <= 0).any().any()
+                or frame.date.max() < pd.Timestamp(end) - pd.Timedelta(days=7)):
+            raise ValueError(f"{symbol} 배당 포함 일봉이 불완전합니다")
+        return frame.reset_index(drop=True)
+
     async def refresh_domestic_closes(self, symbol: str, start: str, end: str) -> bool:
         """완료된 거래일만 증분 저장한다. 사후 평가에는 4일 허용 오차를 두지 않는다."""
         bars = await self._fetch_domestic_chunks(symbol, start, end)

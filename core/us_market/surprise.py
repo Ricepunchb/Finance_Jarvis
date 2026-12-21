@@ -26,6 +26,7 @@ from core.llm.base import LLMProvider
 
 logger = logging.getLogger(__name__)
 KST = ZoneInfo("Asia/Seoul")
+US_EASTERN = ZoneInfo("America/New_York")
 
 # 불용어 목록 (자카드 유사도 산출용)
 _STOPWORDS = {
@@ -214,7 +215,7 @@ def cluster_news_articles(
         if not key_tokens:
             key_tokens = sorted(lead_tokens)[:3]
         topic_key = "_".join(key_tokens[:3])
-        date_str = datetime.fromtimestamp(lead.published_at, tz=KST).strftime('%Y%m%d')
+        date_str = datetime.fromtimestamp(lead.published_at, tz=US_EASTERN).strftime('%Y%m%d')
         hash_seed = f"{effective_symbol}_{topic_key}_{date_str}"
         cluster_id = hashlib.sha256(hash_seed.encode("utf-8")).hexdigest()[:16]
 

@@ -108,6 +108,9 @@ def render_us_rebalance_section(key_prefix: str = "us_reb") -> None:
     inflow_usd = float(reb_status.get("inflow_detected_usd") or 0.0)
     pos_list = reb_status.get("positions", [])
 
+    if not reb_status.get("live_verified"):
+        st.warning("잔고·시세·주문가능액을 모두 확인하지 못했습니다. 아래 평가액은 참고용입니다.")
+
     # 1. 상단 핵심 자산 지표 (달러 기준)
     rm1, rm2, rm3, rm4 = st.columns(4)
     rm1.metric("총 평가자산 (USD)", f"${tot_eq:,.2f}")
@@ -439,22 +442,38 @@ def render_us_rebalance_section(key_prefix: str = "us_reb") -> None:
 
     with col_act1:
         btn_plan = st.button("리밸런싱 계획 수립/새로고침", width="stretch", type="secondary", key=f"{key_prefix}_btn_plan")
+    plan_key = f"{key_prefix}_reviewed_plan"
+    if btn_plan:
+        st.session_state[plan_key] = api_post("/us-market/rebalance/plan", {"force_inflow_rebalance": False})
+    plan_res = st.session_state.get(plan_key)
+    block = reb_status.get("execution_block")
+    if not reb_status.get("live_verified"):
+        missing = reb_status.get("missing_quotes")
+        block = "시세 확인 필요 · " + ", ".join(missing) if missing else "실시간 잔고·USD 주문가능액 확인 필요"
+    if plan_res and not 0 <= time.time() - float(plan_res.get("created_at", 0)) <= 120:
+        block = "계획 유효시간 2분 경과 · 새로고침 필요"
+    if block:
+        st.caption(f"주문 보류 · {block}")
+    available = bool(plan_res and plan_res.get("status") == "PROPOSED" and plan_res.get("items") and not block)
     with col_act2:
-        btn_execute = st.button("리밸런싱 즉시 실행 (정규장 주문)", width="stretch", type="primary", key=f"{key_prefix}_btn_exec")
-
-    # 계획 수립
-    plan_res = api_post("/us-market/rebalance/plan", {"force_inflow_rebalance": False})
-
-    if btn_execute:
-        with st.spinner("리밸런싱 매매 주문 집행 중 (매도 우선 -> 매수 순서)..."):
-            exec_res = api_post("/us-market/rebalance/execute", {})
-            if exec_res and exec_res.get("status") in ("SUCCESS", "SKIPPED"):
-                st.success(f"리밸런싱 집행 완료: {exec_res.get('executed_count', 0)}건 체결 완료!")
-                time.sleep(1)
-                st.rerun()
+        label = "가상 주문 실행" if reb_status.get("order_shadow") else "검토한 계획 실행 (정규장 주문)"
+        btn_execute = st.button(label, width="stretch", type="primary", key=f"{key_prefix}_btn_exec",
+                                disabled=not available)
+    if btn_execute and available:
+        st.session_state.pop(plan_key, None)
+        with st.spinner("주문 전 잔고와 계획을 재확인하고 있습니다"):
+            exec_res = api_post("/us-market/rebalance/execute", {"plan": plan_res}) or {}
+            outcome = exec_res.get("status")
+            count = exec_res.get("submitted_count", 0)
+            if outcome == "SUBMITTED":
+                st.success(f"주문 {count}건 접수 · 체결 결과는 원장에서 확인하세요.")
+            elif outcome == "PARTIAL":
+                st.warning(f"접수 {count}건 · 미접수 또는 일부 수량 {exec_res['failed_count']}건")
+            elif outcome == "SUCCESS":
+                st.info("가상 주문 처리 완료")
             else:
-                detail = exec_res.get("message", "주문 오류") if isinstance(exec_res, dict) else "집행 실패"
-                st.error(f"집행 실패: {detail}")
+                st.error(exec_res.get("message") or "계획을 새로고침하고 미체결 내역을 확인하세요.")
+            plan_res = None
 
     # 계획 표시
     if plan_res and plan_res.get("warning"):
@@ -510,8 +529,10 @@ def render_us_rebalance_section(key_prefix: str = "us_reb") -> None:
             f"총 매수 투입액: **${plan_res.get('total_buy_usd', 0):,.2f}** | "
             f"예상 잔여 달러: **${plan_res.get('projected_residual_usd', 0):,.2f}**"
         )
-    else:
-        st.info("현재 모든 종목이 목표 비중 허용 오차(±5%p) 이내이며, 추가 리밸런싱이 필요하지 않습니다.")
+    elif plan_res and plan_res.get("status") != "BLOCKED":
+        st.info("이번 계획에 실행할 주문이 없습니다.")
+    elif not plan_res and not btn_execute:
+        st.caption("계획을 수립한 뒤 주문 방향과 수량을 확인하세요. 유효시간은 2분입니다.")
 
 
 # =========================================================================
@@ -1316,7 +1337,7 @@ def render_us_discovery_section(key_prefix: str = "us_disc") -> None:
     with c_top2:
         sel_hold = st.selectbox(
             "보유 상태 필터",
-            ["전체 종목", "신규 발굴 후보 (미보유)", "현재 포트폴리오 보유 (Init)"],
+            ["전체 종목", "신규 발굴 후보 (미보유)", "현재 포트폴리오 보유 (Init)", "자동 발굴 후보"],
             key=f"{key_prefix}_hold_filter",
         )
 
@@ -1328,11 +1349,14 @@ def render_us_discovery_section(key_prefix: str = "us_disc") -> None:
             continue
         if sel_hold == "현재 포트폴리오 보유 (Init)" and not c.get("is_in_portfolio"):
             continue
+        if sel_hold == "자동 발굴 후보" and not c.get("discovery_evidence"):
+            continue
         filtered_cands.append(c)
 
     cand_rows = []
     for c in filtered_cands:
         upside = c.get("target_upside_pct")
+        evidence = c.get("discovery_evidence", [])
         cand_rows.append({
             "순위": c.get("rank", 0),
             "티커": c.get("symbol", ""),
@@ -1351,6 +1375,7 @@ def render_us_discovery_section(key_prefix: str = "us_disc") -> None:
             "샤프지수": f"{c.get('sharpe_ratio', 0):.2f}",
             "목표가 괴리율": f"{upside:+.1f}%" if upside is not None else "-",
             "핵심 투자포인트 (Thesis)": c.get("thesis", ""),
+            "자동 발굴 근거": " · ".join(f"{item['provider']} | {item['title']}" for item in evidence),
         })
 
     if cand_rows:
@@ -1367,9 +1392,28 @@ def render_us_discovery_section(key_prefix: str = "us_disc") -> None:
         "발굴 엔진이 찾아낸 최상위 글로벌 주도주를 목표 비중에 편입(ADD)하여 향후 달러 입금분 및 리밸런싱 재원이 자연스럽게 유입되도록 설계합니다."
     )
 
+    feed = disc_data.get("news_feed") or {}
+    if feed.get("healthy"):
+        st.caption(
+            f"관심 종목 뉴스 {fmt_kst(feed['last_scan'])} · 발굴 후보 뉴스 {fmt_kst(feed['discovery_scan'])} · "
+            f"최근 {feed['lookback_hours']}시간 "
+            "종목별 최신 서프라이즈 75점 이상 반영"
+        )
+    else:
+        st.warning("공용 미국 뉴스 수집 상태를 확인할 수 없어 자동 편입을 보류합니다.")
+    evolution = disc_data.get("evolution") or {}
+    if evolution.get("enabled"):
+        st.info(
+            f"목표 비중 자동 갱신 중 · {evolution['eval_days']}일마다 평가 · "
+            f"{evolution['update_days']}일마다 반영 · k={evolution['k']} · "
+            f"최근 반영 {evolution.get('last_update', '대기')} (미국 동부) · "
+            f"신규 편입 {', '.join(evolution.get('added', [])) or '없음'}"
+        )
+        st.caption("S 전원 우선 편입 후 A, B 순으로 남은 자리를 채웁니다. 아래 설정은 수동 제안용입니다.")
+
     p_col1, p_col2, p_col3 = st.columns([1.5, 1.5, 2])
     with p_col1:
-        max_add = st.slider("신규 편입할 발굴 종목 수", min_value=1, max_value=4, value=2, step=1, key=f"{key_prefix}_max_add")
+        max_add = st.slider("신규 편입 수 k (S는 초과 가능)", min_value=1, max_value=4, value=2, step=1, key=f"{key_prefix}_max_add")
     with p_col2:
         each_w_pct = st.slider("신규 종목당 초기 목표비중 (%)", min_value=4, max_value=15, value=8, step=1, key=f"{key_prefix}_each_w")
 
@@ -1378,7 +1422,7 @@ def render_us_discovery_section(key_prefix: str = "us_disc") -> None:
         {
             "max_new_additions": max_add,
             "new_pick_weight_each": each_w_pct / 100.0,
-            "min_discovery_score": 67.5,
+            "min_discovery_score": 55.0,
         },
     )
 

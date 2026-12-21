@@ -128,7 +128,7 @@ def test_format_signal_alert_message():
     assert "적극 매수" in msg
 
 
-def test_us_market_api_endpoints():
+def test_us_market_api_endpoints(initialized_account):
     """FastAPI 미국장 엔드포인트 통합 테스트."""
     client = TestClient(app)
 
@@ -685,7 +685,7 @@ def test_notify_news_surprise_threshold(monkeypatch):
     asyncio.run(_run())
 
 
-def test_us_news_api_endpoints(monkeypatch):
+def test_us_news_api_endpoints(monkeypatch, initialized_account):
     """GET /us-market/news-alerts 및 POST /us-market/scan-news API 정상 동작 검증."""
     from unittest.mock import AsyncMock
 
@@ -843,7 +843,7 @@ def test_us_rebalance_drift_normalizes_and_warns_on_non_100_target_sum():
     assert "비례 정규화" in plan.warning
 
 
-def test_us_rebalance_api_endpoints(monkeypatch):
+def test_us_rebalance_api_endpoints(monkeypatch, initialized_account):
     """미국장 리밸런싱 API 엔드포인트(status, plan, weights, execute) 정상 동작 검증."""
     from unittest.mock import AsyncMock
     from core.config import settings
@@ -944,6 +944,7 @@ def test_us_discovery_5factor_scoring_and_portfolio_evolution(monkeypatch):
         "volume": [2_000_000.0] * 69 + [3_500_000.0],
     })
 
+    monkeypatch.setattr("core.us_market.discovery.read_dynamic_candidates", AsyncMock(return_value={}))
     monkeypatch.setattr("core.us_market.discovery.get_us_daily_bars", AsyncMock(return_value=df_up))
     monkeypatch.setattr(
         "core.us_market.discovery.get_us_quote",
@@ -1053,7 +1054,7 @@ def test_us_discovery_5factor_scoring_and_portfolio_evolution(monkeypatch):
     asyncio.run(_run())
 
 
-def test_us_discovery_api_endpoints(monkeypatch):
+def test_us_discovery_api_endpoints(monkeypatch, initialized_account):
     """미국장 유망 종목 발굴 API 엔드포인트(/us-market/discovery, /us-market/discovery/propose-weights) 검증."""
     from unittest.mock import AsyncMock
     from core.us_market.discovery import USPortfolioEvolutionProposal

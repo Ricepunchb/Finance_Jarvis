@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from typing import Dict, List, Optional
 
+import math
 import pandas as pd
 
 from core.backtest.engine import BacktestResult, DailySnapshot, Position, TradeRecord
@@ -76,6 +77,11 @@ def run_us_adaptive_backtest(
         )
 
     close_df = mats.close_df
+    open_df = pd.DataFrame({
+        sym: frame.assign(date=pd.to_datetime(frame["date"].astype(str).str[:10]))
+                  .drop_duplicates("date").set_index("date")["open"]
+        for sym, frame in data_by_symbol.items() if not frame.empty and "open" in frame
+    }).reindex(index=close_df.index, columns=close_df.columns)
     full_dt = close_df.index
     sim_dt = full_dt[(full_dt >= pd.to_datetime(start_date)) & (full_dt <= pd.to_datetime(end_date))]
     if len(sim_dt) == 0:
@@ -103,26 +109,34 @@ def run_us_adaptive_backtest(
     for idx, dt in enumerate(sim_dt):
         cur_date_str = dt.strftime("%Y-%m-%d")
 
+        # At today's open only the last completed session is known.
+        i = full_dt.get_loc(dt)
+        if i == 0:
+            snapshots.append(DailySnapshot(cur_date_str, cash, 0.0, cash, 0.0, {}))
+            continue
+        prev = full_dt[i - 1]
         if is_short_synthetic:
-            row_fb = mats.fallback_score.loc[dt]
+            row_fb = mats.fallback_score.loc[prev]
             target_sym = str(row_fb.idxmax()) if row_fb.max() > -900 else mats.active_syms[0]
         else:
-            if idx % config.model_a_rebalance_days == 0:
-                row_a = mats.score_a.loc[dt]
+            if idx == 0 or i == 1 or idx % config.model_a_rebalance_days == 0:
+                row_a = mats.score_a.loc[prev]
                 cur_target_a = str(row_a.idxmax()) if row_a.max() > -900 else None
 
-            if idx % config.model_b_rebalance_days == 0:
-                row_b = mats.score_b.loc[dt]
+            if idx == 0 or i == 1 or idx % config.model_b_rebalance_days == 0:
+                row_b = mats.score_b.loc[prev]
                 cur_target_b = str(row_b.idxmax()) if row_b.max() > -900 else None
 
-            b_val = float(mats.breadth_ma15.loc[dt])
+            b_val = float(mats.breadth_ma15.loc[prev])
             target_sym = cur_target_b if b_val <= config.breadth_defensive_threshold else cur_target_a
 
         # 1. 목표 종목 변경 시 기존 포지션 전량 청산 (미국장 증권거래세 0.0)
         for held_sym in list(positions.keys()):
             if held_sym != target_sym:
                 pos = positions[held_sym]
-                c_p = float(close_df.loc[dt, held_sym])
+                c_p = float(open_df.loc[dt, held_sym])
+                if not math.isfinite(c_p) or c_p <= 0:
+                    continue
                 exec_p = c_p * (1.0 - slippage_pct)
                 notional = pos.qty * exec_p
                 fee = notional * fee_rate
@@ -151,7 +165,7 @@ def run_us_adaptive_backtest(
 
         # 2. 신규 목표 종목 진입
         if target_sym is not None and target_sym not in positions:
-            c_p = float(close_df.loc[dt, target_sym])
+            c_p = float(open_df.loc[dt, target_sym])
             if c_p > 0 and cash > c_p * (1.0 + slippage_pct) * (1.0 + fee_rate):
                 exec_p = c_p * (1.0 + slippage_pct)
                 buy_qty = float(int((cash / (1.0 + fee_rate)) / exec_p))
@@ -193,7 +207,7 @@ def run_us_adaptive_backtest(
             pos_dict[sym] = {"qty": pos.qty, "price": p, "value": val}
 
         total_eq = cash + pos_val
-        daily_ret = ((total_eq / prev_equity) - 1.0) if idx > 0 and prev_equity > 0 else 0.0
+        daily_ret = ((total_eq / prev_equity) - 1.0) if prev_equity > 0 else 0.0
         snapshots.append(
             DailySnapshot(
                 date=cur_date_str,
@@ -236,7 +250,7 @@ def run_us_three_sleeve_backtest(
 ) -> BacktestResult:
     """User Core 3-Sleeve (코어 65% + NAV-가드 인컴 30% + SGOV 쉴드 5%~35%) 순수 USD 백테스트 실행기.
 
-    실제 거래 종가(close) 체결 + 배당금 현금 적립(dividends) + 수정종가(adj_close) Total-Return 시그널을
+    전일 신호의 다음 시가(open) 체결 + 배당금 현금 적립(dividends) + 수정종가(adj_close) Total-Return 시그널을
     정밀 분리하여 백테스트와 실전 엔진 간의 구현 괴리를 차단합니다.
     """
     clean_syms = sorted({s.strip().upper() for s in symbols if s and s.strip() and s in data_by_symbol and not data_by_symbol[s].empty})
@@ -275,6 +289,7 @@ def run_us_three_sleeve_backtest(
         return BacktestResult(initial_cash, initial_cash, 0.0, [], [], symbols, start_date, end_date)
 
     close_df = pd.DataFrame(index=full_dt)
+    open_df = pd.DataFrame(index=full_dt)
     sig_df = pd.DataFrame(index=full_dt)
     div_df = pd.DataFrame(0.0, index=full_dt, columns=clean_syms)
     atr_pct_df = pd.DataFrame(index=full_dt)
@@ -286,6 +301,7 @@ def run_us_three_sleeve_backtest(
         h_ser = pd.to_numeric(df_s["high"], errors="coerce").reindex(full_dt).ffill() if "high" in df_s.columns else c_ser
         l_ser = pd.to_numeric(df_s["low"], errors="coerce").reindex(full_dt).ffill() if "low" in df_s.columns else c_ser
         a_ser = pd.to_numeric(df_s["adj_close"], errors="coerce").reindex(full_dt).ffill() if "adj_close" in df_s.columns else c_ser
+        open_df[s] = pd.to_numeric(df_s["open"], errors="coerce").reindex(full_dt)
         close_df[s] = c_ser
         sig_df[s] = a_ser
         if "dividends" in df_s.columns:
@@ -294,6 +310,8 @@ def run_us_three_sleeve_backtest(
         tr = pd.concat([h_ser - l_ser, (h_ser - prev_c).abs(), (l_ser - prev_c).abs()], axis=1).max(axis=1)
         atr_pct_df[s] = tr.rolling(14, min_periods=14).mean() / c_ser
 
+    # 시가 진입의 원가를 전일 확정 조정계수와 당일 배당락으로 환산한다.
+    adjusted_open = open_df * sig_df.shift(1) / (close_df.shift(1) - div_df).where(close_df.shift(1) > div_df)
     nav_sma_df = close_df.rolling(config.income_nav_sma_days, min_periods=config.income_nav_sma_days).mean()
     sma_fa = sig_df.rolling(config.fast_sma_days, min_periods=config.fast_sma_days).mean()
     sma_sa = sig_df.rolling(config.slow_sma_days, min_periods=config.slow_sma_days).mean()
@@ -338,6 +356,8 @@ def run_us_three_sleeve_backtest(
 
     def _buy(sym: str, budget: float, c_p: float, s_p: float, dt_str: str, reason: str):
         nonlocal cash
+        if pd.isna(s_p) or pd.isna(c_p) or min(s_p, c_p) <= 0:
+            return
         exec_p = c_p * (1.0 + slippage_pct)
         avail = min(budget, cash / (1.0 + fee_rate))
         b_qty = float(int(avail / exec_p))
@@ -371,8 +391,13 @@ def run_us_three_sleeve_backtest(
             if d_val > 0 and pos.qty > 0:
                 cash += pos.qty * d_val * (1.0 - div_tax_rate)
 
-        b_val = float(mats.breadth_ma15.reindex(full_dt).ffill().loc[dt]) if dt in full_dt else 0.5
-        macro_row = (macro_signals_by_date or {}).get(cur_date_str) or {}
+        i = full_dt.get_loc(dt)
+        if i == 0:
+            snapshots.append(DailySnapshot(cur_date_str, cash, 0.0, cash, 0.0, {}))
+            continue
+        prev = full_dt[i - 1]
+        b_val = float(mats.breadth_ma15.reindex(full_dt).ffill().loc[prev]) if dt in full_dt else 0.5
+        macro_row = (macro_signals_by_date or {}).get(prev.strftime("%Y-%m-%d")) or {}
         macro_inc_scale = float(macro_row.get("us_income_scale", 1.0))
         macro_def = bool(macro_row.get("us_force_defensive_income", False) or macro_inc_scale <= 0.0)
         is_def = (b_val <= config.breadth_defensive_threshold) or macro_def
@@ -383,14 +408,14 @@ def run_us_three_sleeve_backtest(
         for s in list(positions.keys()):
             if s not in core_syms:
                 continue
-            c_p = float(close_df.loc[dt, s])
-            s_p = float(sig_df.loc[dt, s])
+            c_p = float(open_df.loc[dt, s])
+            s_p = float(sig_df.loc[prev, s])
             st = tr_state.get(s)
             if pd.isna(c_p) or pd.isna(s_p) or not st or st["entry_sig"] <= 0:
                 continue
             st["peak_sig"] = max(st["peak_sig"], s_p)
-            atr_v = float(atr_pct_df.loc[dt, s]) if pd.notna(atr_pct_df.loc[dt, s]) else None
-            is_up = bool(uptrend_df.loc[dt, s]) if pd.notna(uptrend_df.loc[dt, s]) else False
+            atr_v = float(atr_pct_df.loc[prev, s]) if pd.notna(atr_pct_df.loc[prev, s]) else None
+            is_up = bool(uptrend_df.loc[prev, s]) if pd.notna(uptrend_df.loc[prev, s]) else False
             if atr_v and atr_v > 0:
                 arm_pct = max(config.core_trailing_arm_atr_mult * atr_v, config.core_trailing_min_arm_pct)
                 trail_pct = min(max(config.core_trailing_atr_mult * atr_v, config.core_trailing_min_pct), config.core_trailing_max_pct)
@@ -413,14 +438,14 @@ def run_us_three_sleeve_backtest(
         for s in list(positions.keys()):
             if s not in inc_syms:
                 continue
-            c_p = float(close_df.loc[dt, s])
-            s_p = float(sig_df.loc[dt, s])
-            nsma = float(nav_sma_df.loc[dt, s]) if pd.notna(nav_sma_df.loc[dt, s]) else None
+            c_p = float(open_df.loc[dt, s])
+            s_p = float(sig_df.loc[prev, s])
+            nsma = float(nav_sma_df.loc[prev, s]) if pd.notna(nav_sma_df.loc[prev, s]) else None
             st = tr_state.get(s)
             if pd.isna(c_p) or pd.isna(s_p) or not st or st["entry_sig"] <= 0:
                 continue
             st["peak_sig"] = max(st["peak_sig"], s_p)
-            dec = evaluate_us_income_guard(c_p, nsma, st["entry_sig"], st["peak_sig"], s_p, config=config)
+            dec = evaluate_us_income_guard(float(close_df.loc[prev, s]), nsma, st["entry_sig"], st["peak_sig"], s_p, config=config)
             if dec is not None:
                 _sell(s, positions[s].qty, c_p, cur_date_str, dec.reason)
                 if dec.trigger_cooldown:
@@ -428,10 +453,10 @@ def run_us_three_sleeve_backtest(
 
         # 2. 이벤트 기반 국면 전환 또는 20거래일 주기 리밸런싱
         days_since_rebal += 1
-        if idx == 0 or regime_flipped or days_since_rebal >= config.rebalance_trading_days:
+        if idx == 0 or i == 1 or regime_flipped or days_since_rebal >= config.rebalance_trading_days:
             days_since_rebal = 0
             tgt_w: Dict[str, float] = {s: 0.0 for s in clean_syms}
-            listed_core = [s for s in core_syms if pd.notna(close_df.loc[dt, s]) and float(close_df.loc[dt, s]) > 0]
+            listed_core = [s for s in core_syms if pd.notna(open_df.loc[dt, s]) and float(open_df.loc[dt, s]) > 0]
             if listed_core:
                 w_sum = sum(user_w_map.get(s, 0.0) for s in listed_core)
                 for s in listed_core:
@@ -443,8 +468,8 @@ def run_us_three_sleeve_backtest(
                     else:
                         tgt_w[s] = u_w * config.core_budget
 
-            if not is_def and inc_syms and dt in mats.score_income.index:
-                sc_row = mats.score_income.loc[dt]
+            if not is_def and inc_syms and prev in mats.score_income.index:
+                sc_row = mats.score_income.loc[prev]
                 icands = [(s, float(sc_row.get(s, -999.0))) for s in inc_syms if float(sc_row.get(s, -999.0)) > 0 and sl_cooldown[s] == 0]
                 icands.sort(key=lambda x: -x[1])
                 eff_inc_budget = config.income_budget * max(0.0, min(1.0, macro_inc_scale))
@@ -454,9 +479,11 @@ def run_us_three_sleeve_backtest(
             if cash_sym:
                 tgt_w[cash_sym] = max(0.0, 1.0 - sum(tgt_w.values()))
 
-            tot_eq = cash + sum(pos.qty * float(close_df.loc[dt, s]) for s, pos in positions.items())
+            tot_eq = cash + sum(pos.qty * float(open_df.loc[dt, s] if pd.notna(open_df.loc[dt, s]) else close_df.loc[prev, s]) for s, pos in positions.items())
             for s in list(positions.keys()):
-                c_p = float(close_df.loc[dt, s])
+                c_p = float(open_df.loc[dt, s])
+                if pd.isna(c_p):
+                    continue
                 cur_w = (positions[s].qty * c_p / tot_eq) if tot_eq > 0 else 0.0
                 tw = tgt_w.get(s, 0.0)
                 if s in core_syms:
@@ -468,23 +495,23 @@ def run_us_three_sleeve_backtest(
                     elif cur_w - tw > config.income_drift_band_pct:
                         _sell(s, (cur_w - tw) * tot_eq / c_p, c_p, cur_date_str, "us_3sleeve_trim")
 
-            tot_eq = cash + sum(pos.qty * float(close_df.loc[dt, s]) for s, pos in positions.items())
+            tot_eq = cash + sum(pos.qty * float(open_df.loc[dt, s] if pd.notna(open_df.loc[dt, s]) else close_df.loc[prev, s]) for s, pos in positions.items())
             for s in listed_core + inc_syms:
                 tw = tgt_w.get(s, 0.0)
                 if tw <= 0:
                     continue
-                c_p = float(close_df.loc[dt, s])
-                s_p = float(sig_df.loc[dt, s])
-                if pd.isna(c_p) or c_p <= 0:
+                c_p = float(open_df.loc[dt, s])
+                s_p = float(adjusted_open.loc[dt, s])
+                if pd.isna(c_p) or pd.isna(s_p) or c_p <= 0:
                     continue
                 cur_val = positions[s].qty * c_p if s in positions else 0.0
                 cur_w = (cur_val / tot_eq) if tot_eq > 0 else 0.0
                 if tw - cur_w > (0.005 if idx == 0 else 0.02):
                     _buy(s, tw * tot_eq - cur_val, c_p, s_p, cur_date_str, "us_3sleeve_alloc")
-            if cash_sym and config.park_idle_cash_in_sgov and cash > float(close_df.loc[dt, cash_sym]) * 1.01:
-                _buy(cash_sym, cash, float(close_df.loc[dt, cash_sym]), float(sig_df.loc[dt, cash_sym]), cur_date_str, "us_sgov_parking")
-        elif cash_sym and config.park_idle_cash_in_sgov and cash > float(close_df.loc[dt, cash_sym]) * 2.0:
-            _buy(cash_sym, cash, float(close_df.loc[dt, cash_sym]), float(sig_df.loc[dt, cash_sym]), cur_date_str, "us_sgov_parking")
+            if cash_sym and config.park_idle_cash_in_sgov and cash > float(open_df.loc[dt, cash_sym]) * 1.01:
+                _buy(cash_sym, cash, float(open_df.loc[dt, cash_sym]), float(adjusted_open.loc[dt, cash_sym]), cur_date_str, "us_sgov_parking")
+        elif cash_sym and config.park_idle_cash_in_sgov and cash > float(open_df.loc[dt, cash_sym]) * 2.0:
+            _buy(cash_sym, cash, float(open_df.loc[dt, cash_sym]), float(adjusted_open.loc[dt, cash_sym]), cur_date_str, "us_sgov_parking")
 
         pos_val = 0.0
         pos_dict: Dict[str, Dict[str, float]] = {}
@@ -495,7 +522,7 @@ def run_us_three_sleeve_backtest(
             pos_val += val
             pos_dict[sym] = {"qty": pos.qty, "price": p_now, "value": val}
         total_eq = cash + pos_val
-        daily_ret = ((total_eq / prev_equity) - 1.0) if idx > 0 and prev_equity > 0 else 0.0
+        daily_ret = ((total_eq / prev_equity) - 1.0) if prev_equity > 0 else 0.0
         snapshots.append(DailySnapshot(cur_date_str, cash, pos_val, total_eq, daily_ret, pos_dict))
         prev_equity = total_eq
 
