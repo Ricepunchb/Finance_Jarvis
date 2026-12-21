@@ -35,8 +35,8 @@ FISCAL_TGA_URL = (
 FISCAL_AUCTIONS_URL = (
     "https://api.fiscaldata.treasury.gov/services/api/fiscal_service/"
     "v1/accounting/od/auctions_query"
-    "?filter=security_type:in:(Note,Bond),security_term:in:(10-Year,30-Year),inflation_index_security:eq:No"
-    "&sort=-record_date&page[size]=30"
+    "?filter=security_type:in:(Note,Bond),original_security_term:in:(10-Year,30-Year),inflation_index_security:eq:No"
+    "&sort=-record_date&page[size]=50"
 )
 DEFILLAMA_STABLECOIN_URL = "https://stablecoins.llama.fi/stablecoincharts/all"
 
@@ -129,7 +129,7 @@ def parse_fiscal_auctions_payload(data: Dict[str, Any]) -> List[MacroMetricPoint
     for r in rows:
         if str(r.get("inflation_index_security") or "").lower() == "yes":
             continue
-        term = str(r.get("security_term") or "")
+        term = str(r.get("original_security_term") or r.get("security_term") or "")
         if term not in by_term:
             continue
         btc = _to_float(r.get("bid_to_cover_ratio"))

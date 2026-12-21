@@ -55,13 +55,12 @@ def discover_union_symbols(data_dir: Optional[Path] = None) -> Tuple[List[str], 
             cur = conn.cursor()
             tables = {r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
 
-            # 1) 뉴스 모니터링 전용 테이블(us_news_watchlist) 우선 사용
+            # 1) 뉴스 모니터링 전용 테이블(us_news_watchlist) 우선 사용 (미존재 레거시 DB만 us_watchlist 폴백)
             if "us_news_watchlist" in tables:
                 for (sym,) in cur.execute("SELECT symbol FROM us_news_watchlist WHERE enabled = 1").fetchall():
                     if sym:
                         us_symbols.add(str(sym).strip().upper())
             elif "us_watchlist" in tables:
-                # 레거시 DB 호환 폴백 (us_news_watchlist 마이그레이션 전 DB)
                 for (sym,) in cur.execute("SELECT symbol FROM us_watchlist WHERE alert_enabled = 1").fetchall():
                     if sym:
                         us_symbols.add(str(sym).strip().upper())
@@ -81,18 +80,43 @@ def discover_union_symbols(data_dir: Optional[Path] = None) -> Tuple[List[str], 
             elif "target_weights" in tables:
                 cols = {r[1] for r in cur.execute("PRAGMA table_info(target_weights)").fetchall()}
                 if "status" in cols and "weight" in cols:
+                    from core.utils.symbol_mapper import is_overseas_symbol
                     for (sym,) in cur.execute(
                         "SELECT symbol FROM target_weights WHERE status = 'APPROVED' AND weight > 0"
                     ).fetchall():
                         if sym:
                             clean = str(sym).strip().upper()
-                            if clean.isdigit():
-                                kr_symbols.add(clean)
-                            else:
+                            if is_overseas_symbol(clean):
                                 us_symbols.add(clean)
+                            else:
+                                kr_symbols.add(clean)
             conn.close()
         except Exception as e:
             logger.debug(f"프로필 DB '{db_file.name}' 종목 수집 생략: {e}")
+
+    # 3) SINGLE_STOCK / THEMATIC ETF 기초자산·앵커 종목을 모니터링 대상에 자동 확장 (네트워크 호출 없음)
+    try:
+        from core.news.etf_mapper import load_etf_map
+        from core.utils.symbol_mapper import is_overseas_symbol
+        etf_map = load_etf_map()
+        for sym in list(us_symbols) + list(kr_symbols):
+            prof = etf_map.get(sym)
+            if not isinstance(prof, dict):
+                continue
+            targets: List[str] = []
+            if prof.get("type") == "SINGLE_STOCK" and prof.get("underlying"):
+                targets.append(str(prof["underlying"]).strip().upper())
+            elif prof.get("type") == "THEMATIC" and prof.get("anchors"):
+                targets.extend(str(a).strip().upper() for a in prof["anchors"] if a)
+            for tgt in targets:
+                if not tgt or "." in tgt or tgt.endswith("XXX"):
+                    continue
+                if is_overseas_symbol(tgt):
+                    us_symbols.add(tgt)
+                else:
+                    kr_symbols.add(tgt)
+    except Exception as e:
+        logger.debug(f"ETF 기초자산/앵커 뉴스 확장 생략: {e}")
 
     return sorted(us_symbols), sorted(kr_symbols)
 
@@ -127,6 +151,8 @@ class IntelMasterDaemon:
         symbols: Optional[List[str]] = None,
         threshold: int = 75,
         send_notifications: bool = True,
+        discovery_only: bool = False,
+        update_scan_ts: bool = True,
     ) -> Dict[str, Any]:
         """미국장 뉴스 수집 → 2단계 EventDeduper → 신규 사건만 분석 → 공유 DB 영속화."""
         from core.us_market.client import get_us_quote
@@ -176,6 +202,11 @@ class IntelMasterDaemon:
                 logger.warning(f"[intel-master] '{sym}' US 뉴스 수집 오류: {e}")
             await asyncio.sleep(0.1)
 
+        if discovery_only:
+            now = time.time()
+            cutoff = now - settings.NEWS_LOOKBACK_HOURS * 3600
+            all_articles = [a for a in all_articles if cutoff < a.published_at <= now]
+
         clusters = cluster_news_articles(all_articles, similarity_threshold=0.38, time_window_hours=6.0)
         clusters.sort(
             key=lambda c: (c.count > 1, abs(price_changes.get(c.symbol, 0.0)) >= 2.0),
@@ -221,6 +252,7 @@ class IntelMasterDaemon:
                 if (
                     analysis.surprise_score >= threshold
                     and send_notifications
+                    and not discovery_only
                     and cl.symbol.strip().upper() in monitored_set
                 ):
                     ok, _ = await notify_news_surprise_if_needed(
@@ -238,7 +270,7 @@ class IntelMasterDaemon:
 
                 # 75점 미만 포함 전량 노드로 저장하여 30분 주기 재분석을 원천 차단
                 extra_aliases = [
-                    build_url_alias_key(a.url) for a in cl.articles if getattr(a, "url", "")
+                    build_url_alias_key(a.url, symbol=cl.symbol) for a in cl.articles if getattr(a, "url", "")
                 ]
                 sentiment_dir = (
                     "BUY" if analysis.impact_type == "호재"
@@ -270,7 +302,9 @@ class IntelMasterDaemon:
                     extra_alias_keys=extra_aliases,
                 )
 
-            await intel_db.set_daemon_state(conn, "last_us_scan_at", str(time.time()))
+            scan_key = "last_discovery_scan_at" if discovery_only else "last_us_scan_at"
+            if all_articles and update_scan_ts:
+                await intel_db.set_daemon_state(conn, scan_key, str(time.time()))
         finally:
             await conn.close()
 
@@ -284,6 +318,56 @@ class IntelMasterDaemon:
         }
         logger.info(f"[intel-master] US 뉴스 사이클 완료: {summary}")
         return summary
+
+    async def refresh_discovery_news(
+        self,
+        monitored: List[str],
+        *,
+        priority_symbols: Optional[List[str]] = None,
+    ) -> None:
+        """Collect unmonitored discovery stocks separately, without expanding alert subscriptions."""
+        from core.us_market.discovery import load_us_seed_candidates, US_DISCOVERY_CACHE_TTL_SEC
+        from core.us_market.dynamic_universe import read_dynamic_candidates
+
+        conn = await intel_db.get_intel_connection(self.intel_db_path)
+        try:
+            previous = float(await intel_db.get_daemon_state(conn, "last_discovery_scan_at") or 0)
+            now = time.time()
+            full_due = (now - previous) >= US_DISCOVERY_CACHE_TTL_SEC
+            dynamic = await read_dynamic_candidates(now, conn) if full_due else {}
+        finally:
+            await conn.close()
+
+        if not full_due:
+            monitored_set = {s.strip().upper() for s in monitored if s}
+            priority_extra = sorted(
+                {s.strip().upper() for s in (priority_symbols or []) if s} - monitored_set
+            )
+            if priority_extra:
+                logger.info(
+                    "[intel-master] 신규 동적 발굴 후보 %d개 즉시 뉴스 분석 트리거: %s",
+                    len(priority_extra), ",".join(priority_extra),
+                )
+                await self.run_us_news_cycle(
+                    symbols=priority_extra,
+                    send_notifications=False,
+                    discovery_only=True,
+                    update_scan_ts=False,
+                )
+            return
+
+        candidates = {row["symbol"] for row in load_us_seed_candidates()
+                      if row["universe_tag"] != "US_CORE_ETF"}
+        candidates.update(dynamic)
+        extra = sorted(candidates.difference(monitored))
+        if extra:
+            await self.run_us_news_cycle(symbols=extra, send_notifications=False, discovery_only=True)
+        elif candidates:
+            conn = await intel_db.get_intel_connection(self.intel_db_path)
+            try:
+                await intel_db.set_daemon_state(conn, "last_discovery_scan_at", str(time.time()))
+            finally:
+                await conn.close()
 
     async def run_kr_news_cycle(
         self,
@@ -322,7 +406,7 @@ class IntelMasterDaemon:
                     for art in _dedupe_articles(articles):
                         pub_at = art.get("published_at")
                         age_hours = (time.time() - pub_at) / 3600.0 if pub_at is not None else 0.0
-                        alias_key = build_url_alias_key(art["url"])
+                        alias_key = build_url_alias_key(art["url"], symbol=sym)
 
                         match = await self.deduper.resolve_or_bind(
                             conn,
@@ -341,6 +425,9 @@ class IntelMasterDaemon:
                             direction, score, reasoning = "HOLD", 0.0, f"72시간 초과 중립 캐싱 ({int(age_hours)}h)"
                         else:
                             res = await llm.analyze_news(sym, art["title"], art.get("summary", ""))
+                            if isinstance(res, dict) and res.get("_error"):
+                                logger.warning(f"[intel-master] KR '{sym}' 뉴스 분석 일시 실패 — 캐싱 생략(재시도 허용): {res['_error']}")
+                                continue
                             direction = res.get("direction", "HOLD")
                             score = _signed_score(res)
                             reasoning = res.get("reasoning", "")
@@ -429,12 +516,20 @@ class IntelMasterDaemon:
 
     async def run_forever(self) -> None:
         """단일 락을 획득하고 US/KR 인텔리전스 수집 루프를 상시 실행한다."""
+        from core.us_market.discovery import load_us_seed_candidates
+        from core.us_market.dynamic_universe import refresh_dynamic_candidates
+
+        from core.war_room import db as wr_db
+
         self.lock.acquire()
         await intel_db.init_intel_db(self.intel_db_path)
+        if settings.WAR_ROOM_ENABLED:
+            await wr_db.init_war_room_db(self.intel_db_path)
 
         conn = await intel_db.get_intel_connection(self.intel_db_path)
         try:
             await intel_db.set_daemon_state(conn, "pid", str(os.getpid()))
+            await intel_db.set_daemon_state(conn, "pipeline_revision", "20261220.1")
             await intel_db.set_daemon_state(conn, "started_at", str(time.time()))
         finally:
             await conn.close()
@@ -446,6 +541,16 @@ class IntelMasterDaemon:
                     us_syms, kr_syms = discover_union_symbols()
                     await self.run_us_news_cycle(symbols=us_syms, send_notifications=True)
                     await self.run_kr_news_cycle(symbols=kr_syms)
+                    added_dynamic: List[str] = []
+                    try:
+                        excluded = {row["symbol"] for row in load_us_seed_candidates()}
+                        added_dynamic = await refresh_dynamic_candidates(self.intel_db_path, excluded) or []
+                    except Exception:
+                        logger.exception("[intel-master] 미국 동적 발굴 후보 갱신 오류")
+                    try:
+                        await self.refresh_discovery_news(us_syms, priority_symbols=added_dynamic)
+                    except Exception:
+                        logger.exception("[intel-master] 미국 신규 발굴 후보 뉴스 수집 오류")
                     try:
                         await self.run_war_room_tick()
                     except Exception:

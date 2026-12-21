@@ -56,8 +56,10 @@ def build_cluster_alias_key(cluster_id: str) -> str:
     return f"cluster:{cluster_id.strip()}"
 
 
-def build_url_alias_key(url: str) -> str:
+def build_url_alias_key(url: str, symbol: Optional[str] = None) -> str:
     digest = hashlib.sha256(url.strip().encode("utf-8")).hexdigest()[:24]
+    if symbol:
+        return f"url:{symbol.strip().upper()}:{digest}"
     return f"url:{digest}"
 
 
@@ -164,8 +166,8 @@ class EventDeduper:
         published_at: Optional[float] = None,
     ) -> EventNodeMatch:
         """1차 alias 정확 조회 → 2차 유사 사건 노드 탐색 및 Alias 병합."""
-        # 1. 정확 조회 (cluster_id 또는 url 해시)
-        existing = await intel_db.get_node_by_alias(conn, alias_key)
+        # 1. 정확 조회 (동일 종목 스코프로 다종목 공통 URL 간 감성 오염 방지)
+        existing = await intel_db.get_node_by_alias(conn, alias_key, symbol=symbol)
         if existing is not None:
             return EventNodeMatch(matched=True, match_type="exact_alias", node=existing)
 

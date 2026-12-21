@@ -93,7 +93,7 @@ def fetch_research_detail(research_id: int) -> Dict[str, Any]:
         "research_id": research_id,
         "content_text": clean_report_html(raw_content),
         "opinion": content_data.get("opinion") if content_data.get("opinion") != "없음" else None,
-        "target_price": _parse_float(content_data.get("prevGoalPrice")),
+        "target_price": _parse_float(content_data.get("goalPrice")) or _parse_float(content_data.get("prevGoalPrice")),
         "price_at_write": _parse_float(content_data.get("priceAtWriteDate")),
         "attach_url": content_data.get("attachUrl"),
     }

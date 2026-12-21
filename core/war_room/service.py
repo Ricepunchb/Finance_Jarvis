@@ -26,6 +26,7 @@ from core.war_room.collectors.market_macro import collect_us_and_market_resilien
 from core.war_room.collectors.plumbing import collect_plumbing_resilient
 from core.war_room.collectors.positioning import collect_positioning_resilient
 from core.war_room.collectors.youtube_monitor import collect_youtube_whitelist_claims
+from core.war_room.youtube_review import retry_missing_transcripts
 from core.war_room.fact_checker import verify_shock_events, verify_youtube_claims
 from core.war_room.models import (
     DEFCON_LABELS_KO,
@@ -130,12 +131,13 @@ async def run_macro_cycle(
     include_earnings = force_earnings or ((now - last_earn) >= _EARNINGS_CACHE_TTL_SEC)
     include_slow_alt = force_alt or ((now - last_slow_alt) >= _SLOW_ALT_CACHE_TTL_SEC)
 
+    calendar_health = {}
     tasks: List[Any] = [
         collect_us_and_market_resilient(include_earnings=include_earnings),
         collect_kr_macro_resilient(),
         collect_plumbing_resilient(),
         collect_positioning_resilient(include_weekly=include_slow_alt),
-        collect_calendar_events(include_earnings=include_earnings),
+        collect_calendar_events(include_earnings=include_earnings, health=calendar_health),
     ]
     if include_slow_alt:
         tasks.append(collect_alt_macro_resilient())
@@ -164,6 +166,7 @@ async def run_macro_cycle(
     try:
         saved_metrics = await wr_db.upsert_macro_metrics(conn, all_pts)
         saved_cal = await wr_db.upsert_calendar_events(conn, cal_events)
+        await intel_db.set_daemon_state(conn, "war_room_finnhub_status", calendar_health.get("status", "error"))
         latest_metrics = await wr_db.get_latest_macro_metrics(conn)
         regime = evaluate_macro_regime(latest_metrics)
         evaluated_forecasts = await evaluate_due_forecasts(conn, regime)
@@ -284,8 +287,11 @@ async def run_event_and_youtube_cycle(
             ],
         )
         saved_claims = await wr_db.upsert_youtube_claims(conn, verified_new_claims)
+        enriched = await retry_missing_transcripts(conn)
+        if enriched:
+            await wr_db.upsert_youtube_claims(conn, enriched)
         # 최근 7일 누적 유튜브 주장을 기준으로 전체 여론 온도 산출
-        recent_claims = await wr_db.list_youtube_claims(conn, limit=30, lookback_days=7)
+        recent_claims = await wr_db.list_youtube_claims(conn, limit=-1, lookback_days=7)
         await intel_db.set_daemon_state(conn, "war_room_last_event_at", str(time.time()))
     finally:
         await conn.close()
@@ -295,6 +301,9 @@ async def run_event_and_youtube_cycle(
         "shocks_saved": saved_shocks,
         "shocks_skipped_unchanged": shocks_skipped,
         "youtube_claims_saved": saved_claims,
+        "youtube_sample_size": len(recent_claims),
+        "youtube_channels": len({c.get("channel_key") for c in recent_claims}),
+        "youtube_transcripts_recovered": len(enriched),
         "youtube_skipped_existing": yt_skipped,
         "resolved_youtube_channels": len(resolved_ids),
         "crowd_hype_temp": crowd_temp,

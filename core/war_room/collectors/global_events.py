@@ -115,13 +115,31 @@ def _parse_pub_date(raw: Optional[str]) -> float:
         return time.time()
 
 
+_AMBIGUOUS_KW_REGEX: Dict[str, re.Pattern[str]] = {
+    "관세": re.compile(r"관세(?!청)"),
+    "부도": re.compile(r"(?:^|[\s,.'\"(\[·])부도(?=$|[\s,.'\")\]·위기설발생처리직면는은이가의를로에])"),
+    "war": re.compile(r"\bwar\b", re.IGNORECASE),
+    "ban": re.compile(r"\bban\b", re.IGNORECASE),
+    "ira ": re.compile(r"\bira\b", re.IGNORECASE),
+    "tax ": re.compile(r"\btax\b", re.IGNORECASE),
+    "doj ": re.compile(r"\bdoj\b", re.IGNORECASE),
+}
+
+
+def _keyword_matches(kw: str, haystack: str) -> bool:
+    pat = _AMBIGUOUS_KW_REGEX.get(kw)
+    if pat is not None:
+        return bool(pat.search(haystack))
+    return kw in haystack
+
+
 def classify_shock_domain(title: str, summary: str = "", default_domain: Optional[str] = None) -> Optional[str]:
     """제목과 요약에서 7대 쇼크 도메인을 결정론적으로 분류한다."""
     haystack = f"{title} {summary}".lower()
     best_domain: Optional[str] = None
     best_hits = 0
     for domain, kws in DOMAIN_KEYWORDS.items():
-        hits = sum(1 for kw in kws if kw in haystack)
+        hits = sum(1 for kw in kws if _keyword_matches(kw, haystack))
         if hits > best_hits:
             best_hits = hits
             best_domain = domain
@@ -141,7 +159,7 @@ def estimate_initial_severity(title: str, summary: str, source_tier: int, domain
         base += 10
     elif domain in ("CYBER_OUTAGE", "FORCE_MAJEURE"):
         base += 6
-    trigger_hits = sum(1 for w in HIGH_SEVERITY_TRIGGERS if w in haystack)
+    trigger_hits = sum(1 for w in HIGH_SEVERITY_TRIGGERS if _keyword_matches(w, haystack))
     base += min(24, trigger_hits * 8)
     return max(20, min(95, base))
 

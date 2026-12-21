@@ -10,10 +10,14 @@ ETF를 성격별로 3가지로 분류하여 뉴스 및 시그널 상속 구조�
    -> 개별 종목 뉴스를 생략하고 매크로 컨텍스트(Fear&Greed, 금리) 및 기술적 퀀트 지표 주력.
 """
 import asyncio
+import fcntl
 import json
 import logging
+import os
 from pathlib import Path
 import re
+import tempfile
+import time
 from typing import Any, Dict, List, Optional
 
 import aiosqlite
@@ -23,6 +27,9 @@ logger = logging.getLogger(__name__)
 
 _DEFAULT_MAP_PATH = Path(__file__).resolve().parent.parent.parent / "data" / "etf_intelligence_map.json"
 _ETF_MAP_CACHE: Optional[Dict[str, Dict[str, Any]]] = None
+_ETF_MAP_MTIME: float = 0.0
+_NON_ETF_CACHE: Dict[str, float] = {}
+_NON_ETF_TTL_SEC = 86400.0
 
 # 비정상 티커/일반 단어 필터링 목록
 _INVALID_TICKER_WORDS = {
@@ -74,20 +81,27 @@ _DYNAMIC_SINGLE_STOCK_KEYWORDS = {
 
 
 def load_etf_map(force_reload: bool = False) -> Dict[str, Dict[str, Any]]:
-    """etf_intelligence_map.json 파일에서 ETF 매핑 정보를 로드한다."""
-    global _ETF_MAP_CACHE
-    if _ETF_MAP_CACHE is not None and not force_reload:
-        return _ETF_MAP_CACHE
-
+    """etf_intelligence_map.json 파일에서 ETF 매핑 정보를 로드한다 (mtime 변경 시 자동 리로드)."""
+    global _ETF_MAP_CACHE, _ETF_MAP_MTIME
     if not _DEFAULT_MAP_PATH.exists():
         logger.warning(f"ETF 매핑 파일이 존재하지 않습니다: {_DEFAULT_MAP_PATH}")
         _ETF_MAP_CACHE = {}
+        _ETF_MAP_MTIME = 0.0
+        return _ETF_MAP_CACHE
+
+    try:
+        cur_mtime = _DEFAULT_MAP_PATH.stat().st_mtime
+    except OSError:
+        cur_mtime = 0.0
+
+    if _ETF_MAP_CACHE is not None and not force_reload and cur_mtime == _ETF_MAP_MTIME:
         return _ETF_MAP_CACHE
 
     try:
         with open(_DEFAULT_MAP_PATH, "r", encoding="utf-8") as f:
             data = json.load(f)
             _ETF_MAP_CACHE = {k.strip().upper(): v for k, v in data.items()}
+            _ETF_MAP_MTIME = cur_mtime
             return _ETF_MAP_CACHE
     except Exception as e:
         logger.exception(f"ETF 매핑 파일 로드 실패: {e}")
@@ -96,18 +110,34 @@ def load_etf_map(force_reload: bool = False) -> Dict[str, Dict[str, Any]]:
 
 
 def save_etf_map_item(symbol: str, profile: Dict[str, Any]) -> None:
-    """새롭게 판정된 ETF 프로필을 etf_intelligence_map.json 파일 및 메모리 캐시에 영구 저장한다."""
+    """새롭게 판정된 ETF 프로필을 파일 락과 원자적 교체로 etf_intelligence_map.json에 안전 저장한다."""
     global _ETF_MAP_CACHE
     clean_sym = symbol.strip().upper()
-    if _ETF_MAP_CACHE is None:
-        load_etf_map()
-
-    assert _ETF_MAP_CACHE is not None
-    _ETF_MAP_CACHE[clean_sym] = profile
+    lock_path = _DEFAULT_MAP_PATH.with_suffix(".json.lock")
     try:
-        with open(_DEFAULT_MAP_PATH, "w", encoding="utf-8") as f:
-            json.dump(_ETF_MAP_CACHE, f, ensure_ascii=False, indent=2)
-        logger.info(f"✨ [ETF 자동 분류 영구 저장] {clean_sym} ➔ {profile}")
+        _DEFAULT_MAP_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with open(lock_path, "w", encoding="utf-8") as lock_f:
+            fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
+            try:
+                disk_map: Dict[str, Dict[str, Any]] = {}
+                if _DEFAULT_MAP_PATH.exists():
+                    with open(_DEFAULT_MAP_PATH, "r", encoding="utf-8") as f:
+                        disk_map = {k.strip().upper(): v for k, v in (json.load(f) or {}).items()}
+                disk_map[clean_sym] = profile
+                fd, tmp_name = tempfile.mkstemp(
+                    prefix=".etf_map_", suffix=".json", dir=str(_DEFAULT_MAP_PATH.parent)
+                )
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as tmp_f:
+                        json.dump(disk_map, tmp_f, ensure_ascii=False, indent=2)
+                    os.replace(tmp_name, _DEFAULT_MAP_PATH)
+                finally:
+                    if os.path.exists(tmp_name):
+                        os.unlink(tmp_name)
+                _ETF_MAP_CACHE = disk_map
+                logger.info(f"✨ [ETF 자동 분류 영구 저장] {clean_sym} ➔ {profile}")
+            finally:
+                fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
     except Exception as e:
         logger.warning(f"ETF 매핑 파일 저장 실패 ({clean_sym}): {e}")
 
@@ -143,6 +173,9 @@ def _classify_via_holdings(clean_sym: str, t: Any, info: dict) -> Optional[Dict[
             sym_raw = str(idx).strip().upper()
             pct = float(row.get("Holding Percent", 0.0) or 0.0)
             name = str(row.get("Name", ""))
+            # 머니마켓/담보 현금성 펀드(예: FGXXX) 및 비미국 해외 거래소 접미사(.T 등) 배제
+            if "." in sym_raw or sym_raw.endswith("XXX"):
+                continue
             c_sym = _clean_ticker(sym_raw)
             if c_sym and c_sym != clean_sym:
                 valid_holdings.append((c_sym, pct, name))
@@ -286,6 +319,11 @@ def resolve_etf_profile_sync(
     if clean_sym in etf_map:
         return etf_map[clean_sym]
 
+    # 1B. 이미 일반 개별 주식으로 확인된 종목(네거티브 캐시)은 Yahoo 재호출 생략
+    neg_ts = _NON_ETF_CACHE.get(clean_sym)
+    if neg_ts is not None and (time.time() - neg_ts) < _NON_ETF_TTL_SEC:
+        return None
+
     # 2. 국내 stock_master DB 확인 (국내 ETF 접두어)
     # (동기 컨텍스트이므로 conn이 비동기 Connection이면 안전하게 스킵하거나 yfinance/Gemini로 폴백)
 
@@ -301,6 +339,7 @@ def resolve_etf_profile_sync(
     quote_type = (info.get("quoteType") or "").upper()
     if quote_type == "EQUITY":
         # 명백한 개별 기업 주식 (예: AAPL, TSLA, NFLX 등)
+        _NON_ETF_CACHE[clean_sym] = time.time()
         return None
 
     short_name = (info.get("shortName") or "").upper()
@@ -315,6 +354,7 @@ def resolve_etf_profile_sync(
 
     if not is_fund_or_etf:
         # 일반 개별 주식으로 확인됨
+        _NON_ETF_CACHE[clean_sym] = time.time()
         return None
 
     # 4. 펀드 실제 편입 종목(top_holdings)으로 1차 시도
@@ -329,14 +369,14 @@ def resolve_etf_profile_sync(
         save_etf_map_item(clean_sym, profile)
         return profile
 
-    # 6. 최후 폴백: 기본 광범위 지수형으로 안전하게 등록
+    # 6. 최후 폴백: Gemini 일시 실패 시에는 영구 저장하지 않고 메모리 폴백만 반환 (다음 재시도 허용)
     fallback_profile = {
         "type": "BROAD_INDEX",
         "macro_driven": True,
         "name": info.get("shortName") or info.get("longName") or clean_sym,
         "auto_discovered": True,
+        "transient_fallback": True,
     }
-    save_etf_map_item(clean_sym, fallback_profile)
     return fallback_profile
 
 
@@ -348,6 +388,10 @@ async def resolve_etf_profile(
     etf_map = load_etf_map()
     if clean_sym in etf_map:
         return etf_map[clean_sym]
+
+    neg_ts = _NON_ETF_CACHE.get(clean_sym)
+    if neg_ts is not None and (time.time() - neg_ts) < _NON_ETF_TTL_SEC:
+        return None
 
     # 국내 ETF DB 확인
     if conn is not None:
@@ -367,6 +411,9 @@ async def resolve_etf_profile(
                     p = {"type": "BROAD_INDEX", "macro_driven": True, "name": name, "dynamic": True}
                     save_etf_map_item(clean_sym, p)
                     return p
+                # 국내 stock_master에 등재된 일반 개별 주식 — Yahoo 조회 없이 네거티브 캐싱
+                _NON_ETF_CACHE[clean_sym] = time.time()
+                return None
         except Exception:
             pass
 

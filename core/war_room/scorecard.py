@@ -7,11 +7,13 @@
 """
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
 from typing import Any, Dict, List, Optional
 
 import aiosqlite
 
+from core.utils.us_calendar import regular_close
 from core.war_room import db as wr_db
 from core.war_room.models import REGIME_LABELS_KO, RegimeAssessment
 
@@ -195,8 +197,8 @@ def summarize_scorecard(forecasts: List[Dict[str, Any]]) -> Dict[str, Any]:
     }
 
 
-def _fetch_latest_price_for_shadow_sync(symbol: str, market: str) -> Optional[float]:
-    if not symbol or symbol in ("PORTFOLIO", "SGOV"):
+def _fetch_latest_price_for_shadow_sync(symbol: str, market: str, due_date: date) -> Optional[float]:
+    if not symbol or symbol == "PORTFOLIO":
         return None
     import math
     import yfinance as yf
@@ -204,7 +206,10 @@ def _fetch_latest_price_for_shadow_sync(symbol: str, market: str) -> Optional[fl
     candidates = [f"{symbol}.KS", f"{symbol}.KQ"] if market == "KR" and symbol.isdigit() else [symbol]
     for tk in candidates:
         try:
-            hist = yf.Ticker(tk).history(period="5d")
+            hist = yf.Ticker(tk).history(
+                start=(due_date - timedelta(days=10)).isoformat(),
+                end=(due_date + timedelta(days=1)).isoformat(), auto_adjust=False,
+            )
             if hist is not None and not hist.empty:
                 closes = hist["Close"].dropna()
                 if closes.empty:
@@ -226,6 +231,11 @@ async def evaluate_due_shadow_events(
     import time as _time
 
     ts_now = now_ts if now_ts is not None else _time.time()
+    await conn.execute("""
+        UPDATE war_room_shadow_log SET eval_status='INFO_ONLY', eval_after_ts=NULL
+        WHERE eval_status='PENDING' AND (symbol='PORTFOLIO' OR ref_price IS NULL OR ref_price<=0)
+    """)
+    await conn.commit()
     cur = await conn.execute(
         """
         SELECT * FROM war_room_shadow_log
@@ -239,14 +249,21 @@ async def evaluate_due_shadow_events(
     if not rows:
         return 0
 
-    price_cache: Dict[tuple[str, str], Optional[float]] = {}
+    price_cache: Dict[tuple[str, str, date], Optional[float]] = {}
     evaluated = 0
     for r in rows:
         sym = str(r.get("symbol") or "").upper()
         mkt = str(r.get("market") or "KR").upper()
-        key = (sym, mkt)
+        tz = ZoneInfo("Asia/Seoul" if mkt == "KR" else "America/New_York")
+        deadline = datetime.fromtimestamp(r["eval_after_ts"], tz)
+        # 만기 시각 이후의 종가는 사용하지 않는다.
+        close_hour, close_min = (15, 30) if mkt == "KR" else (regular_close(deadline.date()).hour, 0)
+        due_date = deadline.date()
+        if (deadline.hour, deadline.minute) < (close_hour, close_min):
+            due_date -= timedelta(days=1)
+        key = (sym, mkt, due_date)
         if key not in price_cache:
-            price_cache[key] = await asyncio.to_thread(_fetch_latest_price_for_shadow_sync, sym, mkt)
+            price_cache[key] = await asyncio.to_thread(_fetch_latest_price_for_shadow_sync, sym, mkt, due_date)
         cur_p = price_cache[key]
         try:
             ref_p = float(r["ref_price"])
@@ -257,7 +274,8 @@ async def evaluate_due_shadow_events(
 
         fwd_ret = ((cur_p / ref_p) - 1.0) * 100.0
         rule = str(r.get("rule_name") or "")
-        if "FALSE_PANIC" in rule or "HOLD" in rule:
+        # 주의: "THRESHOLD" 안에 "HOLD"가 부분 문자열로 포함되므로 "_HOLD" / "FALSE_PANIC"만 가속·완화 규칙으로 먼저 판정한다.
+        if "FALSE_PANIC" in rule or "_HOLD" in rule or rule == "HOLD":
             # 역발상 매집 가속 또는 강세장 분할익절 완화(50%->40%) -> 주가 상승 시 적중
             label = "ACCEL_HIT" if fwd_ret >= 1.0 else ("OPPORTUNITY_MISS" if fwd_ret <= -2.0 else "NEUTRAL")
         elif any(k in rule for k in ("VETO", "STANDDOWN", "FREEZE", "THRESHOLD", "EXIT")):

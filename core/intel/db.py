@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from pathlib import Path
@@ -128,12 +129,20 @@ def resolve_intel_db_path(db_path: Optional[str] = None) -> Path:
 
 async def get_intel_connection(db_path: Optional[str] = None) -> aiosqlite.Connection:
     path = resolve_intel_db_path(db_path)
-    conn = await aiosqlite.connect(path)
-    conn.row_factory = aiosqlite.Row
-    await conn.execute("PRAGMA journal_mode=WAL;")
-    await conn.execute("PRAGMA busy_timeout=5000;")
-    await conn.execute("PRAGMA foreign_keys=ON;")
-    return conn
+    for attempt in range(3):
+        conn = await aiosqlite.connect(path)
+        try:
+            conn.row_factory = aiosqlite.Row
+            await conn.execute("PRAGMA busy_timeout=5000;")
+            async with conn.execute("PRAGMA journal_mode=WAL;") as cursor:
+                await cursor.fetchone()
+            await conn.execute("PRAGMA foreign_keys=ON;")
+            return conn
+        except BaseException as exc:
+            await conn.close()
+            if not isinstance(exc, aiosqlite.OperationalError) or "locked" not in str(exc) or attempt == 2:
+                raise
+            await asyncio.sleep(0.05 * (attempt + 1))
 
 
 async def init_intel_db(db_path: Optional[str] = None) -> None:
@@ -169,18 +178,30 @@ async def get_daemon_state(conn: aiosqlite.Connection, key: str) -> Optional[str
 
 
 async def get_node_by_alias(
-    conn: aiosqlite.Connection, alias_key: str
+    conn: aiosqlite.Connection, alias_key: str, *, symbol: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
-    cur = await conn.execute(
-        """
-        SELECT n.*
-        FROM news_cluster_aliases a
-        JOIN news_event_nodes n ON n.node_id = a.node_id
-        WHERE a.alias_key = ?
-        LIMIT 1
-        """,
-        (alias_key,),
-    )
+    if symbol:
+        cur = await conn.execute(
+            """
+            SELECT n.*
+            FROM news_cluster_aliases a
+            JOIN news_event_nodes n ON n.node_id = a.node_id
+            WHERE a.alias_key = ? AND n.symbol = ?
+            LIMIT 1
+            """,
+            (alias_key, symbol.strip().upper()),
+        )
+    else:
+        cur = await conn.execute(
+            """
+            SELECT n.*
+            FROM news_cluster_aliases a
+            JOIN news_event_nodes n ON n.node_id = a.node_id
+            WHERE a.alias_key = ?
+            LIMIT 1
+            """,
+            (alias_key,),
+        )
     row = await cur.fetchone()
     return dict(row) if row else None
 
@@ -401,17 +422,30 @@ async def save_shared_insight_batch(
 
 
 async def get_latest_shared_insight_digest(
-    conn: aiosqlite.Connection, max_age_hours: float = 36.0
+    conn: aiosqlite.Connection,
+    max_age_hours: float = 36.0,
+    trigger_prefix: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     min_ts = time.time() - max_age_hours * 3600.0
-    cur = await conn.execute(
-        """
-        SELECT id, digest_json, finished_at FROM shared_insight_batches
-        WHERE status = 'DONE' AND digest_json IS NOT NULL AND finished_at >= ?
-        ORDER BY finished_at DESC LIMIT 1
-        """,
-        (min_ts,),
-    )
+    if trigger_prefix:
+        cur = await conn.execute(
+            """
+            SELECT id, digest_json, finished_at FROM shared_insight_batches
+            WHERE status = 'DONE' AND digest_json IS NOT NULL AND finished_at >= ?
+              AND trigger_type LIKE ?
+            ORDER BY finished_at DESC LIMIT 1
+            """,
+            (min_ts, f"{trigger_prefix}%"),
+        )
+    else:
+        cur = await conn.execute(
+            """
+            SELECT id, digest_json, finished_at FROM shared_insight_batches
+            WHERE status = 'DONE' AND digest_json IS NOT NULL AND finished_at >= ?
+            ORDER BY finished_at DESC LIMIT 1
+            """,
+            (min_ts,),
+        )
     row = await cur.fetchone()
     if not row:
         return None

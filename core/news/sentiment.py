@@ -152,36 +152,93 @@ async def get_symbol_sentiment(
                 logger.debug(f"ETF '{clean_sym}' 광범위 지수/배당형: 개별 뉴스 감성 제외 (매크로/기술지표 주력)")
                 return None
 
-    articles = await asyncio.to_thread(
-        fetch_recent_news, symbol, settings.NEWS_MAX_ARTICLES_PER_SYMBOL
-    )
-    if not articles:
-        return None
-
-    articles = _dedupe_articles(articles)
-
     from core.intel import db as intel_db
     from core.intel.event_deduper import EventDeduper, build_url_alias_key
+    from core.utils.symbol_mapper import is_overseas_symbol
+
+    is_consumer = getattr(settings, "INTEL_ROLE", "consumer").lower() == "consumer"
+    allow_on_demand = bool(getattr(settings, "INTEL_ALLOW_ON_DEMAND_FALLBACK", False))
+    market = "US" if is_overseas_symbol(clean_sym) else "KR"
 
     deduper = EventDeduper()
     intel_conn = None
     try:
-        await intel_db.init_intel_db()
         intel_conn = await intel_db.get_intel_connection()
+        if not await intel_conn.execute_fetchall("SELECT 1 FROM sqlite_master WHERE name='news_event_nodes'"):
+            await intel_conn.executescript(intel_db.INTEL_SCHEMA_SQL)
     except Exception as e:
+        if intel_conn is not None:
+            await intel_conn.close()
+            intel_conn = None
         logger.debug(f"공유 인텔리전스 DB 연결 생략: {e}")
 
-    is_consumer = getattr(settings, "INTEL_ROLE", "consumer").lower() == "consumer"
-    allow_on_demand = bool(getattr(settings, "INTEL_ALLOW_ON_DEMAND_FALLBACK", False))
-    market = "KR" if clean_sym.isdigit() else "US"
+    # 미국 주식 + consumer 모드: intel-master가 적재한 Yahoo 영문 노드를 직접 조회
+    # (Naver Finance의 한국어 URL과 불일치로 100% 미스되는 문제 차단; 미적재 시 아래 로컬 cache 경로 폴백)
+    if market == "US" and is_consumer and not allow_on_demand and intel_conn is not None:
+        try:
+            cutoff_ts = time.time() - MAX_NEWS_LOOKBACK_HOURS * 3600.0
+            cur = await intel_conn.execute(
+                """
+                SELECT n.node_id, n.canonical_title, n.sentiment_score, n.created_at,
+                       MAX(a.published_at) AS max_pub_at
+                FROM news_event_nodes n
+                LEFT JOIN news_cluster_aliases a ON a.node_id = n.node_id
+                WHERE n.symbol = ? AND n.market = 'US'
+                  AND n.created_at >= ? AND n.sentiment_score IS NOT NULL
+                GROUP BY n.node_id
+                ORDER BY COALESCE(MAX(a.published_at), n.created_at) DESC
+                LIMIT ?
+                """,
+                (clean_sym, cutoff_ts, settings.NEWS_MAX_ARTICLES_PER_SYMBOL),
+            )
+            us_rows = await cur.fetchall()
+            weighted_us: List[tuple] = []
+            considered_us: List[Dict[str, Any]] = []
+            for r in us_rows:
+                pub_at = float(r["max_pub_at"] or r["created_at"])
+                if (time.time() - pub_at) / 3600.0 > MAX_NEWS_LOOKBACK_HOURS:
+                    continue
+                sc = float(r["sentiment_score"])
+                w = _recency_weight(pub_at)
+                weighted_us.append((sc, w))
+                considered_us.append({
+                    "url": f"intel://{r['node_id']}",
+                    "title": r["canonical_title"],
+                    "score": sc,
+                    "weight": w,
+                    "cached": True,
+                })
+            tot_w = sum(w for _, w in weighted_us)
+            if tot_w > 0:
+                avg_us = sum(sc * w for sc, w in weighted_us) / tot_w
+                dir_us = "BUY" if avg_us > 0.15 else "SELL" if avg_us < -0.15 else "HOLD"
+                await intel_conn.close()
+                intel_conn = None
+                return {
+                    "direction": dir_us,
+                    "strength": min(1.0, abs(avg_us)),
+                    "score": avg_us,
+                    "articles": considered_us,
+                    "source": "intel_db_direct",
+                }
+        except Exception as e:
+            logger.debug(f"US 인텔리전스 DB 직접 조회 폴백 ({clean_sym}): {e}")
 
-    weighted_scores: List[tuple] = []  # (score, weight)
-    considered: List[Dict[str, Any]] = []  # 재현/디버깅용 원시 스냅샷 (decision_log.context_json에 저장됨)
     try:
+        articles = await asyncio.to_thread(
+            fetch_recent_news, symbol, settings.NEWS_MAX_ARTICLES_PER_SYMBOL
+        )
+        if not articles:
+            return None
+
+        articles = _dedupe_articles(articles)
+
+        weighted_scores: List[tuple] = []  # (score, weight)
+        considered: List[Dict[str, Any]] = []  # 재현/디버깅용 원시 스냅샷 (decision_log.context_json에 저장됨)
         for article in articles:
             pub_at = article.get("published_at")
             age_hours = (time.time() - pub_at) / 3600.0 if pub_at is not None else 0.0
-            alias_key = build_url_alias_key(article["url"])
+            alias_key = build_url_alias_key(article["url"], symbol=clean_sym)
 
             # 1. 공유 인텔리전스 DB (EventDeduper: 정확 URL + 유사 사건 노드) 최우선 조회
             score: Optional[float] = None
@@ -222,6 +279,9 @@ async def get_symbol_sentiment(
                     continue
                 else:
                     result = await provider.analyze_news(symbol, article["title"], article["summary"])
+                    if isinstance(result, dict) and result.get("_error"):
+                        logger.warning(f"'{symbol}' 뉴스 LLM 분석 일시 실패 — 캐시 저장 생략: {result['_error']}")
+                        continue
                     score = _signed_score(result)
                     reasoning = result.get("reasoning", "")
                     await db.cache_news_sentiment(

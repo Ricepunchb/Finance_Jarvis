@@ -192,7 +192,9 @@ def _check_pre_event_standdown(
     """HIGH 중요도 거시 이벤트(FOMC/CPI/NFP/금통위) 및 대형 실적 발표 직전 윈도우를 감지한다."""
     now_kst = now_dt or datetime.now(tz=KST)
     today = now_kst.date()
+    yesterday = today - timedelta(days=1)
     tomorrow = today + timedelta(days=1)
+    is_us_dst = now_kst.astimezone(ZoneInfo("America/New_York")).dst() != timedelta(0)
 
     macro_standdown = False
     macro_reason = ""
@@ -221,21 +223,28 @@ def _check_pre_event_standdown(
                     earnings_syms.add(sym)
             continue
 
-        # 거시 핵심 이벤트 (FOMC·CPI·PCE·NFP·금통위): 발표 당일 장중 또는 익일 새벽 FOMC 전날 오후~밤
-        if cat in ("CENTRAL_BANK", "INFLATION", "LABOR"):
+        # 거시 핵심 이벤트 (FOMC·CPI·PCE·NFP·금통위): 발표 직전만 차단(발표 후/익일 새벽 누락 방지)
+        if not macro_standdown and cat in ("CENTRAL_BANK", "INFLATION", "LABOR"):
             region = str(ev.get("region") or "US").upper()
             if region == "US":
-                # 미국 지표는 한국시간 21:30~익일 04:00 발표 -> 당일 정오 이후 ~ 발표 직전
-                if ev_d == today and now_kst.hour >= max(9, 22 - int(standdown_hours)):
-                    macro_standdown = True
-                    macro_reason = f"폭풍 전야 스탠드다운: 금일 미국 핵심 이벤트({title}) 발표 직전"
-                    break
+                if cat == "CENTRAL_BANK":
+                    # FOMC는 익일 03:00~04:00 KST 발표 -> 당일 오후 ~ 익일 03:59 KST까지 유지
+                    start_h = max(9, 24 - int(standdown_hours))
+                    if (ev_d == today and now_kst.hour >= start_h) or (ev_d == yesterday and now_kst.hour < 4):
+                        macro_standdown = True
+                        macro_reason = f"폭풍 전야 스탠드다운: 미국 FOMC({title}) 발표 직전"
+                else:
+                    # 미국 CPI/PCE/NFP: 서머타임 21:30 KST, 동절기 22:30 KST 발표 -> 발표 직후 즉시 해제
+                    release_h = 21 if is_us_dst else 22
+                    start_h = max(9, release_h - int(standdown_hours))
+                    if ev_d == today and start_h <= now_kst.hour <= release_h and not (now_kst.hour == release_h and now_kst.minute >= 30):
+                        macro_standdown = True
+                        macro_reason = f"폭풍 전야 스탠드다운: 금일 미국 핵심 이벤트({title}) 발표 직전"
             elif region == "KR":
-                # 한국 금통위는 10:00 KST 발표 -> 전일 15시 이후 또는 당일 10시 이전
+                # 한국 금통위는 10:00 KST 발표 -> 전일 14시 이후 또는 당일 10시 이전
                 if (ev_d == today and now_kst.hour < 11) or (ev_d == tomorrow and now_kst.hour >= 14):
                     macro_standdown = True
                     macro_reason = f"폭풍 전야 스탠드다운: 한국 핵심 이벤트({title}) 발표 직전"
-                    break
 
     return macro_standdown, macro_reason, earnings_syms
 
@@ -500,7 +509,9 @@ async def load_active_war_room_policy(
             metrics = await wr_db.get_latest_macro_metrics(conn)
             shocks = await wr_db.list_shock_events(conn, limit=25, lookback_days=3)
             cal = await wr_db.list_calendar_events(
-                conn, start_date=datetime.now(tz=KST).date().isoformat(), limit=20
+                conn,
+                start_date=(datetime.now(tz=KST).date() - timedelta(days=1)).isoformat(),
+                limit=25,
             )
         finally:
             await conn.close()

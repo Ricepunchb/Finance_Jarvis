@@ -11,6 +11,7 @@ from __future__ import annotations
 from typing import Any, Dict, List, Tuple
 import re
 
+from core.war_room.youtube_review import review_reason
 from core.war_room.models import RegimeAssessment, ShockEventItem
 
 # 일반 행정 공지·호재성 공식 발표를 STRUCTURAL_SHOCK으로 오분류하는 것을 막기 위한 제외 패턴
@@ -18,7 +19,8 @@ _BENIGN_OR_POSITIVE_PATTERNS: Tuple[re.Pattern[str], ...] = (
     re.compile(r"approval of application|approves application|former employee of", re.IGNORECASE),
     re.compile(r"modernize the regulatory|maintain the strength of the banking", re.IGNORECASE),
     re.compile(r"requires immediate patching|security update|patch tuesday", re.IGNORECASE),
-    re.compile(r"하도급대금|수출입인증|혜택|업무협약|표창|시상|세미나|설명회|모집|공모"),
+    re.compile(r"하도급대금|수출입인증|혜택|업무협약|표창|시상|세미나|설명회|토론회|간담회|포럼|모집|공모"),
+    re.compile(r"개점|출점|신규\s*매장|체납자|입·출항|일원화\s*추진"),
     re.compile(r"수출.{0,24}(늘어|증가|급증|호조|최대|↑)|무역수지.{0,15}흑자"),
 )
 
@@ -46,10 +48,27 @@ def _is_benign_or_positive_notice(title: str, summary: str) -> bool:
     return any(p.search(text) for p in _BENIGN_OR_POSITIVE_PATTERNS)
 
 
+_AMBIGUOUS_CRISIS_REGEX: Dict[str, re.Pattern[str]] = {
+    "관세": re.compile(r"관세(?!청)"),
+    "부도": re.compile(r"(?:^|[\s,.'\"(\[·])부도(?=$|[\s,.'\")\]·위기설발생처리직면는은이가의를로에])"),
+    "war": re.compile(r"\bwar\b", re.IGNORECASE),
+    "strike": re.compile(r"\bstrike\b", re.IGNORECASE),
+    "attack": re.compile(r"\battack\b", re.IGNORECASE),
+    "halt": re.compile(r"\bhalt\b", re.IGNORECASE),
+}
+
+
 def _has_adverse_crisis_signal(title: str, summary: str) -> bool:
     """제목/요약에 실질적 거시·시스템·공급망 악재/충격 키워드가 존재하는지 판별한다."""
     text = f"{title} {summary}".lower()
-    return any(kw in text for kw in _ADVERSE_CRISIS_KEYWORDS)
+    for kw in _ADVERSE_CRISIS_KEYWORDS:
+        pat = _AMBIGUOUS_CRISIS_REGEX.get(kw)
+        if pat is not None:
+            if pat.search(text):
+                return True
+        elif kw in text:
+            return True
+    return False
 
 # 7대 쇼크 도메인별 교차검증 대상 Tier 0 시장 자산 및 위험(Risk-Off) 방향 (+1: 상승이 위험, -1: 하락이 위험)
 DOMAIN_VERIFY_SERIES: Dict[str, Tuple[Tuple[str, int], ...]] = {
@@ -72,12 +91,17 @@ def _metrics_lookup(metrics: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
 
 
 def _max_stress_z_for_series(
-    m_map: Dict[str, Dict[str, Any]], specs: Tuple[Tuple[str, int], ...]
+    m_map: Dict[str, Dict[str, Any]],
+    specs: Tuple[Tuple[str, int], ...],
+    *,
+    require_acute_move: bool = False,
 ) -> Tuple[float, List[str]]:
     """각 자산의 '위험(Risk-Off) 방향' 스트레스 Z-Score 최대값만 산출한다.
 
     예: 원/달러 환율 하락(원화 강세, z=-1.8)은 위험이 아니므로 0으로 처리하고,
     환율 급등(z=+1.8) 또는 엔/달러 급락(엔캐리 청산, z=-1.8)만 스트레스 반응으로 인정한다.
+    `require_acute_move=True`(Tier 1 일반 뉴스 등)이고 당일 변동률(`change_pct`)이 존재하면,
+    장기 레벨 고착(예: DXY 60일 Z=+2.2 유지)만으로 구조적 쇼크로 승격되지 않도록 당일 위험 방향 변동을 함께 본다.
     """
     max_stress_z = 0.0
     notes: List[str] = []
@@ -91,6 +115,10 @@ def _max_stress_z_for_series(
         if z is not None:
             zf = float(z)
             stress_z = zf * risk_dir  # 위험 방향과 일치할 때만 양수
+            if require_acute_move and item.get("change_pct") is not None and stress_z < 2.8:
+                chg = float(item["change_pct"]) * risk_dir
+                if chg < 0.35:
+                    continue
             if stress_z > max_stress_z:
                 max_stress_z = stress_z
             if stress_z >= 1.0:
@@ -109,7 +137,9 @@ def verify_shock_events(
 
     for ev in events:
         watch_specs = DOMAIN_VERIFY_SERIES.get(ev.domain, (("YF_VIX", +1), ("YF_SPY", -1)))
-        market_z, z_notes = _max_stress_z_for_series(m_map, watch_specs)
+        market_z, z_notes = _max_stress_z_for_series(
+            m_map, watch_specs, require_acute_move=(ev.source_tier >= 1)
+        )
         ev.market_z_score = market_z
 
         is_benign = _is_benign_or_positive_notice(ev.title, ev.summary)
@@ -174,7 +204,7 @@ def verify_youtube_claims(
             counter_snapshot[m_map[k]["name"]] = f"{m_map[k]['value']}{m_map[k].get('unit', '')}"
 
     checked: List[Dict[str, Any]] = []
-    stance_temps: List[float] = []
+    channels: Dict[str, List[float]] = {}
 
     for c in claims:
         stance = str(c.get("crowd_stance") or "NEUTRAL").upper()
@@ -182,6 +212,8 @@ def verify_youtube_claims(
         role = str(c.get("channel_role") or "narrative")
         cited = c.get("cited_metrics") or []
 
+        channel = str(c.get("channel_key") or c.get("channel_name") or "unknown")
+        stance_temps = channels.setdefault(channel, [])
         # 여론 온도 환산 (0=극단 공포, 50=중립, 100=극단 탐욕)
         if stance == "FEAR":
             stance_temps.append(max(5.0, 45.0 - hype * 0.42))
@@ -205,16 +237,10 @@ def verify_youtube_claims(
         elif role != "primary" and hype >= 72 and not cited:
             verdict = "HYPE_WARNING"
             reason = f"구체적 거시 지표 인용 없이 자극적 표현 집중(Hype {hype}) — 여론 선동 주의"
-        elif (
-            (stance == "FEAR" and regime.credit_stress_score >= 52.0)
-            or (stance == "GREED" and regime.hard_data_health >= 60.0 and regime.leading_score >= 0)
-            or (role == "primary" and cited)
-        ):
-            verdict = "FACT_ALIGNED"
-            reason = f"언급된 논지({', '.join(cited[:3]) or '거시 브리핑'})가 현재 Tier 0 지표 흐름과 부합"
         else:
+            # 방향 일치나 채널 등급만으로 개별 발언의 사실 여부를 확정할 수 없다.
             verdict = "UNVERIFIED"
-            reason = "중립 시황 또는 단기 의견 — 하드 데이터 추가 확인 필요"
+            reason = review_reason(c)
 
         checked.append(
             {
@@ -225,7 +251,8 @@ def verify_youtube_claims(
             }
         )
 
-    crowd_temp = round(sum(stance_temps) / len(stance_temps), 1) if stance_temps else 50.0
+    means = [sum(values) / len(values) for values in channels.values()]
+    crowd_temp = round(sum(means) / len(means), 1) if means else 50.0
 
     # 종합 선동 판독기 상태 (여론 온도 vs 하드 데이터 건전성 괴리)
     if crowd_temp <= 35.0 and regime.hard_data_health >= 56.0:

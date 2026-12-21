@@ -192,8 +192,11 @@ def parse_kalshi_fomc_payload(data: Dict[str, Any]) -> List[MacroMetricPoint]:
     events = data.get("events") or []
     if not events:
         return []
-    # 가장 가까운 차기 회의 이벤트 선택
-    events_sorted = sorted(events, key=lambda e: str(e.get("event_ticker") or ""))
+    # 가장 가까운 차기 회의 이벤트 선택 (strike_date ISO-8601 기준 정렬 — 27APR < 27MAR 알파벳 오정렬 방지)
+    events_sorted = sorted(
+        events,
+        key=lambda e: (str(e.get("strike_date") or "9999-12-31"), str(e.get("event_ticker") or "")),
+    )
     ev = events_sorted[0]
     ev_title = str(ev.get("title") or ev.get("event_ticker") or "FOMC")
     markets = ev.get("markets") or []

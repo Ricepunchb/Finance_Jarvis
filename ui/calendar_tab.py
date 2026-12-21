@@ -95,6 +95,20 @@ def render(data_start: Optional[str], symbols: List[str], names: Dict[str, str])
     sells = sum(d["sells"] for d in days)
     wins = sum(d["wins"] for d in days)
     k = st.columns(4)
+    dq = data.get("data_quality") or {}
+    if dq.get("status") and dq.get("status") != "CONFIRMED":
+        st.warning(
+            f"**[잠정 · PROVISIONAL]** 미확정 구간 포함 — 전략 평가/자동 승격 제외 "
+            f"({', '.join(dq.get('reasons') or [])})"
+        )
+    if data.get("unknown_basis_count"):
+        st.warning(f"원가 미확인 {data['unknown_basis_count']}건 · 손익 합계에서 제외")
+    if "manual_pnl_krw" in data:
+        manual = fmt_money(data["manual_pnl_krw"], signed=True, currency=currency)
+        agent = fmt_money(data["agent_pnl_krw"], signed=True, currency=currency)
+        uncls = data.get("unclassified_pnl_krw") or 0.0
+        extra = f" · 미분류(전략 제외) {fmt_money(uncls, signed=True, currency=currency)}" if abs(uncls) > 1e-9 else ""
+        st.caption(f"에이전트 {agent} · 계좌주 수동 매매 {manual} (관측 평단 기준 추정){extra}")
     k[0].metric("월 실현손익", fmt_money(data["month_total_krw"], signed=True, currency=currency))
     k[1].metric("청산 건수", f"{sells}건")
     k[2].metric("승률", f"{wins / sells * 100:.0f}%" if sells else "-")

@@ -47,11 +47,14 @@ async def _enrich_and_analyze_reports(
     import zlib
     for r in reports:
         raw_id = r.get("research_id")
-        if raw_id is not None and not isinstance(raw_id, int):
+        if raw_id is None or raw_id == "" or raw_id == 0 or raw_id == "0":
+            seed = f"{r.get('symbol','')}|{r.get('broker','')}|{r.get('write_date') or r.get('date','')}|{r.get('title','')}"
+            r["research_id"] = (zlib.crc32(seed.encode("utf-8")) % 2_000_000_000) or 1
+        elif not isinstance(raw_id, int):
             try:
                 r["research_id"] = int(raw_id)
             except (ValueError, TypeError):
-                r["research_id"] = zlib.crc32(str(raw_id).encode("utf-8")) % 2_000_000_000
+                r["research_id"] = (zlib.crc32(str(raw_id).encode("utf-8")) % 2_000_000_000) or 1
 
     await db.upsert_research_reports(conn, reports)
 
@@ -97,39 +100,7 @@ async def _enrich_and_analyze_reports(
     ]
 
     if need_analysis:
-        from pathlib import Path
-        import aiosqlite
-        db_dir = Path(settings.DB_PATH).parent
-        still_needed = []
-        for item in need_analysis:
-            rid = item.get("research_id")
-            found_analysis = None
-            for peer_path in db_dir.glob("jarvis_*.db"):
-                if peer_path.resolve() == Path(settings.DB_PATH).resolve():
-                    continue
-                try:
-                    async with aiosqlite.connect(peer_path) as peer_conn:
-                        peer_conn.row_factory = aiosqlite.Row
-                        p_cur = await peer_conn.execute(
-                            "SELECT analysis_json FROM research_reports WHERE research_id = ? AND analysis_json IS NOT NULL",
-                            (rid,),
-                        )
-                        p_row = await p_cur.fetchone()
-                        if p_row and (p_row["analysis_json"] or "").strip():
-                            found_analysis = p_row["analysis_json"]
-                            break
-                except Exception:
-                    continue
-            if found_analysis:
-                await db.save_report_analysis(conn, rid, found_analysis)
-                if rid in existing:
-                    existing[rid]["analysis_json"] = found_analysis
-            else:
-                still_needed.append(item)
-        need_analysis = still_needed
-
-    if need_analysis:
-        # 1. 공유 인텔리전스 DB(shared_research_reports) 우선 조회 (계좌 간 3중 중복 분석 제거)
+        # 1. 공유 인텔리전스 DB(shared_research_reports) 최우선 조회 (계좌 간 3중 중복 분석 제거)
         from core.intel import db as intel_db
 
         intel_conn = None
@@ -150,6 +121,40 @@ async def _enrich_and_analyze_reports(
         except Exception as e:
             logger.debug(f"공유 리포트 캐시 조회 생략: {e}")
 
+        # 2. 공유 DB 미적재 건만 다른 계좌 DB(jarvis_intel.db 제외)에서 하위호환 재사용
+        if need_analysis:
+            from pathlib import Path
+            import aiosqlite
+            db_dir = Path(settings.DB_PATH).parent
+            intel_name = Path(getattr(settings, "INTEL_DB_PATH", "data/jarvis_intel.db")).name
+            still_needed = []
+            for item in need_analysis:
+                rid = item.get("research_id")
+                found_analysis = None
+                for peer_path in db_dir.glob("jarvis_*.db"):
+                    if peer_path.name == intel_name or peer_path.resolve() == Path(settings.DB_PATH).resolve():
+                        continue
+                    try:
+                        async with aiosqlite.connect(peer_path) as peer_conn:
+                            peer_conn.row_factory = aiosqlite.Row
+                            p_cur = await peer_conn.execute(
+                                "SELECT analysis_json FROM research_reports WHERE research_id = ? AND analysis_json IS NOT NULL",
+                                (rid,),
+                            )
+                            p_row = await p_cur.fetchone()
+                            if p_row and (p_row["analysis_json"] or "").strip():
+                                found_analysis = p_row["analysis_json"]
+                                break
+                    except Exception:
+                        continue
+                if found_analysis:
+                    await db.save_report_analysis(conn, rid, found_analysis)
+                    if rid in existing:
+                        existing[rid]["analysis_json"] = found_analysis
+                else:
+                    still_needed.append(item)
+            need_analysis = still_needed
+
         if need_analysis:
             try:
                 provider = get_llm_provider()
@@ -159,12 +164,14 @@ async def _enrich_and_analyze_reports(
                     analyses = await provider.analyze_research_reports(chunk)
                     chunk_by_id = {c["research_id"]: c for c in chunk}
                     for rid, analysis in analyses.items():
+                        if rid not in chunk_by_id:
+                            continue
                         a_json = json.dumps(analysis, ensure_ascii=False)
                         await db.save_report_analysis(conn, rid, a_json)
                         if rid in existing:
                             existing[rid]["analysis_json"] = a_json
                         if intel_conn is not None:
-                            meta = chunk_by_id.get(rid) or {}
+                            meta = chunk_by_id[rid]
                             await intel_db.upsert_shared_report_analysis(
                                 intel_conn,
                                 research_id=rid,
@@ -260,6 +267,11 @@ async def build_batch(
 
     # (B) 시장 뉴스 헤드라인 표본 처리 (중복 제거 및 상한 제한)
     try:
+        recent = await conn.execute_fetchall("""
+            SELECT DISTINCT trim(i.title) FROM insight_batches b JOIN insight_items i ON i.batch_id=b.id
+            WHERE b.started_at>=? AND b.id<>? AND i.kind='market_headline'
+        """, (started_at - 7 * 86400, batch_id))
+        previous_titles = {r[0] for r in recent}
         seen_titles = set()
         deduped_headlines = []
         for h in collector.headline_matches:
@@ -269,6 +281,7 @@ async def build_batch(
             seen_titles.add(t)
             deduped_headlines.append(h)
 
+        deduped_headlines.sort(key=lambda h: h["title"].strip() in previous_titles)
         for h in deduped_headlines[: settings.INSIGHT_HEADLINE_STORE_MAX]:
             payload = {
                 "matched_symbols": h.get("matched_symbols", []),
@@ -285,21 +298,64 @@ async def build_batch(
                 "url": None,
                 "published_at": h.get("published_at"),
                 "ref_id": None,
-                "is_new": True,
+                "is_new": h["title"].strip() not in previous_titles,
                 "payload_json": json.dumps(payload, ensure_ascii=False),
             })
     except Exception as e:
         logger.exception("인사이트 시장 헤드라인 항목 처리 실패")
         status = "PARTIAL"
 
-    # (C) 보유종목 뉴스 감성 (window_start 이후 수집된 news_cache)
+    # (C) 보유종목 뉴스 감성 (공유 인텔리전스 DB 최우선, 로컬 news_cache 폴백)
     try:
-        cur = await conn.execute(
-            "SELECT symbol, source, url, published_at, raw_text, sentiment_score, sentiment_reasoning, fetched_at "
-            "FROM news_cache WHERE fetched_at >= ? ORDER BY fetched_at ASC",
-            (window_start,),
-        )
-        news_rows = [dict(r) for r in await cur.fetchall()]
+        news_rows: List[Dict[str, Any]] = []
+        try:
+            from core.intel import db as intel_db
+            intel_path = intel_db.resolve_intel_db_path()
+            if intel_path.exists() and intel_path.stat().st_size > 0:
+                held_active = list((await db.get_active_target_weights(conn)).keys())
+                if held_active:
+                    placeholders = ",".join("?" for _ in held_active)
+                    iconn = await intel_db.get_intel_connection()
+                    try:
+                        icur = await iconn.execute(
+                            f"""
+                            SELECT n.symbol, n.node_id, n.canonical_title AS raw_text,
+                                   n.sentiment_score, n.sentiment_reasoning, n.created_at AS fetched_at,
+                                   MAX(a.source) AS source, MAX(a.published_at) AS published_at
+                            FROM news_event_nodes n
+                            LEFT JOIN news_cluster_aliases a ON a.node_id = n.node_id
+                            WHERE n.symbol IN ({placeholders})
+                              AND n.created_at >= ?
+                              AND n.sentiment_score IS NOT NULL
+                            GROUP BY n.node_id
+                            ORDER BY n.created_at DESC
+                            LIMIT 120
+                            """,
+                            (*held_active, window_start),
+                        )
+                        for r in await icur.fetchall():
+                            news_rows.append({
+                                "symbol": r["symbol"],
+                                "source": r["source"] or "intel",
+                                "url": f"intel://{r['node_id']}",
+                                "published_at": r["published_at"] or r["fetched_at"],
+                                "raw_text": r["raw_text"],
+                                "sentiment_score": r["sentiment_score"],
+                                "sentiment_reasoning": r["sentiment_reasoning"],
+                                "fetched_at": r["fetched_at"],
+                            })
+                    finally:
+                        await iconn.close()
+        except Exception as ie:
+            logger.debug(f"공유 인텔리전스 보유종목 뉴스 조회 생략(로컬 폴백): {ie}")
+
+        if not news_rows:
+            cur = await conn.execute(
+                "SELECT symbol, source, url, published_at, raw_text, sentiment_score, sentiment_reasoning, fetched_at "
+                "FROM news_cache WHERE fetched_at >= ? ORDER BY fetched_at ASC",
+                (window_start,),
+            )
+            news_rows = [dict(r) for r in await cur.fetchall()]
         articles_to_dedupe = [
             {
                 "symbol": r["symbol"],
@@ -337,6 +393,7 @@ async def build_batch(
         status = "PARTIAL"
 
     # (D) 발굴 결과 후보 종목
+    shortlist: List[Dict[str, Any]] = []
     try:
         held_symbols = {row["symbol"] for row in await db.list_portfolio_symbols(conn)}
         shortlist = discovery_signals.select_with_quota(
@@ -394,46 +451,101 @@ async def build_batch(
         ),
     }
 
-    # (E) AI 다이제스트 생성 (Gemini 1회 호출)
+    # (E) AI 다이제스트 생성 (시장별 공유 배치 2시간 재사용으로 계좌 간 중복 LLM 호출 방지)
     digest_data = None
     if settings.INSIGHT_DIGEST_ENABLED:
         try:
-            active_weights = await db.get_active_target_weights(conn)
-            holdings_list = [{"symbol": s, "weight": active_weights.get(s, 0.0)} for s in active_weights]
+            from core.intel import db as intel_db
+            is_us_profile = (
+                getattr(settings, "BROKER", "kis").lower() == "meritz"
+                and not getattr(settings, "DOMESTIC_ONLY", False)
+            )
+            market_scope = "US" if is_us_profile else "KR"
+            cur_profile = getattr(settings, "PROFILE_NAME", "") or "default"
+            intel_path = intel_db.resolve_intel_db_path()
+            if intel_path.exists() and intel_path.stat().st_size > 0:
+                iconn = await intel_db.get_intel_connection()
+                try:
+                    cached_shared = await intel_db.get_latest_shared_insight_digest(
+                        iconn, max_age_hours=2.0, trigger_prefix=f"{market_scope}:"
+                    )
+                    if cached_shared and not cached_shared.get("_error"):
+                        source_prof = cached_shared.get("_source_profile")
+                        digest_data = {k: v for k, v in cached_shared.items() if not k.startswith("_")}
+                        # 다른 프로필이 생성한 공유 다이제스트 재사용 시 타 계좌 보유종목 관전평은 제거
+                        if source_prof and source_prof != cur_profile:
+                            digest_data["holdings_watch"] = []
+                finally:
+                    await iconn.close()
 
-            top_reports = [
-                {
-                    "symbol": i["symbol"], "name": i["name"], "broker": i["source"], "title": i["title"],
-                    "opinion": json.loads(i["payload_json"]).get("opinion"),
-                    "target_price": json.loads(i["payload_json"]).get("target_price"),
-                    "stance": json.loads(i["payload_json"]).get("analysis", {}).get("stance"),
+            if digest_data is None:
+                active_weights = await db.get_active_target_weights(conn)
+                name_map: Dict[str, str] = {}
+                if active_weights:
+                    ph = ",".join("?" for _ in active_weights)
+                    ncur = await conn.execute(f"SELECT symbol, name FROM stock_master WHERE symbol IN ({ph})", tuple(active_weights.keys()))
+                    name_map = {r["symbol"]: r["name"] for r in await ncur.fetchall() if r["name"]}
+                holdings_list = [
+                    {"symbol": s, "name": name_map.get(s, ""), "weight": active_weights.get(s, 0.0)}
+                    for s in active_weights
+                ]
+
+                top_reports = [
+                    {
+                        "symbol": i["symbol"], "name": i["name"], "broker": i["source"], "title": i["title"],
+                        "opinion": json.loads(i["payload_json"]).get("opinion"),
+                        "target_price": json.loads(i["payload_json"]).get("target_price"),
+                        "stance": json.loads(i["payload_json"]).get("analysis", {}).get("stance"),
+                    }
+                    for i in items_to_add if i["kind"] == "broker_report" and i["is_new"]
+                ][:15]
+
+                digest_context = {
+                    "holdings": holdings_list,
+                    "new_reports": top_reports,
+                    "market_headlines": [
+                        {"symbol": i["symbol"], "name": i["name"], "title": i["title"],
+                         "mentions": json.loads(i["payload_json"]).get("mentions", 1)}
+                        for i in items_to_add if i["kind"] == "market_headline" and i["is_new"]
+                    ][:12],
+                    "holding_news": [
+                        {"symbol": i["symbol"], "title": i["title"],
+                         "score": json.loads(i["payload_json"]).get("score", 0),
+                         "reasoning": json.loads(i["payload_json"]).get("reasoning", "")}
+                        for i in items_to_add if i["kind"] == "holding_news"
+                    ][:10],
+                    "candidates": [
+                        {"symbol": c["symbol"], "name": c.get("name"),
+                         "score": c.get("score"), "angle_label": c.get("angle_label"), "thesis": c.get("thesis")}
+                        for c in shortlist[:10]
+                    ],
                 }
-                for i in items_to_add if i["kind"] == "broker_report" and i["is_new"]
-            ][:15]
 
-            digest_context = {
-                "holdings": holdings_list,
-                "new_reports": top_reports,
-                "market_headlines": [
-                    {"symbol": i["symbol"], "name": i["name"], "title": i["title"],
-                     "mentions": json.loads(i["payload_json"]).get("mentions", 1)}
-                    for i in items_to_add if i["kind"] == "market_headline"
-                ][:12],
-                "holding_news": [
-                    {"symbol": i["symbol"], "title": i["title"],
-                     "score": json.loads(i["payload_json"]).get("score", 0),
-                     "reasoning": json.loads(i["payload_json"]).get("reasoning", "")}
-                    for i in items_to_add if i["kind"] == "holding_news"
-                ][:10],
-                "candidates": [
-                    {"symbol": c["symbol"], "name": c.get("name"),
-                     "score": c.get("score"), "angle_label": c.get("angle_label"), "thesis": c.get("thesis")}
-                    for c in shortlist[:10]
-                ],
-            }
-
-            provider = get_llm_provider()
-            digest_data = await provider.summarize_insight_batch(digest_context)
+                provider = get_llm_provider()
+                raw_digest = await provider.summarize_insight_batch(digest_context)
+                if isinstance(raw_digest, dict) and raw_digest.get("_error"):
+                    digest_error = str(raw_digest["_error"])
+                    if status == "DONE":
+                        status = "PARTIAL"
+                    digest_data = {k: v for k, v in raw_digest.items() if not k.startswith("_")}
+                elif raw_digest:
+                    digest_data = raw_digest
+                    try:
+                        await intel_db.init_intel_db()
+                        iconn = await intel_db.get_intel_connection()
+                        try:
+                            shared_payload = {**digest_data, "_source_profile": cur_profile}
+                            await intel_db.save_shared_insight_batch(
+                                iconn,
+                                trigger_type=f"{market_scope}:{trigger_type}",
+                                status="DONE",
+                                digest=shared_payload,
+                                summary=counts,
+                            )
+                        finally:
+                            await iconn.close()
+                    except Exception:
+                        logger.debug("공유 인사이트 다이제스트 저장 생략", exc_info=True)
         except Exception as e:
             logger.exception("AI 다이제스트 생성 실패")
             digest_error = str(e)
@@ -509,7 +621,7 @@ async def generate_batch_digest(
         "market_headlines": [
             {"symbol": i["symbol"], "name": i["name"], "title": i["title"],
              "mentions": json.loads(i.get("payload_json") or "{}").get("mentions", 1)}
-            for i in items if i["kind"] == "market_headline"
+            for i in items if i["kind"] == "market_headline" and i["is_new"]
         ][:12],
         "holding_news": [
             {"symbol": i["symbol"], "title": i["title"],

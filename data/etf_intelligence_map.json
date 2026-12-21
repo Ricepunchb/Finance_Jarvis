@@ -291,11 +291,11 @@
     "type": "THEMATIC",
     "anchors": [
       "ISRG",
-      "6954.T",
-      "6861.T"
+      "NVDA",
+      "SYM"
     ],
     "theme": "Technology",
-    "name": "Global X Robotics & Artificial ",
+    "name": "Global X Robotics & Artificial Intelligence ETF",
     "auto_discovered": true
   },
   "379810": {
@@ -323,37 +323,46 @@
     "dynamic": true
   },
   "449450": {
-    "type": "BROAD_INDEX",
-    "macro_driven": true,
+    "type": "THEMATIC",
+    "anchors": [
+      "012450",
+      "079550",
+      "047810"
+    ],
+    "theme": "K-Defense",
     "name": "PLUS K방산",
     "dynamic": true
   },
   "463250": {
-    "type": "BROAD_INDEX",
-    "macro_driven": true,
+    "type": "THEMATIC",
+    "anchors": [
+      "012450",
+      "079550",
+      "047810"
+    ],
+    "theme": "K-Defense",
     "name": "TIGER K방산&우주",
     "dynamic": true
   },
   "CHPY": {
-    "type": "BROAD_INDEX",
-    "macro_driven": true,
-    "name": "YieldMax Semiconductor Portfoli",
-    "auto_discovered": true
-  },
-  "FBY": {
-    "type": "BROAD_INDEX",
-    "macro_driven": true,
-    "name": "YieldMax META Option Income Str",
-    "auto_discovered": true
-  },
-  "SDTY": {
     "type": "THEMATIC",
     "anchors": [
-      "FGXXX"
+      "NVDA",
+      "AVGO",
+      "TSM"
     ],
-    "theme": "Derivative Income",
-    "name": "YieldMax S&P 500 0DTE Covered C",
-    "auto_discovered": true
+    "theme": "Semiconductors",
+    "name": "YieldMax Semiconductor Portfolio Option Income ETF"
+  },
+  "FBY": {
+    "type": "SINGLE_STOCK",
+    "underlying": "META",
+    "name": "YieldMax META Option Income Strategy ETF"
+  },
+  "SDTY": {
+    "type": "BROAD_INDEX",
+    "macro_driven": true,
+    "name": "YieldMax S&P 500 0DTE Covered Call Strategy ETF"
   },
   "XDTE": {
     "type": "BROAD_INDEX",

@@ -118,9 +118,10 @@ async def resolve_channel_id_from_handle(session: aiohttp.ClientSession, handle_
                 return None
             html_text = await resp.text(errors="ignore")
             for pattern in (
-                r'"channelId"\s*:\s*"(UC[A-Za-z0-9_-]{20,26})"',
+                r'<link\s+rel=["\']canonical["\']\s+href=["\']https://www\.youtube\.com/channel/(UC[A-Za-z0-9_-]{20,26})["\']',
+                r'<meta\s+itemprop=["\']channelId["\']\s+content=["\'](UC[A-Za-z0-9_-]{20,26})["\']',
                 r'"externalId"\s*:\s*"(UC[A-Za-z0-9_-]{20,26})"',
-                r'youtube\.com/channel/(UC[A-Za-z0-9_-]{20,26})',
+                r'"browseId"\s*:\s*"(UC[A-Za-z0-9_-]{20,26})"',
             ):
                 m = re.search(pattern, html_text)
                 if m:
@@ -137,13 +138,17 @@ def _try_fetch_transcript_sync(video_id: str) -> Optional[str]:
     except ImportError:
         return None
     try:
-        api = YouTubeTranscriptApi()
-        if hasattr(api, "fetch"):
+        import requests
+
+        class TranscriptSession(requests.Session):
+            def request(self, method, url, **kwargs):
+                kwargs["timeout"] = (3, 5)
+                return super().request(method, url, **kwargs)
+
+        with TranscriptSession() as session:
+            api = YouTubeTranscriptApi(http_client=session)
             snippets = api.fetch(video_id, languages=["ko", "en"])
-            text = " ".join(getattr(s, "text", "") for s in snippets)
-        else:
-            snippets = YouTubeTranscriptApi.get_transcript(video_id, languages=["ko", "en"])
-            text = " ".join(s.get("text", "") for s in snippets)
+            text = " ".join(s.text for s in snippets)
         return re.sub(r"\s+", " ", text).strip()[:2500] or None
     except Exception:
         return None
@@ -250,7 +255,10 @@ async def fetch_channel_videos(
         if mg is not None:
             desc = (mg.findtext(f"{_MEDIA_NS}description") or "").strip()
 
-        transcript = await asyncio.to_thread(_try_fetch_transcript_sync, vid)
+        try:
+            transcript = await asyncio.wait_for(asyncio.to_thread(_try_fetch_transcript_sync, vid), 10)
+        except TimeoutError:
+            transcript = None
         body_text = transcript or desc
         sig = extract_claim_signals(title, body_text, role=channel.get("role", "narrative"))
 

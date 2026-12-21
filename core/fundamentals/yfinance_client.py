@@ -128,6 +128,8 @@ def fetch_recent_news_yfinance(ticker: str, max_items: int = 5) -> List[Dict[str
             except Exception:
                 pass
         articles = []
+        import hashlib
+        from datetime import datetime
         for item in raw_news[:max_items]:
             content = item.get("content") or item
             title = content.get("title") or item.get("title") or ""
@@ -135,16 +137,22 @@ def fetch_recent_news_yfinance(ticker: str, max_items: int = 5) -> List[Dict[str
                 continue
             canonical_url = content.get("canonicalUrl", {}).get("url") if isinstance(content.get("canonicalUrl"), dict) else item.get("link")
             pub_time = content.get("pubDate") or item.get("providerPublishTime")
-            # epoch float 변환
+            # epoch float 또는 ISO-8601 문자열 변환
             published_at = None
             if isinstance(pub_time, (int, float)):
                 published_at = float(pub_time)
+            elif isinstance(pub_time, str) and pub_time.strip():
+                try:
+                    published_at = datetime.fromisoformat(pub_time.strip().replace("Z", "+00:00")).timestamp()
+                except ValueError:
+                    published_at = None
 
             summary = content.get("summary") or item.get("summary") or ""
+            fallback_url = f"https://finance.yahoo.com/quote/{clean_ticker}#t={hashlib.sha1(title.encode('utf-8')).hexdigest()[:12]}"
             articles.append({
                 "symbol": clean_ticker,
                 "source": "yfinance_news",
-                "url": canonical_url or f"https://finance.yahoo.com/quote/{clean_ticker}",
+                "url": canonical_url or fallback_url,
                 "title": title,
                 "summary": summary,
                 "published_at": published_at,

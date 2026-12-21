@@ -69,6 +69,7 @@ def fetch_overseas_consensus(ticker: str, exchange: Optional[str] = None) -> Dic
 
     target_mean = _to_float(consensus_data.get("priceTargetMean"))
     recomm_mean = _to_float(consensus_data.get("recommMean"))
+    recomm_source: Optional[str] = "naver" if recomm_mean is not None else None
     last_close = _to_float(basic_data.get("closePrice")) or _to_float(basic_data.get("closePriceRaw"))
     w52_high = _to_float(total_infos.get("highPriceOf52Weeks"))
     w52_low = _to_float(total_infos.get("lowPriceOf52Weeks"))
@@ -87,6 +88,8 @@ def fetch_overseas_consensus(ticker: str, exchange: Optional[str] = None) -> Dic
                 target_mean = yf_data.get("target_price_mean")
             if recomm_mean is None and not is_etf:
                 recomm_mean = yf_data.get("recomm_mean")
+                if recomm_mean is not None:
+                    recomm_source = "yfinance"
             if last_close is None:
                 last_close = yf_data.get("last_close")
             if w52_high is None:
@@ -104,6 +107,7 @@ def fetch_overseas_consensus(ticker: str, exchange: Optional[str] = None) -> Dic
         "symbol": clean_ticker,
         "target_price_mean": target_mean,
         "recomm_mean": recomm_mean,
+        "recomm_source": recomm_source,
         "per": per,
         "pbr": pbr,
         "w52_high": w52_high,
@@ -148,7 +152,9 @@ def fetch_overseas_research(ticker: str, exchange: Optional[str] = None) -> List
 
     reports: List[Dict[str, Any]] = []
 
-    # 1. 네이버 모닝스타 리포트 조회
+    # 1. 네이버 모닝스타 리포트 조회 (최근 365일 이내만 유효 — 2022년 중단 리포트가 yfinance 폴백을 막지 않도록 필터링)
+    from datetime import datetime, timedelta
+    cutoff_ymd = (datetime.now() - timedelta(days=365)).strftime("%Y%m%d")
     try:
         resp = requests.get(_RESEARCH_API_URL.format(reuters_code=reuters_code), headers=_HEADERS, timeout=_TIMEOUT_SEC)
         if resp.status_code == 200 and resp.text.strip():
@@ -156,11 +162,14 @@ def fetch_overseas_research(ticker: str, exchange: Optional[str] = None) -> List
             for r in raw_reports:
                 if not isinstance(r, dict):
                     continue
+                raw_date = (r.get("analystNotePublishDate") or r.get("contentThesisPublishDate") or "").replace(".", "").replace("-", "").strip()
+                if not raw_date or len(raw_date) < 8 or raw_date[:8] < cutoff_ymd:
+                    continue
                 reports.append({
                     "symbol": clean_ticker,
                     "broker": "Morningstar",
                     "title": r.get("title") or "Morningstar Research",
-                    "date": (r.get("analystNotePublishDate") or r.get("contentThesisPublishDate") or "").replace(".", ""),
+                    "date": raw_date[:8],
                     "fair_value": _to_float(r.get("fairValue")),
                     "rating": r.get("rating"),
                     "economic_moat": (r.get("economicMoatType") or {}).get("name") if isinstance(r.get("economicMoatType"), dict) else None,

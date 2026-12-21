@@ -255,7 +255,7 @@ def _classify_market_signal(series_id: str, value: float, z_score: Optional[floa
         if value < -0.5:
             return "WARNING"
         return "POSITIVE" if value > 0.2 else "NEUTRAL"
-    if series_id in ("YF_WTI", "YF_DBA"):
+    if series_id in ("YF_WTI", "YF_AGRI"):
         if (series_id == "YF_WTI" and value >= 95) or z >= 2.0:
             return "DANGER"
         if (series_id == "YF_WTI" and value >= 82) or z >= 1.2:

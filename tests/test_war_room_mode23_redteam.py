@@ -390,7 +390,7 @@ def test_redteam_shadow_scorecard_exit_direction_and_yf_failure(tmp_path, monkey
                 },
             )
 
-            def _fake_fetch(sym: str, mkt: str):
+            def _fake_fetch(sym: str, mkt: str, due_date):
                 if sym == "AAA":
                     return 105.0
                 if sym == "BBB":

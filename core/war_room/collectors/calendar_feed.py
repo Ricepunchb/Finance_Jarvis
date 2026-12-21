@@ -130,6 +130,8 @@ def build_recurring_macro_calendar(anchor_date: Optional[date] = None, months_ah
             )
 
     # 2. 월별 반복 거시 지표 (NFP 첫째 금요일, CPI 둘째 수요일 근사, Core PCE 마지막 금요일, 금통위)
+    from core.utils.us_calendar import is_us_trading_day
+
     y, m = today.year, today.month
     for offset in range(-1, months_ahead + 2):
         total_m = (y * 12 + (m - 1)) + offset
@@ -137,8 +139,10 @@ def build_recurring_macro_calendar(anchor_date: Optional[date] = None, months_ah
         tm += 1
         ym_tag = f"{ty}-{tm:02d}"
 
-        # 미국 비농업고용(NFP): 매월 첫째 금요일
+        # 미국 비농업고용(NFP): 매월 첫째 금요일 (신정 등 미국 휴장일이면 다음 주 금요일로 이연)
         nfp_d = _nth_weekday(ty, tm, 4, 1)
+        if not is_us_trading_day(nfp_d):
+            nfp_d += timedelta(days=7)
         if start_window <= nfp_d <= end_window:
             events.append(
                 {
@@ -154,10 +158,12 @@ def build_recurring_macro_calendar(anchor_date: Optional[date] = None, months_ah
                 }
             )
 
-        # 미국 CPI: 매월 둘째 주 수요일 근사 (10~15일 사이)
+        # 미국 CPI: 매월 둘째 주 수요일 근사 (10~15일 사이, 휴장일 시 익영업일)
         cpi_d = _nth_weekday(ty, tm, 2, 2)
         if cpi_d.day < 10:
             cpi_d += timedelta(days=7)
+        while not is_us_trading_day(cpi_d):
+            cpi_d += timedelta(days=1)
         if start_window <= cpi_d <= end_window:
             events.append(
                 {
@@ -173,8 +179,10 @@ def build_recurring_macro_calendar(anchor_date: Optional[date] = None, months_ah
                 }
             )
 
-        # 미국 Core PCE: 매월 마지막 금요일
+        # 미국 Core PCE: 매월 마지막 금요일 (성탄절 등 휴장일 시 직전 영업일로 순연)
         pce_d = _last_weekday(ty, tm, 4)
+        while not is_us_trading_day(pce_d):
+            pce_d -= timedelta(days=1)
         if start_window <= pce_d <= end_window:
             events.append(
                 {
@@ -266,12 +274,15 @@ def _collect_yfinance_earnings_calendar_sync(anchor_date: Optional[date] = None)
     return out
 
 
-async def _collect_finnhub_macro_calendar() -> List[Dict[str, Any]]:
+async def _collect_finnhub_macro_calendar(health: Optional[dict] = None) -> List[Dict[str, Any]]:
     """FINNHUB_API_KEY가 설정된 경우 월가 예상치(컨센서스)가 포함된 거시 일정을 보강한다."""
+    health = {} if health is None else health
+    health["status"] = "missing_key"
     api_key = resolve_war_room_api_key("FINNHUB_API_KEY")
     if not api_key:
         return []
 
+    health["status"] = "error"
     today = date.today()
     from_d = (today - timedelta(days=7)).isoformat()
     to_d = (today + timedelta(days=30)).isoformat()
@@ -283,10 +294,13 @@ async def _collect_finnhub_macro_calendar() -> List[Dict[str, Any]]:
                 url, headers={"X-Finnhub-Token": api_key}, timeout=aiohttp.ClientTimeout(total=12),
             ) as resp:
                 if resp.status != 200:
+                    health["status"] = f"HTTP {resp.status}"
                     logger.warning("[war_room] Finnhub 거시 캘린더 HTTP %s", resp.status)
                     return []
                 data = await resp.json(content_type=None)
-                for item in (data.get("economicCalendar") or []):
+                if not isinstance(data.get("economicCalendar"), list):
+                    return []
+                for item in data["economicCalendar"]:
                     country = str(item.get("country") or "").upper()
                     if country not in ("US", "KR", "JP", "EU", "CN"):
                         continue
@@ -305,8 +319,15 @@ async def _collect_finnhub_macro_calendar() -> List[Dict[str, Any]]:
                     ev_date = ev_time[:10] if len(ev_time) >= 10 else today.isoformat()
                     key_prefix = f"finnhub:{country}:{ev_date}:"
                     legacy_key = key_prefix + ev_name[:30]
-                    is_price_release = "cpi" in ev_name.lower() or "pce" in ev_name.lower()
-                    category = watched_category or ("INFLATION" if is_price_release else "CENTRAL_BANK")
+                    ev_lower = ev_name.lower()
+                    is_price_release = "cpi" in ev_lower or "pce" in ev_lower
+                    is_central_bank = any(
+                        kw in ev_lower
+                        for kw in ("fomc", "federal reserve", "fed interest", "fed rate", "boj", "ecb", "bok", "bank of korea")
+                    )
+                    category = watched_category or (
+                        "INFLATION" if is_price_release else ("CENTRAL_BANK" if is_central_bank else "MACRO")
+                    )
                     values = {
                         field: str(item[key]) if item.get(key) is not None else ""
                         for field, key in (("consensus_value", "estimate"), ("previous_value", "prev"), ("actual_value", "actual"))
@@ -322,19 +343,21 @@ async def _collect_finnhub_macro_calendar() -> List[Dict[str, Any]]:
                             "title": f"[{country}] {ev_name}",
                             "importance": "HIGH" if is_high else "MEDIUM",
                             **values,
-                            "scenarios": SCENARIO_TEMPLATES["CPI"] if watched_category in (None, "INFLATION") else {},
+                            "scenarios": SCENARIO_TEMPLATES["CPI"] if (is_price_release or watched_category == "INFLATION") else {},
                             "source": "finnhub",
                         }
                     )
-    except Exception as e:
-        logger.debug(f"[war_room] Finnhub 캘린더 조회 스킵: {e}")
+    except Exception:
+        logger.warning("Finnhub 캘린더 조회 실패", exc_info=True)
+    else:
+        health["status"] = "ok" if events else "empty"
     return events
 
 
-async def collect_calendar_events(*, include_earnings: bool = True) -> List[Dict[str, Any]]:
+async def collect_calendar_events(*, include_earnings: bool = True, health: Optional[dict] = None) -> List[Dict[str, Any]]:
     """정기 거시 캘린더 + (선택)yfinance 실적 일정 + 선택적 Finnhub 컨센서스를 통합 반환한다."""
     base = build_recurring_macro_calendar()
-    tasks: List[Any] = [_collect_finnhub_macro_calendar()]
+    tasks: List[Any] = [_collect_finnhub_macro_calendar(health)]
     if include_earnings:
         tasks.append(asyncio.to_thread(_collect_yfinance_earnings_calendar_sync))
     results = await asyncio.gather(*tasks, return_exceptions=True)

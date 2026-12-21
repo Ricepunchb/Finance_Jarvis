@@ -105,6 +105,12 @@ CREATE TABLE IF NOT EXISTS war_room_youtube_claims (
 CREATE INDEX IF NOT EXISTS idx_wr_yt_claims_pub
     ON war_room_youtube_claims(published_at DESC);
 
+CREATE TABLE IF NOT EXISTS war_room_transcript_attempts (
+    video_id TEXT PRIMARY KEY,
+    attempts INTEGER NOT NULL,
+    last_try REAL NOT NULL
+);
+
 -- 5. 이벤트 캘린더 (FOMC, 금통위, CPI, 고용, 주요 실적 D-Day 및 3대 시나리오)
 CREATE TABLE IF NOT EXISTS war_room_calendar_events (
     event_key TEXT PRIMARY KEY,
@@ -575,13 +581,17 @@ async def upsert_youtube_claims(conn: aiosqlite.Connection, claims: List[Dict[st
                 crowd_stance, verdict, verdict_reason, counter_data_json, created_at
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(video_id) DO UPDATE SET
+                transcript_source=excluded.transcript_source,
                 claim_summary=excluded.claim_summary,
                 cited_metrics_json=excluded.cited_metrics_json,
                 hype_score=excluded.hype_score,
                 crowd_stance=excluded.crowd_stance,
                 verdict=excluded.verdict,
                 verdict_reason=excluded.verdict_reason,
-                counter_data_json=excluded.counter_data_json
+                counter_data_json=CASE WHEN excluded.counter_data_json='{}'
+                    THEN war_room_youtube_claims.counter_data_json ELSE excluded.counter_data_json END
+            WHERE war_room_youtube_claims.transcript_source<>'transcript'
+               OR excluded.transcript_source='transcript'
             """,
             (
                 c["video_id"],

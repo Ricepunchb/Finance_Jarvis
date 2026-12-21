@@ -25,6 +25,7 @@ import streamlit as st
 from core.config import settings
 from core.intel import db as intel_db
 from core.war_room import db as wr_db
+from core.war_room.youtube_review import review_reason
 from core.war_room.api_keys import get_api_integration_status
 from core.war_room.collectors.youtube_monitor import parse_youtube_input
 from core.war_room.models import (
@@ -97,6 +98,14 @@ async def _load_war_room_snapshot() -> Dict[str, Any]:
         shocks = await wr_db.list_shock_events(conn, limit=60, lookback_days=14)
         channels = await wr_db.list_youtube_channels(conn, only_enabled=False)
         yt_claims = await wr_db.list_youtube_claims(conn, limit=40, lookback_days=14)
+        coverage = await conn.execute("""
+            SELECT COUNT(*), COUNT(DISTINCT channel_key),
+              COUNT(*) FILTER(WHERE transcript_source='transcript'), COALESCE(SUM(attempts),0)
+            FROM war_room_youtube_claims LEFT JOIN war_room_transcript_attempts USING(video_id)
+            WHERE published_at>=unixepoch()-604800
+        """)
+        yt_coverage = tuple(await coverage.fetchone())
+        finnhub_status = await intel_db.get_daemon_state(conn, "war_room_finnhub_status")
         cal_start = date.today().isoformat()
         calendar_events = await wr_db.list_calendar_events(conn, start_date=cal_start, limit=60)
         forecasts = await wr_db.list_forecasts(conn, limit=60)
@@ -110,7 +119,9 @@ async def _load_war_room_snapshot() -> Dict[str, Any]:
         "shocks": shocks,
         "channels": channels,
         "yt_claims": yt_claims,
+        "yt_coverage": yt_coverage,
         "calendar_events": calendar_events,
+        "finnhub_status": finnhub_status,
         "forecasts": forecasts,
         "shadow_events": shadow_events,
     }
@@ -526,7 +537,7 @@ with tab1:
         for ev in filtered_shocks[:25]:
             dom_ko = SHOCK_DOMAINS.get(ev.get("domain", ""), ev.get("domain", ""))
             v_code = str(ev.get("verdict") or "UNVERIFIED")
-            v_ko = VERDICT_LABELS_KO.get(v_code, v_code)
+            v_ko = "과거 방향 일치 · 수치 미검증" if v_code == "FACT_ALIGNED" else VERDICT_LABELS_KO.get(v_code, v_code)
             syms = ev.get("affected_symbols") or []
             sym_badge = f" · 보유종목 영향: `{', '.join(syms)}`" if syms else ""
 
@@ -565,6 +576,14 @@ with tab1:
 # ==============================================================================
 with tab2:
     cal_events = data["calendar_events"]
+    feed_status = data.get("finnhub_status")
+    if feed_status and feed_status != "ok":
+        labels = {"missing_key": "API 키 미설정", "empty": "대상 일정 없음", "error": "조회 실패"}
+        st.caption(f"Finnhub 예상치 수집 · {labels.get(feed_status, feed_status)}")
+    macro_events = [e for e in cal_events if e.get("category") != "EARNINGS"]
+    with_consensus = sum(bool(str(e.get("consensus_value") or "").strip()) for e in macro_events)
+    if macro_events and with_consensus < len(macro_events):
+        st.warning(f"거시 일정 {len(macro_events)}건 중 예상치 {with_consensus}건 제공 · 빈 값은 미수집입니다.")
     if not cal_events:
         st.info("등록된 이벤트 일정이 없습니다. 상단의 '전체 전략 스캔 실행'을 눌러 일정을 채워주세요.")
     else:
@@ -723,6 +742,17 @@ with tab3:
     if not yt_claims:
         st.info("수집된 유튜브 영상 팩트체크 기록이 아직 없습니다. 상단의 '전체 전략 스캔 실행'을 눌러주세요.")
     else:
+        from importlib.util import find_spec
+        if find_spec("youtube_transcript_api") is None:
+            st.caption("자막 모듈 미설치 · 제목과 설명만 사용 중")
+        samples, channels, transcripts, attempts = data["yt_coverage"]
+        st.caption(f"7일 표본 {samples}건 · {channels}개 채널 동일 가중 · 자막 {transcripts}건 · 재시도 {attempts}회")
+        st.caption("거시 지표와 영상의 방향을 비교합니다. 개별 발언의 수치와 기준일은 별도 확인이 필요합니다.")
+        pending = [c for c in yt_claims if c.get("verdict") == "UNVERIFIED"]
+        cited_count = sum(bool(c.get("cited_metrics")) for c in pending)
+        st.caption(f"최근 {len(yt_claims)}건 중 미검증 {len(pending)}건 · 지표 언급 {cited_count}건")
+        if st.checkbox("지표를 언급한 미검증 영상만 보기"):
+            yt_claims = [c for c in pending if c.get("cited_metrics")]
         for cl in yt_claims[:20]:
             v_code = str(cl.get("verdict") or "UNVERIFIED")
             v_ko = VERDICT_LABELS_KO.get(v_code, v_code)
@@ -743,7 +773,7 @@ with tab3:
                     """
                 )
                 st.markdown(_safe_markdown_link(str(cl.get("title") or ""), str(cl.get("url") or "")))
-                st.caption(f"팩트체크 판정: {cl.get('verdict_reason', '')}")
+                st.caption(review_reason(cl) if v_code == "UNVERIFIED" else cl.get("verdict_reason", ""))
 
 
 # ==============================================================================

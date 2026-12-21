@@ -100,18 +100,40 @@ def _w52_position_score(w52_high: Optional[float], w52_low: Optional[float], cur
     return 1.0 - 2.0 * position_pct
 
 
+def _safe_float(val: Any) -> Optional[float]:
+    if val is None or val == "":
+        return None
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return None
+
+
+def _sort_financial_ratio_rows(rows: list) -> list:
+    if not rows:
+        return []
+    return sorted(
+        rows,
+        key=lambda r: str(r.get("stac_yymm") or "") if isinstance(r, dict) else "",
+        reverse=True,
+    )
+
+
+def _quality_gate_from_values(roe: Optional[float], debt_ratio: Optional[float]) -> float:
+    if (roe is not None and roe < -10) or (debt_ratio is not None and debt_ratio > 200):
+        return 0.5
+    return 1.0
+
+
 def _quality_gate_multiplier(financial_ratio_rows: list) -> float:
     if not financial_ratio_rows:
         return 1.0
-    try:
-        latest = financial_ratio_rows[0]
-        roe = float(latest.get("roe_val") or 0)
-        debt_ratio = float(latest.get("lblt_rate") or 0)
-    except (TypeError, ValueError):
+    latest = _sort_financial_ratio_rows(financial_ratio_rows)[0]
+    if not isinstance(latest, dict):
         return 1.0
-    if roe < -10 or debt_ratio > 200:
-        return 0.5
-    return 1.0
+    roe = _safe_float(latest.get("roe_val"))
+    debt_ratio = _safe_float(latest.get("lblt_rate"))
+    return _quality_gate_from_values(roe, debt_ratio)
 
 
 async def get_valuation_signal_overseas(
@@ -124,7 +146,7 @@ async def get_valuation_signal_overseas(
     clean_sym = symbol.strip().upper()
     cached = await db.get_cached_valuation(conn, clean_sym, settings.VALUATION_CACHE_TTL_HOURS)
     if cached is not None:
-        return _cached_row_to_signal(cached)
+        return _cached_row_to_signal(cached, is_overseas=True)
 
     try:
         consensus = await asyncio.to_thread(fetch_overseas_consensus, clean_sym, exchange)
@@ -181,7 +203,7 @@ async def get_valuation_signal(
 
     cached = await db.get_cached_valuation(conn, symbol, settings.VALUATION_CACHE_TTL_HOURS)
     if cached is not None:
-        return _cached_row_to_signal(cached)
+        return _cached_row_to_signal(cached, is_overseas=False)
 
     try:
         consensus = await asyncio.to_thread(fetch_consensus, symbol)
@@ -226,10 +248,12 @@ async def get_valuation_signal(
         if score > 0:
             score *= _quality_gate_multiplier(financial_ratio_rows)
 
+        sorted_ratios = _sort_financial_ratio_rows(financial_ratio_rows)
         per = consensus.get("per")
         pbr = consensus.get("pbr")
-        roe = float(financial_ratio_rows[0].get("roe_val")) if financial_ratio_rows else None
-        debt_ratio = float(financial_ratio_rows[0].get("lblt_rate")) if financial_ratio_rows else None
+        latest_ratio = sorted_ratios[0] if sorted_ratios and isinstance(sorted_ratios[0], dict) else {}
+        roe = _safe_float(latest_ratio.get("roe_val")) if latest_ratio else None
+        debt_ratio = _safe_float(latest_ratio.get("lblt_rate")) if latest_ratio else None
 
         await db.cache_valuation(
             conn, symbol,
@@ -251,8 +275,19 @@ def _score_to_signal(score: float) -> Dict[str, Any]:
     return {"direction": direction, "strength": min(1.0, abs(score))}
 
 
-def _cached_row_to_signal(row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+def _cached_row_to_signal(row: Dict[str, Any], is_overseas: bool = False) -> Optional[Dict[str, Any]]:
     parts = []
+    if is_overseas:
+        if row.get("target_gap_pct") is not None:
+            parts.append((row["target_gap_pct"], 0.60))
+        if row.get("w52_position_pct") is not None:
+            parts.append((row["w52_position_pct"], 0.40))
+        if not parts:
+            return None
+        total_weight = sum(w for _, w in parts)
+        score = sum(s * w for s, w in parts) / total_weight
+        return _score_to_signal(score)
+
     if row.get("per_percentile") is not None:
         parts.append((row["per_percentile"], _WEIGHT_PER_PBR_PERCENTILE))
     if row.get("target_gap_pct") is not None:
@@ -263,4 +298,9 @@ def _cached_row_to_signal(row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         return None
     total_weight = sum(w for _, w in parts)
     score = sum(s * w for s, w in parts) / total_weight
+    if score > 0:
+        score *= _quality_gate_from_values(
+            _safe_float(row.get("roe")),
+            _safe_float(row.get("debt_ratio")),
+        )
     return _score_to_signal(score)

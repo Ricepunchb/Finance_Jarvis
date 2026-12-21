@@ -148,7 +148,7 @@ def evaluate_macro_regime(metrics: List[Dict[str, Any]]) -> RegimeAssessment:
         if sahm >= 0.40:
             drivers.append(f"샴의 법칙 {sahm:+.2f}%p 경보")
         us_official_growth_found = True
-    if (z_quits := _z(m, "FRED_US_JTSQUR")) is not None:
+    if (z_quits := _z(m, "FRED_US_JOLTS_QUITS")) is not None:
         us_labor.append(_clamp(z_quits * 22.0, -60, 60))
         us_official_growth_found = True
 
