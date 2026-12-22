@@ -681,7 +681,7 @@ async def is_active_weight_from_proposer(
 
 
 async def finish_symbol_removal(
-    conn: aiosqlite.Connection, symbol: str, *, zero_since: Optional[float] = None,
+    conn: aiosqlite.Connection, symbol: str, *, zero_since: Optional[float] = None, commit: bool = True,
 ) -> bool:
     """포트폴리오에서 완전히 제거: 비활성화 + 목표비중 삭제. 이력(target_weights/decision_log)은 보존."""
     if zero_since is not None:
@@ -693,7 +693,8 @@ async def finish_symbol_removal(
             (symbol, zero_since, symbol, zero_since),
         )
         if not cur.rowcount:
-            await conn.commit()
+            if commit:
+                await conn.commit()
             return False
     else:
         await conn.execute("DELETE FROM active_target_weights WHERE symbol = ?", (symbol,))
@@ -706,7 +707,8 @@ async def finish_symbol_removal(
         "DELETE FROM us_news_watchlist WHERE symbol = ? AND source = 'portfolio'",
         (symbol.strip().upper(),),
     )
-    await conn.commit()
+    if commit:
+        await conn.commit()
     return True
 
 

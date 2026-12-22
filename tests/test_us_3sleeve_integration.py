@@ -69,7 +69,7 @@ def test_env_meritz_loads_user_core_3sleeve_params_without_affecting_kr_defaults
     assert ms.US_SGOV_FLOOR_PCT == 0.05
     assert ms.US_CORE_WEIGHT_MODE == "user_weights"
     assert ms.US_BREADTH_DEFENSIVE_THRESHOLD == 0.30
-    assert ms.US_REBALANCE_TRADING_DAYS == 20
+    assert ms.US_REBALANCE_TRADING_DAYS == (30 if ms.US_MANAGED_ALLOCATION else 20)
     assert ms.US_INCOME_TOP_K == 2
     assert ms.US_INCOME_NAV_BREAK_PCT == 0.96
     assert ms.US_INCOME_STOP_LOSS_TR_PCT == 0.06
@@ -177,6 +177,7 @@ def test_live_pipeline_onboarding_preserve_universe_and_sgov_parking(monkeypatch
     -> 리밸런싱 계획(0% 인컴 전량 매도 + 유휴 달러 SGOV 자동 파킹)의 유기적 연동을 검증."""
     from core.us_market import rebalance as us_reb
 
+    monkeypatch.setattr(settings, "US_MANAGED_ALLOCATION", False)  # legacy SGOV parking
     monkeypatch.setattr(settings, "DOMESTIC_ONLY", False)
     monkeypatch.setattr(settings, "BROKER", "meritz")
     monkeypatch.setattr(settings, "US_THREE_SLEEVE_ENABLED", True)

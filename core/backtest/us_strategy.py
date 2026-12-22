@@ -12,6 +12,7 @@ from typing import Dict, List, Optional
 import math
 import pandas as pd
 
+from core import profit_protection as pp
 from core.backtest.engine import BacktestResult, DailySnapshot, Position, TradeRecord
 from core.us_market.strategy import (
     CASH_PARKING_ETFS,
@@ -247,6 +248,9 @@ def run_us_three_sleeve_backtest(
     div_tax_rate: float = 0.0,
     config: USThreeSleeveConfig = DEFAULT_US_THREE_SLEEVE_CONFIG,
     macro_signals_by_date: Optional[Dict[str, Dict[str, Any]]] = None,
+    profit_flags: str = "",
+    core_risk: tuple[float, float, int] | None = None,
+    full_stop: bool = False,
 ) -> BacktestResult:
     """User Core 3-Sleeve (코어 65% + NAV-가드 인컴 30% + SGOV 쉴드 5%~35%) 순수 USD 백테스트 실행기.
 
@@ -332,6 +336,9 @@ def run_us_three_sleeve_backtest(
     prev_is_def: Optional[bool] = None
     days_since_rebal = 999
 
+    pause = {}
+    stopped_until = {}
+
     def _sell(sym: str, s_qty: float, c_p: float, dt_str: str, reason: str):
         nonlocal cash
         if sym not in positions:
@@ -347,6 +354,8 @@ def run_us_three_sleeve_backtest(
         cost_part = pos.avg_price * s_qty
         rpnl = net_p - cost_part
         ret_pct = ((net_p / cost_part) - 1.0) * 100.0 if cost_part > 0 else 0.0
+        if "1" in profit_flags and reason in pp.PROFITS:
+            pause[sym] = pp.blocked_through(pd.Timestamp(dt_str).date(), True)
         cash += net_p
         pos.qty -= s_qty
         if pos.qty <= 0:
@@ -356,6 +365,10 @@ def run_us_three_sleeve_backtest(
 
     def _buy(sym: str, budget: float, c_p: float, s_p: float, dt_str: str, reason: str):
         nonlocal cash
+        if sym in stopped_until and pd.Timestamp(dt_str) < stopped_until[sym]:
+            return
+        if sym in pause and pd.Timestamp(dt_str).date() <= pause[sym]:
+            return
         if pd.isna(s_p) or pd.isna(c_p) or min(s_p, c_p) <= 0:
             return
         exec_p = c_p * (1.0 + slippage_pct)
@@ -404,6 +417,28 @@ def run_us_three_sleeve_backtest(
         regime_flipped = prev_is_def is not None and is_def != prev_is_def
         prev_is_def = is_def
 
+        if core_risk:
+            from core.us_market.allocation import risk_trim, loss_zone
+            cap, stop, days = core_risk
+            prior_equity = snapshots[-1].total_equity if snapshots else cash
+            for s in list(positions):
+                if s not in core_syms:
+                    continue
+                prior, opening = close_df.loc[prev, s], open_df.loc[dt, s]
+                if not (prior > 0 and opening > 0):
+                    continue
+                pos = positions[s]
+                if full_stop and loss_zone(prior, pos.avg_price, stop):
+                    _sell(s, pos.qty, opening, cur_date_str, "STOP_LOSS")
+                    stopped_until[s] = dt + pd.Timedelta(days=days)
+                else:
+                    trim, reason = risk_trim(pos.qty, prior, pos.avg_price, prior_equity, cap, stop)
+                    if loss_zone(prior, pos.avg_price, stop):
+                        stopped_until[s] = max(stopped_until.get(s, dt), dt + pd.Timedelta(days=1))
+                    if trim:
+                        _sell(s, trim, opening, cur_date_str, reason)
+                        stopped_until[s] = dt + pd.Timedelta(days=days if reason=="US_CORE_LOSS_REDUCTION" else 1)
+
         # 1A. 코어 슬리브 부분 트레일링 익절 (15% Scale-Out)
         for s in list(positions.keys()):
             if s not in core_syms:
@@ -427,7 +462,11 @@ def run_us_three_sleeve_backtest(
             gain = (st["peak_sig"] - st["entry_sig"]) / st["entry_sig"]
             drop = (s_p - st["peak_sig"]) / st["peak_sig"]
             cur_g = (s_p - st["entry_sig"]) / st["entry_sig"]
-            if gain >= arm_pct and drop <= -trail_pct and cur_g > 0.05:
+            extra, st["floor"] = pp.protect(
+                None, st["entry_sig"], st["peak_sig"], s_p, atr_v, is_up,
+                config.core_trailing_sell_ratio_uptrend, previous=st.get("floor", 0),
+                ratchet="2" in profit_flags, tighten="3" in profit_flags, core=config)
+            if extra or (gain >= arm_pct and drop <= -trail_pct and cur_g > 0.05):
                 eff_core_sell_r = float(macro_row.get("core_trailing_sell_ratio_us", config.core_trailing_sell_ratio_uptrend))
                 s_qty = max(1.0, float(int(positions[s].qty * eff_core_sell_r)))
                 _sell(s, s_qty, c_p, cur_date_str, "TRAILING_TAKE_PROFIT")
@@ -446,9 +485,13 @@ def run_us_three_sleeve_backtest(
                 continue
             st["peak_sig"] = max(st["peak_sig"], s_p)
             dec = evaluate_us_income_guard(float(close_df.loc[prev, s]), nsma, st["entry_sig"], st["peak_sig"], s_p, config=config)
+            dec, st["floor"] = pp.protect(
+                dec, st["entry_sig"], st["peak_sig"], s_p, None, bool(uptrend_df.loc[prev, s]),
+                1., previous=st.get("floor", 0), ratchet="2" in profit_flags,
+                tighten="3" in profit_flags, income=config)
             if dec is not None:
                 _sell(s, positions[s].qty, c_p, cur_date_str, dec.reason)
-                if dec.trigger_cooldown:
+                if getattr(dec, "trigger_cooldown", False):
                     sl_cooldown[s] = config.income_sl_cooldown_days
 
         # 2. 이벤트 기반 국면 전환 또는 20거래일 주기 리밸런싱
@@ -468,6 +511,9 @@ def run_us_three_sleeve_backtest(
                     else:
                         tgt_w[s] = u_w * config.core_budget
 
+            if core_risk:
+                for s in listed_core:
+                    tgt_w[s] = min(tgt_w[s], core_risk[0])
             if not is_def and inc_syms and prev in mats.score_income.index:
                 sc_row = mats.score_income.loc[prev]
                 icands = [(s, float(sc_row.get(s, -999.0))) for s in inc_syms if float(sc_row.get(s, -999.0)) > 0 and sl_cooldown[s] == 0]

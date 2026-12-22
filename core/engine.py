@@ -21,7 +21,7 @@ import aiosqlite
 
 from core import (
     db, execution, exit_guard, flow_signals, indicators, intraday, kis_domestic, kr_sell_shadow, market_regime,
-    market_stream, meritz_overseas, meta_labeling, order_manager, portfolio_risk, proxy_mapping, reconciliation, signal_engine,
+    market_stream, meritz_overseas, meta_labeling, order_manager, portfolio_risk, profit_protection, proxy_mapping, reconciliation, signal_engine,
 )
 from core.config import get_effective_domestic_only, get_effective_proxy_trading, settings
 from core.fundamentals import valuation as fundamental_valuation
@@ -34,6 +34,7 @@ from core.meritz_client import AsyncMeritzClient, MeritzApiError
 from core.meritz_websocket import MeritzWebSocketClient
 from core.news import sentiment as news_sentiment
 from core.risk import RiskManager
+from core.us_market import allocation
 from core.utils.krx_calendar import is_krx_market_open_now
 from core.utils.tick_size import adjust_to_tick_size, is_krx_etf
 from core.websocket_client import KISWebSocketClient
@@ -336,6 +337,10 @@ class TradingEngine:
                         partial_tp_taken=partial_tp_taken,
                         has_target_weight=(target_weight > 0),
                     )
+                    exit_decision = await profit_protection.apply(
+                        self.conn, event.symbol, pos, exit_decision, avg_price, peak_price, event.price,
+                        fast_atr_pct, fast_is_uptrend if fast_atr_pct is not None else None,
+                        0.5 if fast_is_uptrend or target_weight > 0 else 1.)
                     if exit_decision is not None:
                         cycle_id = await db.new_cycle(self.conn)
                         current_weight = (qty * event.price) / total_equity
@@ -487,10 +492,64 @@ class TradingEngine:
                 logger.exception("사이클 실행 중 처리되지 않은 예외 — 다음 사이클로 계속")
             if self.conn is not None:
                 await db.set_state(self.conn, "heartbeat_at", str(time.time()))
+            deadline = time.monotonic() + CYCLE_INTERVAL_SEC
+            while not self._stop_event.is_set():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                try:
+                    await asyncio.wait_for(self._stop_event.wait(),
+                                           min(300, remaining) if settings.PROFIT_FAST_SCAN else remaining)
+                except asyncio.TimeoutError:
+                    if settings.PROFIT_FAST_SCAN and deadline - time.monotonic() > 30:
+                        try:
+                            async with self._cycle_lock:
+                                await self._scan_profits()
+                        except Exception:
+                            logger.exception("추가 익절 점검 실패")
+
+    async def _scan_profits(self):
+        """Check holdings only. Never run entry, rebalance or order revision on this timer."""
+        us = self.is_meritz
+        if not (self.conn and self.risk) or self._stop_event.is_set():
+            return
+        if not (_is_us_market_open_now() if us else _is_krx_open_now()):
+            return
+        if await self.risk.is_kill_switch_active() or (us and await get_effective_domestic_only(self.conn)):
+            return
+        weights = await db.get_active_target_weights(self.conn)
+        if not weights:
+            return
+        if us:
+            balance = await meritz_overseas.get_present_balance_krw(self.client)
+            equity = float(balance["totals"].get("tot_asst_amt") or 0)
+        else:
+            balance = await kis_domestic.get_balance(self.client, strict=True)
+            equity = float(balance["summary"].get("nass_amt") or 0)
+        if equity <= 0:
+            return
+        cycle = await db.new_cycle(self.conn)
+        info = await db.get_portfolio_symbol_info(self.conn)
+        for h in balance["holdings"]:
+            if self._stop_event.is_set() or await self.risk.is_kill_switch_active():
+                break
+            symbol = h.get("pdno")
+            if not symbol or float(h.get("cblc_qty13" if us else "hldg_qty") or 0) <= 0:
+                continue
             try:
-                await asyncio.wait_for(self._stop_event.wait(), timeout=CYCLE_INTERVAL_SEC)
-            except asyncio.TimeoutError:
-                pass
+                position = await db.get_position(self.conn, symbol)
+                if not position or position["qty"] <= 0:
+                    continue
+                target = weights.get(symbol, 0.)
+                if us:
+                    exchange = info.get(symbol, {}).get("exchange") or h.get("ovrs_excg_cd")
+                    if _is_market_open("overseas", exchange):
+                        await self._process_overseas_symbol(cycle, symbol, exchange, target, h,
+                                                            equity, False, profit_only=True)
+                elif _is_krx_open_now():
+                    await self._process_symbol(cycle, symbol, target, h, equity, False, profit_only=True)
+            except Exception:
+                logger.exception("추가 익절 점검 실패 %s", symbol)
 
     async def _run_one_cycle(self) -> None:
         async with self._cycle_lock:
@@ -1030,7 +1089,7 @@ class TradingEngine:
 
     async def _process_symbol(
         self, cycle_id: int, symbol: str, target_weight: float, holding: Optional[dict],
-        total_equity: float, ws_ok: bool, winddown_liquidating: Optional[bool] = None,
+        total_equity: float, ws_ok: bool, winddown_liquidating: Optional[bool] = None, *, profit_only: bool = False,
     ) -> bool:
         """반환값: 이 종목이 VI/거래정지 상태였는지 (시장전체 이상 감지용)."""
         assert self.conn is not None and self.risk is not None
@@ -1132,6 +1191,14 @@ class TradingEngine:
                         else f"평시 강세 국면(DEFCON {wr_policy_exit.defcon_level}) 랠리 완주용 분할익절 완화"
                     ),
                 )
+            exit_decision = await profit_protection.apply(
+                self.conn, symbol, position_row, exit_decision, avg_price, peak_price, price,
+                atr_pct, is_uptrend if tech_signal else None,
+                eff_uptrend_sell_ratio if is_uptrend or target_weight > 0 else 1.)
+            if profit_only:
+                context["profit_only"] = True
+                if not exit_decision or exit_decision.reason not in profit_protection.PROFITS:
+                    return False
             context["exit_check"] = {
                 "avg_price": avg_price, "peak_price": peak_price, "atr_pct": atr_pct,
                 "is_uptrend": is_uptrend, "is_downtrend": is_downtrend,
@@ -1422,6 +1489,8 @@ class TradingEngine:
         # P1-3: 종목별 수동 개입·처분 담당자·수동 매도 후 재진입 보류 정책 검사
         if action.side == "buy":
             buy_block = await db.check_buy_blocked_by_override_policy(self.conn, symbol, market="domestic")
+            if not buy_block:
+                buy_block = await profit_protection.buy_block(self.conn, symbol, False, time.time())
             if buy_block:
                 await self._log_no_op(cycle_id, symbol, target_weight, buy_block, context)
                 return False
@@ -1556,6 +1625,7 @@ class TradingEngine:
                 self.conn, cycle_id, symbol, "sell", qty, "limit", discounted_price, exit_reason,
                 market="overseas",
                 arrival_price=price_foreign,
+                expected_target=target_weight if allocation.enabled() else None,
                 execution_style=exec_plan.urgency if exec_plan is not None else None,
                 sell_basis=eval_avg_price or 0, partial_exit=qty < context.get("qty_before", 0),
             )
@@ -1672,7 +1742,7 @@ class TradingEngine:
     async def _process_overseas_symbol(
         self, cycle_id: int, symbol: str, exchange: str, target_weight: float,
         holding: Optional[dict], total_equity: float, ws_ok: bool,
-        winddown_liquidating: Optional[bool] = None,
+        winddown_liquidating: Optional[bool] = None, *, profit_only: bool = False,
     ) -> None:
         """해외주식 처리 (현재 미국 NASD/NYSE/AMEX만 실증). VI 개념이 없어 국내와 달리
         halted 반환이 없다 — 시장전체 이상 감지는 국내 종목 수만으로 판단한다."""
@@ -1882,6 +1952,26 @@ class TradingEngine:
                     is_uptrend=is_uptrend, accumulation_mode=is_accumulation,
                     has_target_weight=(target_weight > 0),
                 )
+            if not is_cash_parking_etf:
+                tr = income_tr_snap or {}
+                core_cfg = ts_cfg if not tr else None
+                ratio = eff_us_core_sell if core_cfg else 0.5
+                exit_decision = await profit_protection.apply(
+                    self.conn, symbol, position_row, exit_decision,
+                    tr.get("entry_tr_price", eval_avg_price), tr.get("peak_tr_price", peak_price),
+                    tr.get("current_tr_price", eval_price), atr_pct, is_uptrend if tech_signal else None,
+                    ratio if is_uptrend or target_weight > 0 else 1.,
+                    us=True, core=core_cfg, income=ts_cfg if tr else None)
+            risk_qty = 0
+            if allocation.enabled() and not is_cash_parking_etf and sym_role != "TACTICAL_HIGH_BETA" and target_weight > 0:
+                risk_qty, risk_reason = allocation.risk_trim(
+                    qty, eval_price, eval_avg_price, total_equity, allocation.core_cap(), settings.STOP_LOSS_PCT)
+                if risk_qty and not profit_only:
+                    exit_decision = exit_guard.ExitDecision(risk_reason, risk_qty / qty)
+            if profit_only:
+                context["profit_only"] = True
+                if not exit_decision or exit_decision.reason not in profit_protection.PROFITS:
+                    return
             context["exit_check"] = {
                 "role": sym_role,
                 "eval_avg_price": eval_avg_price, "peak_price": peak_price, "atr_pct": atr_pct,
@@ -1894,6 +1984,13 @@ class TradingEngine:
             }
             if exit_decision is not None:
                 sell_qty = qty if exit_decision.sell_ratio >= 1.0 else max(1.0, float(int(qty * exit_decision.sell_ratio)))
+                if allocation.enabled():
+                    policy = await db.get_symbol_override_policy(self.conn, symbol)
+                    if policy and policy.get("disposal_owner") == "MANUAL":
+                        await self._log_no_op(cycle_id, symbol, target_weight, "수동 처분 종목", context)
+                        return
+                    if risk_qty and not profit_only:
+                        sell_qty = risk_qty
                 await self._submit_exit_order_overseas(
                     cycle_id, symbol, exchange, target_weight, current_weight, sell_qty,
                     price_foreign, price_krw, avg_price_krw, exit_decision.reason, context,
@@ -2107,6 +2204,20 @@ class TradingEngine:
                 )
                 return
 
+        if allocation.enabled() and target_weight > 0:
+            # One automatic allocator. Keep risk exits, target removals and income NAV checks here.
+            if (sym_role != "TACTICAL_HIGH_BETA" and winddown_liquidating is None
+                    and await allocation.automatic(self.conn)):
+                await self._log_no_op(cycle_id, symbol, target_weight, "정기 리밸런싱에서 수량 결정", context)
+                return
+            if action.side == "buy":
+                room = await allocation.buy_room(self.conn, symbol, eval_price, eval_avg_price,
+                                                 qty, total_equity, target_weight)
+                action.qty = min(room, action.qty)
+                if action.qty <= 0:
+                    await self._log_no_op(cycle_id, symbol, target_weight, "비중·손실 방어 또는 1주 미달", context)
+                    return
+
         context["action_before_recheck"] = {"side": action.side, "qty": action.qty, "reason": action.reason}
 
         # --- 해외 원주 발굴 ➔ 국내 대체 ETF 대리 매매 (Proxy Trading) ---
@@ -2214,6 +2325,8 @@ class TradingEngine:
         # P1-3: 종목별 수동 개입·처분 담당자·수동 매도 후 재진입 보류 정책 검사
         if action.side == "buy":
             buy_block = await db.check_buy_blocked_by_override_policy(self.conn, symbol, market="overseas")
+            if not buy_block:
+                buy_block = await profit_protection.buy_block(self.conn, symbol, True, time.time())
             if buy_block:
                 await self._log_no_op(cycle_id, symbol, target_weight, buy_block, context)
                 return
@@ -2248,6 +2361,7 @@ class TradingEngine:
                 self.conn, cycle_id, symbol, action.side, action.qty, "limit", clean_overseas_price,
                 action.reason, market="overseas",
                 arrival_price=price_foreign,
+                expected_target=target_weight if allocation.enabled() else None,
                 execution_style=exec_plan_ovs.urgency if exec_plan_ovs is not None else None,
                 sell_basis=eval_avg_price,
             )

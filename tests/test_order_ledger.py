@@ -121,7 +121,10 @@ def test_concurrent_notices_and_cumulative_replay(replay):
         assert (await service.report(c))["external"] == 2
 
 
-def test_uncertain_dispatch_is_never_repeated(replay):
+def test_uncertain_dispatch_is_never_repeated(replay, monkeypatch):
+    monkeypatch.setattr(settings, "BROKER", "kis")
+    monkeypatch.setattr(settings, "IS_MOCK", True)
+
     @replay
     async def run(c, day):
         iid = await db.create_order_intent(c, await db.new_cycle(c), "X", "buy", 1, "limit", 1, "test")

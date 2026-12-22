@@ -25,6 +25,7 @@ from core import db, discovery, discovery_sources, kis_domestic, portfolio_agent
 from core.ai_rebalance_guard import compute_effective_max_symbols
 from core.config import settings
 from core.kis_client import AsyncKISClient
+from core.us_market import allocation
 from core.utils.krx_calendar import is_krx_trading_day
 
 logger = logging.getLogger(__name__)
@@ -44,7 +45,9 @@ class RebalanceTrigger:
 
 
 class PortfolioScheduler:
-    def __init__(self, client: Any):
+    def __init__(self, client: Any, cycle_lock=None, ws_connected=None):
+        self.ws_connected = ws_connected
+        self.cycle_lock = cycle_lock or asyncio.Lock()
         self.client = client
         self.is_meritz = getattr(settings, "BROKER", "kis").lower() == "meritz"
         self._shadow_cache_day = None
@@ -579,7 +582,9 @@ class PortfolioScheduler:
                 from core.us_market.discovery import score_us_discovery_universe
                 from core.us_market.evolution import refresh_evolution
                 snapshot = await score_us_discovery_universe(conn, force_refresh=False)
-                await refresh_evolution(conn, snapshot, time.time(), allow_apply=await self._may_update_targets(conn))
+                async with self.cycle_lock:
+                    await refresh_evolution(conn, snapshot, time.time(),
+                                            allow_apply=await self._may_update_targets(conn), client=self.client)
             except Exception as disc_err:
                 logger.warning(f"미국장 발굴 엔진 백그라운드 스코어링 갱신 실패: {disc_err}")
 
@@ -588,12 +593,13 @@ class PortfolioScheduler:
             if await db.get_state(conn, "ai_rebalance_scheduler_enabled") != "1":
                 return
 
+            from core.us_market.client import get_us_market_status
+            market_open = get_us_market_status().get("is_regular_open")
             last_reb_check = await db.get_state(conn, "last_rebalance_trigger_check_at")
             if last_reb_check is not None and (time.time() - float(last_reb_check)) < REBALANCE_CHECK_INTERVAL_SEC:
                 return
 
-            await db.set_state(conn, "last_rebalance_trigger_check_at", str(time.time()))
-
+            # Closed hours must not consume the next regular-session execution slot.
             from core.us_market.rebalance import (
                 STATE_US_LAST_3SLEEVE_REBAL,
                 STATE_US_LAST_REGIME,
@@ -609,57 +615,72 @@ class PortfolioScheduler:
             if state_val is not None:
                 is_auto = (state_val == "1")
 
-            # 2) 미국장 3-Sleeve 이벤트 기반 Risk-Off 전환 감지 + 20거래일(≈28달력일) 정기 목표비중 갱신
+            # 미국 시장 국면 전환과 실제 거래 세션 기준으로 목표 비중을 갱신한다.
             if getattr(settings, "US_THREE_SLEEVE_ENABLED", False):
                 try:
                     last_3s_check_str = await db.get_state(conn, "us_3sleeve_last_regime_check_at")
                     last_3s_check = float(last_3s_check_str) if last_3s_check_str else 0.0
                     # 최소 4시간 간격으로 브레드스 국면 점검
                     if (time.time() - last_3s_check) >= 14400:
-                        await db.set_state(conn, "us_3sleeve_last_regime_check_at", str(time.time()))
                         diag = await propose_us_sortino_optimal_weights(conn, client=self.client, apply_immediately=False)
                         cur_regime = str(diag.get("regime") or "")
                         prev_regime = await db.get_state(conn, STATE_US_LAST_REGIME)
                         last_3s_rebal_str = await db.get_state(conn, STATE_US_LAST_3SLEEVE_REBAL)
                         last_3s_rebal = float(last_3s_rebal_str) if last_3s_rebal_str else 0.0
-                        rebal_days_cal = max(14, int(getattr(settings, "US_REBALANCE_TRADING_DAYS", 20) * 1.4))
 
                         regime_flipped = bool(prev_regime and cur_regime and prev_regime != cur_regime)
-                        periodic_due = (time.time() - last_3s_rebal) >= (rebal_days_cal * 86400)
+                        periodic_due = allocation.rebalance_due(
+                            last_3s_rebal, time.time(), settings.US_REBALANCE_TRADING_DAYS)
 
                         if regime_flipped or periodic_due:
                             trigger_lbl = f"국면 전환({prev_regime} -> {cur_regime})" if regime_flipped else f"{getattr(settings, 'US_REBALANCE_TRADING_DAYS', 20)}거래일 정기 갱신"
                             if is_auto and await self._may_update_targets(conn):
                                 # 실제 목표비중 리밸런싱 반영 (내부에서 텔레그램 리밸런싱 이벤트 알림 발송)
-                                await propose_us_sortino_optimal_weights(conn, client=self.client, apply_immediately=True)
+                                if allocation.enabled():
+                                    async with self.cycle_lock:
+                                        if not await allocation.automatic(conn) or not await self._may_update_targets(conn):
+                                            return
+                                        if not cur_regime or not diag.get("full_weights"):
+                                            raise ValueError("미국 국면 또는 목표 누락")
+                                        await allocation.apply_targets(conn, diag["full_weights"], diag["prior_weights"], cur_regime)
+                                else:
+                                    await propose_us_sortino_optimal_weights(conn, client=self.client, apply_immediately=True)
                                 logger.info(f"🇺🇸 3-Sleeve 목표비중 자동 갱신 완료 ({trigger_lbl})")
-                            else:
+                            elif not allocation.enabled():
                                 # 수동 모드에서는 단순 권고 텔레그램을 발송하지 않고 기준 상태만 기록
                                 await db.set_state(conn, STATE_US_LAST_REGIME, cur_regime)
                                 if periodic_due:
                                     await db.set_state(conn, STATE_US_LAST_3SLEEVE_REBAL, str(time.time()))
                         elif not prev_regime and cur_regime:
                             await db.set_state(conn, STATE_US_LAST_REGIME, cur_regime)
+                        await db.set_state(conn, "us_3sleeve_last_regime_check_at", str(time.time()))
                 except Exception as s3_err:
                     logger.warning(f"미국장 3-Sleeve 국면 점검 중 예외: {s3_err}")
 
-            from core.us_market.client import get_us_market_status
-            drift = await analyze_us_portfolio_drift(
-                conn, client=self.client, persist_cash_baseline=bool(get_us_market_status().get("is_regular_open"))
-            )
-            plan = build_us_rebalance_plan(drift)
-
-            if plan.items and plan.trigger_type in ("CASH_INFLOW", "BAND_DRIFT"):
-                # 단순 계획 브리핑은 발송하지 않고, 실제 리밸런싱이 집행될 때(execute_us_rebalance_plan 내부)만 텔레그램 발송
-                if is_auto:
-                    from core.us_market.client import get_us_market_status
-                    if not get_us_market_status().get("is_regular_open"):
-                        logger.info("🇺🇸 미국 정규장 외 시간 — 메리츠 자동 리밸런싱 집행 보류")
-                    else:
-                        exec_res = await execute_us_rebalance_plan(
-                            conn, plan, client=self.client, require_market_open=True
-                        )
-                        logger.info(f"🇺🇸 메리츠 포트폴리오 스케줄러 자동 리밸런싱 집행 결과: {exec_res}")
+            if not market_open:
+                return
+            async with self.cycle_lock:
+                if not await self._may_update_targets(conn) or not get_us_market_status().get("is_regular_open"):
+                    return
+                if allocation.enabled() and (await allocation.pending(conn)
+                        or await db.get_state(conn, "ledger_health") != "ok"
+                        or await conn.execute_fetchall("SELECT 1 FROM ledger_holds WHERE market='overseas' LIMIT 1")):
+                    return
+                if allocation.enabled() and settings.ENABLE_WEBSOCKET:
+                    from core.risk import RiskManager
+                    if not (self.ws_connected and self.ws_connected()) and not await RiskManager(conn).is_ws_healthy():
+                        logger.warning("체결 통신 확인 대기 중 - 자동 리밸런싱 보류")
+                        return
+                drift = await analyze_us_portfolio_drift(conn, client=self.client, persist_cash_baseline=True)
+                plan = build_us_rebalance_plan(drift)
+                if plan.status == "BLOCKED":
+                    logger.warning("미국 리밸런싱 보류 %s", plan.warning)
+                    return
+                await db.set_state(conn, "last_rebalance_trigger_check_at", str(time.time()))
+                if (plan.items and plan.trigger_type in ("CASH_INFLOW", "BAND_DRIFT", "DEFICIT_REBALANCE")
+                        and is_auto and await allocation.automatic(conn)):
+                    result = await execute_us_rebalance_plan(conn, plan, client=self.client, require_market_open=True)
+                    logger.info("메리츠 자동 리밸런싱 %s", result["status"])
         except Exception as e:
             logger.warning(f"메리츠 포트폴리오 스케줄러 틱 처리 중 예외: {e}")
         finally:

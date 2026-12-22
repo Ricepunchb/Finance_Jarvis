@@ -33,7 +33,9 @@ engine = TradingEngine()
 # TradingEngine과 별개의 라이프사이클로 도는 AI 포트폴리오 에이전트 트리거 루프.
 # engine.client를 그대로 공유한다 (KIS 토큰 재발급마다 카카오톡 알림이 가므로, 별도
 # 클라이언트를 새로 만들어 불필요한 토큰을 추가 발급받지 않기 위함).
-portfolio_scheduler = PortfolioScheduler(engine.client)
+portfolio_scheduler = PortfolioScheduler(
+    engine.client, engine._cycle_lock, lambda: engine.ws_client is not None and engine.ws_client.is_connected
+)
 from core.us_market.service import USMarketMonitorScheduler
 us_scheduler = USMarketMonitorScheduler(client=engine.client)
 
@@ -222,6 +224,15 @@ async def get_config():
         "domestic_only": is_domestic,
         "proxy_trading_enabled": is_proxy,
         "cycle_interval_sec": CYCLE_INTERVAL_SEC,
+        "us_managed_allocation": settings.US_MANAGED_ALLOCATION,
+        "us_core_position_cap": settings.US_CORE_POSITION_CAP,
+        "us_rebalance_sessions": settings.US_REBALANCE_TRADING_DAYS,
+        "profit_protection": {
+            "rebuy_pause": settings.PROFIT_REBUY_PAUSE,
+            "ratchet": settings.PROFIT_RATCHET,
+            "trend_lock": settings.PROFIT_TREND_LOCK,
+            "fast_scan": settings.PROFIT_FAST_SCAN,
+        },
         "rebalance_band_pct": settings.REBALANCE_BAND_PCT,
         "max_position_pct": settings.MAX_POSITION_PCT,
         "max_order_notional_krw": settings.MAX_ORDER_NOTIONAL_KRW,
@@ -1677,24 +1688,25 @@ async def execute_us_rebalance_endpoint(req: USRebalanceExecuteRequest):
         execute_us_rebalance_plan,
         USRebalancePlan,
     )
-    conn = await db.get_connection()
-    try:
-        client = engine.client if getattr(engine, "is_meritz", False) else None
-        drift = await analyze_us_portfolio_drift(conn, client=client)
-        plan = build_us_rebalance_plan(drift, force_inflow_rebalance=req.force_inflow_rebalance)
-        if req.plan:
-            previous = USRebalancePlan.model_validate(req.plan)
-            if previous.items != plan.items or not 0 <= time.time() - previous.created_at <= 120:
-                raise HTTPException(409, "잔고·시세 변동 또는 계획 만료 — 새 계획을 확인하세요")
-        if plan.status == "BLOCKED":
-            raise HTTPException(409, plan.warning)
+    async with engine._cycle_lock:
+        conn = await db.get_connection()
+        try:
+            client = engine.client if getattr(engine, "is_meritz", False) else None
+            drift = await analyze_us_portfolio_drift(conn, client=client)
+            plan = build_us_rebalance_plan(drift, force_inflow_rebalance=req.force_inflow_rebalance)
+            if req.plan:
+                previous = USRebalancePlan.model_validate(req.plan)
+                if previous.items != plan.items or not 0 <= time.time() - previous.created_at <= 120:
+                    raise HTTPException(409, "잔고·시세 변동 또는 계획 만료 — 새 계획을 확인하세요")
+            if plan.status == "BLOCKED":
+                raise HTTPException(409, plan.warning)
 
-        res = await execute_us_rebalance_plan(
-            conn, plan, client=client, shadow_mode=req.shadow_mode
-        )
-        return res
-    finally:
-        await conn.close()
+            res = await execute_us_rebalance_plan(
+                conn, plan, client=client, shadow_mode=req.shadow_mode
+            )
+            return res
+        finally:
+            await conn.close()
 
 
 @app.post("/us-market/rebalance/notify")

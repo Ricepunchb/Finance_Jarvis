@@ -104,6 +104,11 @@ class Settings(BaseSettings):
     TRAILING_ARM_MAX_PCT: float = 0.065          # 비추세/20일선 이탈 시 무장 기준 상한 (+6.5%, 고ATR 미무장 방지)
     TRAILING_UPTREND_ARM_MAX_PCT: float = 0.12   # 상승추세(SMA20>=SMA60 & 종가>=SMA20) 무장 기준 상한 (+12%)
     # 국장 비추세/20일선 이탈 시 수익 보전형 계단식 트레일링 바닥(Profit-Lock Ratchet)
+    # Off until the corresponding account passes historical and forward evaluation.
+    PROFIT_REBUY_PAUSE: bool = False
+    PROFIT_RATCHET: bool = False
+    PROFIT_TREND_LOCK: bool = False
+    PROFIT_FAST_SCAN: bool = False
     TRAILING_LOCK_TIER1_GAIN: float = 0.065      # 고점 +6.5% 이상 도달 후 이탈 시 고점 수익의 30% 보전
     TRAILING_LOCK_TIER1_RATIO: float = 0.30
     TRAILING_LOCK_TIER2_GAIN: float = 0.10       # 고점 +10.0% 이상 도달 후 이탈 시 고점 수익의 45% 보전
@@ -117,6 +122,8 @@ class Settings(BaseSettings):
     # --- 미국장 3-Sleeve (User Core + NAV-Guarded Income + SGOV Shield) 전용 파라미터 ---
     # 국내장 TRAILING_* 파라미터와 완전히 격리되어 상호 간섭을 원천 차단한다.
     US_THREE_SLEEVE_ENABLED: bool = False             # 메리츠 해외 프로필(.env.meritz)에서 True 활성화
+    US_MANAGED_ALLOCATION: bool = False
+    US_CORE_POSITION_CAP: float = 0.35
     US_CORE_BUDGET_PCT: float = 0.65                  # 코어 복리 슬리브 비중 (65%)
     US_INCOME_BUDGET_PCT: float = 0.30                # 고배당 인컴 슬리브 비중 (30%)
     US_SGOV_FLOOR_PCT: float = 0.05                   # 강세장 최소 SGOV 현금 쉴드 바닥 비중 (5%)

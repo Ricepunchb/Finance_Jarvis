@@ -27,6 +27,7 @@ from zoneinfo import ZoneInfo
 from pydantic import BaseModel, Field
 
 from core import db
+from core.us_market import allocation
 from core.config import settings
 from core.us_market.client import get_us_quote
 from core.us_market.surprise import strip_all_emojis
@@ -155,7 +156,7 @@ async def get_us_target_weights(conn) -> Dict[str, float]:
         pass
 
     us_weights = {k.upper(): v for k, v in active.items() if k.upper() in overseas_symbols and v > 0}
-    if not us_weights:
+    if not us_weights and not allocation.enabled():
         # 메리츠 해외 전용 계좌일 때만 초기 기본값 저장 및 반환
         for sym, w in DEFAULT_US_TARGET_WEIGHTS.items():
             prop_id = await db.propose_target_weight(
@@ -483,6 +484,11 @@ async def analyze_us_portfolio_drift(
         }
 
     targets = target_weights or await get_us_target_weights(conn)
+    managed = allocation.enabled() and target_weights is None
+    if managed:
+        allocation.check_weights(targets)
+        if {s:w for s,w in (await db.get_active_target_weights(conn)).items() if w>0} != targets:
+            raise ValueError("활성 비중과 종목 목록 불일치")
 
     # 목표 비중 총합 검증: 100%가 아닌 경우 (예: 105%) 드리프트 왜곡 방지를 위해 100%로 보정
     total_target_w = sum(targets.values()) if targets else 0.0
@@ -572,8 +578,29 @@ async def analyze_us_portfolio_drift(
     symbols = sorted(set(targets.keys()) | held_symbols | enabled_universe)
 
     # 2. 실시간 시세 비동기 수집 (yfinance 또는 client)
-    quote_tasks = [get_us_quote(sym) for sym in symbols]
-    quotes_list = await asyncio.gather(*quote_tasks, return_exceptions=True)
+    broker_exchanges = {}
+    if managed and client is not None:
+        from core.meritz_overseas import get_price
+        info = await db.get_portfolio_symbol_info(conn)
+        quotes_list = []
+        for sym in symbols:
+            hint = (holdings_dict.get(sym, {}).get("ovrs_excg_cd")
+                    or info.get(sym, {}).get("exchange") or "NASD")
+            quote = {}
+            for ex in dict.fromkeys([hint, "NASD", "NYSE", "AMEX"]):
+                try:
+                    live = await get_price(client, ex, sym)
+                    value = float(live.get("last") or 0)
+                    if math.isfinite(value) and value > 0 and live.get("currency", "USD") == "USD":
+                        quote = {"price": value, "name": live.get("name")}
+                        broker_exchanges[sym] = ex
+                        break
+                except Exception:
+                    logger.warning("메리츠 시세 확인 실패 %s %s", sym, ex)
+            quotes_list.append(quote)
+    else:
+        quote_tasks = [get_us_quote(sym) for sym in symbols]
+        quotes_list = await asyncio.gather(*quote_tasks, return_exceptions=True)
     quotes: Dict[str, float] = {}
     names: Dict[str, str] = {}
 
@@ -590,6 +617,8 @@ async def analyze_us_portfolio_drift(
     for sym, q in zip(symbols, quotes_list):
         holding = holdings_dict.get(sym, {})
         quote = q if isinstance(q, dict) else {}
+        if managed and sym not in broker_exchanges and (sym in held_symbols or targets.get(sym,0)>0):
+            missing_quotes.append(sym)
         if quote.get("name"):
             names[sym] = quote["name"]
         for raw in (quote.get("price"), holding.get("psnt_prc"), holding.get("now_pric2"),
@@ -667,6 +696,7 @@ async def analyze_us_portfolio_drift(
             except Exception:
                 pass
 
+    rooms = {}
     for sym in symbols:
         cur_val = pos_evals.get(sym, 0.0)
         cur_w = (cur_val / total_equity_usd) if total_equity_usd > 0 else 0.0
@@ -725,6 +755,24 @@ async def analyze_us_portfolio_drift(
         else:
             stat_label = "BALANCED"
 
+        if managed:
+            rooms[sym] = await allocation.buy_room(conn, sym, cur_price, avg_entry, cur_qty,
+                                                    total_equity_usd, tgt_w)
+            if tgt_w == 0 and cur_qty > 0:
+                policy = await db.get_symbol_override_policy(conn, sym)
+                stat_label = "MANUAL" if policy and policy.get("disposal_owner") == "MANUAL" else "ENGINE_EXIT"
+            elif is_income_sym:
+                stat_label = "ENGINE_INCOME"
+            elif not is_cash_sym and allocation.risk_trim(
+                    cur_qty, cur_price, avg_entry, total_equity_usd,
+                    allocation.core_cap(), settings.STOP_LOSS_PCT)[0]:
+                stat_label = "ENGINE_RISK_TRIM"
+            elif drift < 0 and (not cur_qty or stat_label == "DEFICIT"):
+                if await db.check_buy_blocked_by_override_policy(conn, sym, market="overseas"):
+                    stat_label = "REENTRY_HOLD"
+                else:
+                    stat_label = "DEFICIT" if rooms[sym] else "NO_BUY_ROOM"
+
         broker_exch = str(h_info.get("ovrs_excg_cd") or h_info.get("exchange") or "").strip().upper()
         resolved_exch = (
             broker_exch if broker_exch in ("NASD", "NYSE", "AMEX")
@@ -733,7 +781,7 @@ async def analyze_us_portfolio_drift(
         status_obj = USPositionStatus(
             symbol=sym,
             name=names.get(sym, sym),
-            exchange=resolved_exch,
+            exchange=broker_exchanges.get(sym, resolved_exch),
             qty=pos_qtys.get(sym, 0.0),
             avg_price=round(avg_entry, 2),
             current_price=round(quotes.get(sym, 0.0), 2),
@@ -750,10 +798,17 @@ async def analyze_us_portfolio_drift(
         elif stat_label == "DEFICIT":
             deficit_list.append(status_obj)
 
+    missing_quotes = sorted(set(missing_quotes))
     from core.order_safety import live_block_reason
     verified = holdings_fetched and live_cash_fetched and total_equity_usd > 0 and not missing_quotes
+    if managed and verified:
+        broker_equity = float(totals.get("tot_asst_amt") or 0)
+        verified = (math.isfinite(broker_equity) and broker_equity > 0 and
+                    abs(total_equity_usd - broker_equity) <= .03 * broker_equity)
     blocked = await live_block_reason(conn, "overseas") if not settings.SHADOW_MODE else None
     return {
+        "managed": managed,
+        "buy_rooms": rooms,
         "live_verified": verified,
         "execution_block": blocked,
         "order_shadow": settings.SHADOW_MODE,
@@ -875,19 +930,22 @@ def build_us_rebalance_plan(
         )
 
     # 매수 예산 계산 = 현재 가용 달러 + 매도 예상 회수 달러
-    buy_budget = available_usd + total_sell_usd
+    managed = drift_data.get("managed", False)
+    buy_budget = available_usd if managed else available_usd + total_sell_usd
 
     # 저비중 종목들에게 결손액(gap) 비율로 매수 예산 배분 (10일 쿨다운 중인 인컴 ETF는 매수 제외)
     from core.us_market.strategy import CASH_PARKING_ETFS
     max_notional_usd = float(getattr(settings, "MAX_ORDER_NOTIONAL_USD", 0) or 0)
     cooldown_set = {str(s).strip().upper() for s in drift_data.get("income_cooldown_symbols", [])}
-    raw_candidates = deficit_positions if deficit_positions else [p for p in positions if p.drift_pct < 0]
+    raw_candidates = deficit_positions if deficit_positions or managed else [p for p in positions if p.drift_pct < 0]
     candidates = [p for p in raw_candidates if p.symbol.strip().upper() not in cooldown_set]
     total_deficit_usd = sum(abs(p.drift_pct) * total_equity for p in candidates)
 
     if buy_budget >= 15.0 and total_deficit_usd > 0:
         # 결손액이 큰 종목 순서로 정렬
         sorted_candidates = sorted(candidates, key=lambda p: abs(p.drift_pct), reverse=True)
+        if managed:
+            sorted_candidates.sort(key=lambda p: p.symbol in CASH_PARKING_ETFS)
         remaining_budget = buy_budget
 
         for p in sorted_candidates:
@@ -913,6 +971,8 @@ def build_us_rebalance_plan(
                 # 결손액의 절반 이상을 채우는 수준이고 주문 한도 이내면 최소 1주 매수
                 buy_qty = 1
 
+            if managed:
+                buy_qty = min(buy_qty, drift_data["buy_rooms"].get(p.symbol, 0))
             if buy_qty > 0:
                 cost = round(buy_qty * p.current_price, 2)
                 if cost <= remaining_budget:
@@ -934,7 +994,7 @@ def build_us_rebalance_plan(
                     )
 
     # 3-Sleeve 유휴 달러(배당금/부분익절 잔여 현금) SGOV 자동 파킹
-    if getattr(settings, "US_THREE_SLEEVE_ENABLED", False) and getattr(settings, "US_PARK_IDLE_CASH_IN_SGOV", True):
+    if not managed and getattr(settings, "US_THREE_SLEEVE_ENABLED", False) and getattr(settings, "US_PARK_IDLE_CASH_IN_SGOV", True):
         residual_after_buys = round(available_usd + total_sell_usd - total_buy_usd, 2)
         sgov_pos = next((p for p in positions if p.symbol in CASH_PARKING_ETFS and p.current_price > 0), None)
         existing_sgov_item = next(
@@ -1068,6 +1128,23 @@ async def execute_us_rebalance_plan(
         if plan.total_equity_usd <= 0 or await RiskManager(conn).is_daily_loss_limit_hit(plan.total_equity_usd):
             return {"status": "BLOCKED", "executed_count": 0, "message": "자산 또는 일일 손실 한도 확인 필요"}
 
+    managed = allocation.enabled() and not is_shadow
+    expected = {}
+    if managed:
+        active = await db.get_active_target_weights(conn)
+        allocation.check_weights(active)
+        symbols = [it.symbol for it in plan.items]
+        expected = {p.symbol: active.get(p.symbol,0.) for p in plan.positions}
+        if (plan.warning or await allocation.pending(conn)
+                or any(w>0 and s not in expected for s,w in active.items()) or len(set(symbols)) != len(symbols)
+                or not set(symbols).issubset(expected)
+                or any(abs(expected[p.symbol]-p.target_weight) > .000051 for p in plan.positions)
+                or any(it.qty <= 0 or not math.isfinite(it.estimated_price) or it.estimated_price <= 0
+                       for it in plan.items)):
+            return {"status":"BLOCKED","executed_count":0,"message":"목표 변경 또는 중복·대기 주문"}
+        risk = RiskManager(conn)
+        remaining = plan.available_usd
+
     cycle_id = await db.new_cycle(conn)
 
     sells = [it for it in plan.items if it.action == "SELL"]
@@ -1080,6 +1157,8 @@ async def execute_us_rebalance_plan(
     for s in sells:
         intent_id = None
         try:
+            if managed and await risk.is_cooldown_active(s.symbol):
+                raise ValueError("최근 주문 대기")
             policy = await db.get_symbol_override_policy(conn, s.symbol)
             if policy and policy.get("disposal_owner") == "MANUAL":
                 failed_orders.append({
@@ -1096,6 +1175,7 @@ async def execute_us_rebalance_plan(
                     conn,
                     cycle_id=cycle_id,
                     symbol=s.symbol,
+                    expected_target=expected.get(s.symbol),
                     side="sell",
                     qty=float(s.qty),
                     order_type="limit",
@@ -1159,6 +1239,15 @@ async def execute_us_rebalance_plan(
     for b in buys:
         intent_id = None
         try:
+            if managed:
+                if await risk.is_cooldown_active(b.symbol):
+                    raise ValueError("최근 주문 또는 손절 대기")
+                pos = next(p for p in plan.positions if p.symbol == b.symbol)
+                room = await allocation.buy_room(conn, b.symbol, b.estimated_price, pos.avg_price,
+                                                 pos.qty, plan.total_equity_usd, expected[b.symbol])
+                if b.qty > room or b.qty*b.estimated_price > remaining+1e-6:
+                    raise ValueError("매수 한도 또는 원화환전 방지")
+                remaining -= b.qty*b.estimated_price
             buy_block = await db.check_buy_blocked_by_override_policy(conn, b.symbol, market="overseas")
             if buy_block:
                 failed_orders.append({"symbol": b.symbol, "action": "BUY", "error": buy_block})
@@ -1169,6 +1258,8 @@ async def execute_us_rebalance_plan(
                 chk = await get_buyable_cash(client, b.exchange, b.symbol, b.estimated_price)
                 avail_usd = float(chk.get("ovrs_ord_psbl_amt") or 0.0)
                 max_q = int(chk.get("max_ord_psbl_qty") or 0)
+                if not math.isfinite(avail_usd) or avail_usd < 0:
+                    raise ValueError("주문 가능 USD 확인 필요")
                 actual_qty = min(b.qty, max_q)
                 if actual_qty <= 0:
                     failed_orders.append({"symbol": b.symbol, "action": "BUY", "error": "가용 달러 부족"})
@@ -1181,6 +1272,7 @@ async def execute_us_rebalance_plan(
                         conn,
                         cycle_id=cycle_id,
                         symbol=b.symbol,
+                        expected_target=expected.get(b.symbol),
                         side="buy",
                         qty=float(actual_qty),
                         order_type="limit",
@@ -1223,6 +1315,7 @@ async def execute_us_rebalance_plan(
                         conn,
                         cycle_id=cycle_id,
                         symbol=b.symbol,
+                        expected_target=expected.get(b.symbol),
                         side="buy",
                         qty=float(actual_qty),
                         order_type="limit",
@@ -1346,6 +1439,11 @@ async def propose_us_sortino_optimal_weights(
             data_by_symbol[sym] = df
 
     use_3sleeve = bool(getattr(settings, "US_THREE_SLEEVE_ENABLED", False))
+    if allocation.enabled():
+        allocation.check_weights(current_weights)
+        missing = [sym for sym in symbols if sym not in data_by_symbol or len(data_by_symbol[sym]) < 15]
+        if missing:
+            raise ValueError(f"일봉 누락으로 자동 목표 갱신 보류 {missing}")
     if use_3sleeve:
         ts_cfg = get_active_us_three_sleeve_config()
         core_anchor = await get_us_core_anchor_weights(conn)

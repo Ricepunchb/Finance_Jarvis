@@ -223,10 +223,12 @@ def test_winddown_lifecycle_in_db():
     asyncio.run(run())
 
 
-def test_on_fill_triggers_reconciliation_double_check():
+def test_on_fill_triggers_reconciliation_double_check(monkeypatch):
     """웹소켓 체결통보(on_fill) 수신 시 KIS 잔고 재조회(reconcile_positions)를 호출하여 positions를 동기화하는지 검증."""
     from unittest.mock import AsyncMock, patch
     from core.engine import TradingEngine
+
+    monkeypatch.setattr(settings, "BROKER", "kis")
 
     async def run():
         async with _conn() as conn:
