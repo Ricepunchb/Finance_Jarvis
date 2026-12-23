@@ -1,9 +1,5 @@
-import os
 import tempfile
 from pathlib import Path
-from unittest.mock import MagicMock, patch
-
-import pytest
 
 from core.profile_manager import (
     _engine_run_cmd,
@@ -48,14 +44,14 @@ SHADOW_MODE=True
 
 def test_get_all_profiles_info(tmp_path, monkeypatch):
     monkeypatch.setattr("core.profile_manager.ROOT", tmp_path)
-    for name in ("isa", "mock", "real", "meritz"):
+    for name in ("isa", "real", "meritz"):
         (tmp_path / f".env.{name}").write_text(f"PROFILE_NAME={name}\n", encoding="utf-8")
     profiles = get_all_profiles_info()
     assert isinstance(profiles, list)
-    assert len(profiles) >= 4  # isa, mock, real, meritz
+    assert len(profiles) == 3
     names = [p["name"] for p in profiles]
     assert "isa" in names
-    assert "mock" in names
+    assert "mock" not in names
     assert "real" in names
     assert "meritz" in names
 
@@ -71,22 +67,15 @@ def test_get_all_profiles_info(tmp_path, monkeypatch):
     assert meritz_prof["broker"] == "meritz"
 
 
-def test_set_and_switch_profile():
-    with patch("core.profile_manager.ACTIVE_PROFILE_FILE") as mock_active_file:
-        with tempfile.NamedTemporaryFile(delete=False) as f:
-            temp_path = Path(f.name)
-        try:
-            with patch("core.profile_manager.ACTIVE_PROFILE_FILE", temp_path):
-                set_active_profile("mock")
-                assert temp_path.read_text(encoding="utf-8").strip() == "mock"
-                assert get_active_profile() == "mock"
-
-                set_active_profile("isa")
-                assert temp_path.read_text(encoding="utf-8").strip() == "isa"
-                assert get_active_profile() == "isa"
-        finally:
-            if temp_path.exists():
-                temp_path.unlink()
+def test_set_and_switch_profile(tmp_path, monkeypatch):
+    monkeypatch.setattr("core.profile_manager.ROOT", tmp_path)
+    monkeypatch.setattr("core.profile_manager.ACTIVE_PROFILE_FILE", tmp_path / ".active_profile")
+    (tmp_path / ".env.real").write_text("PROFILE_NAME=real\n")
+    assert set_active_profile("real")
+    assert get_active_profile() == "real"
+    assert not switch_profile("mock")[0]
+    assert get_active_profile() == "real"
+    assert (tmp_path / ".env").read_text() == "PROFILE_NAME=real\n"
 
 
 def test_front_run_cmd_default_and_override(monkeypatch):
@@ -118,9 +107,9 @@ def test_engine_run_cmd_reload_separation_and_host(monkeypatch):
     assert "--reload" not in cmd_live
 
     # 모의 프로필: 기본 --reload 포함
-    cmd_mock = _engine_run_cmd(8802, profile_name="mock", is_mock=True)
+    cmd_mock = _engine_run_cmd(9900, profile_name="sandbox", is_mock=True)
     assert "--host 127.0.0.1" in cmd_mock
-    assert "--port 8802" in cmd_mock
+    assert "--port 9900" in cmd_mock
     assert "--reload" in cmd_mock
 
     # 환경변수 강제 오버라이드
@@ -131,6 +120,6 @@ def test_engine_run_cmd_reload_separation_and_host(monkeypatch):
     assert "--reload" in cmd_forced_on
 
     monkeypatch.setenv("JARVIS_ENGINE_RELOAD", "false")
-    cmd_forced_off = _engine_run_cmd(8802, profile_name="mock", is_mock=True)
+    cmd_forced_off = _engine_run_cmd(9900, profile_name="sandbox", is_mock=True)
     assert "--reload" not in cmd_forced_off
 

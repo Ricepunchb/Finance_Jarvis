@@ -1,16 +1,113 @@
 """Opt-in profit protection shared by live decisions and historical replay."""
 import json
+import math
+from decimal import Decimal, ROUND_FLOOR
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from core import db, exit_guard
+from core import db, exit_guard, kis_domestic, meritz_overseas
 from core.config import settings
 from core.utils.krx_calendar import is_krx_trading_day
-from core.utils.us_calendar import is_us_trading_day
+from core.utils.us_calendar import is_us_market_open_now, is_us_trading_day
 
 TP = "TRAILING_TAKE_PROFIT"
 INCOME_TP = "INCOME_TRAILING_TP"
 PROFITS = {TP, INCOME_TP}
+KST = ZoneInfo("Asia/Seoul")
+NY = ZoneInfo("America/New_York")
+
+
+async def us_segment_start(conn, symbol, position):
+    """A partial fill resets the peak even when the sale was a portfolio trim."""
+    entry = position.get("entry_opened_at")
+    if not entry or not position.get("partial_tp_taken"):
+        return entry
+    row = await (await conn.execute(
+        """SELECT MAX(f.filled_at) FROM fills f JOIN order_intents o USING(intent_id)
+           JOIN sell_context s USING(intent_id)
+           WHERE o.symbol=? AND o.market='overseas' AND o.side='sell'
+           AND s.partial_exit=1 AND f.qty>0 AND f.filled_at>=?""", (symbol, entry),
+    )).fetchone()
+    return row[0]
+
+
+def us_bar_high(bars, start, now, minutes=1):
+    """Meritz labels candles by the end of the interval in Korean time."""
+    high = 0.
+    for bar in bars:
+        try:
+            stamp = bar["kymd"] + bar["khms"]
+            if len(stamp) != 14:
+                continue
+            end = datetime.strptime(stamp, "%Y%m%d%H%M%S").replace(tzinfo=KST)
+            begin = (end - timedelta(minutes=minutes)).astimezone(NY)
+            price = float(bar["high"])
+        except (KeyError, ValueError, TypeError):
+            continue
+        if (begin >= start and begin.date() == now.date() and end <= now
+                and is_us_market_open_now(begin) and math.isfinite(price)):
+            high = max(high, price)
+    return high
+
+
+async def us_session_high(client, exchange, symbol, start_ts, now, df, price):
+    """Accept only matching NY daily bars, or completed post-fill minutes."""
+    now = now.astimezone(NY)
+    if not start_ts or not is_us_market_open_now(now):
+        return price
+    start = datetime.fromtimestamp(start_ts, NY)
+    if (start < now.replace(hour=9, minute=30, second=0, microsecond=0)
+            and df is not None and not df.empty and "high" in df and "date" in df):
+        latest = df.iloc[-1]
+        if latest["date"].date() == now.date():
+            high = float(latest["high"])
+            if math.isfinite(high) and high >= price:
+                return high
+    bars = await meritz_overseas.get_minute_chart(client, exchange, symbol, n_min="1")
+    return max(price, us_bar_high(bars, start, now))
+
+
+def us_profit_limit(price, limit, avg, tr_factor, fee):
+    """Preserve positive estimated USD total return even at the limit price."""
+    if (not all(math.isfinite(x) and x > 0 for x in (price, limit, avg, tr_factor))
+            or tr_factor < 1 or not 0 <= fee < 1):
+        return None
+    avg_d, fee_d, factor = (Decimal(str(x)) for x in (avg, fee, tr_factor))
+    # Dividend credit is not subject to the stock trading fee.
+    breakeven = avg_d * (1 + fee_d) / (factor - fee_d)
+    tick = Decimal("0.01") if breakeven >= 1 else Decimal("0.0001")
+    floor = breakeven.quantize(tick, rounding=ROUND_FLOOR) + tick
+    candidate = max(float(floor), round(limit, 2 if limit >= 1 else 4))
+    return candidate if candidate <= price else None
+
+
+async def domestic_high(conn, client, symbol, position, quote, now):
+    """Only include highs after entry and after the most recent partial exit."""
+    price = float(quote["stck_prpr"])
+    high = float(quote.get("stck_hgpr") or 0)
+    entry = position.get("entry_opened_at")
+    if not entry or high <= max(price, position.get("peak_price_since_entry") or 0):
+        return price
+    start = entry
+    if position.get("partial_tp_taken"):
+        fill = await last_profit_fill(conn, symbol, False)
+        if not fill or fill < entry:
+            return price
+        start = fill
+    since = datetime.fromtimestamp(start, KST)
+    if since < now.replace(hour=9, minute=0, second=0, microsecond=0):
+        return high
+
+    # KIS timestamps mark the start of each minute. The fill minute can
+    # contain pre-fill trades, so use only later bars and the live quote.
+    bars = await kis_domestic.get_minute_chart_today(client, symbol, now.strftime("%H%M%S"), "N")
+    day = now.strftime("%Y%m%d")
+    cutoff = since.strftime("%H%M%S")
+    return max([price] + [
+        float(b["stck_hgpr"]) for b in bars
+        if b.get("stck_bsop_date") == day and b.get("stck_cntg_hour", "") > cutoff
+        and b.get("stck_hgpr") and float(b["stck_hgpr"]) <= high
+    ])
 
 
 def local_day(ts, us):

@@ -567,6 +567,8 @@ def compute_income_tr_prices(
     *,
     entry_opened_at: Optional[float] = None,
     persisted_peak_tr: Optional[float] = None,
+    segment_start: Optional[float] = None,
+    session_high: Optional[float] = None,
 ) -> Dict[str, float]:
     """보유 진입 시점 이후 누적 배당을 반영한 인컴 ETF Total-Return(TR) 가격 스냅샷 산출.
 
@@ -580,6 +582,7 @@ def compute_income_tr_prices(
         float(raw_peak_price or 0.0),
         float(persisted_peak_tr or 0.0),
         float(current_price or 0.0),
+        float(session_high or 0.0),
     )
     fallback = {
         "entry_tr_price": float(entry_price or 0.0),
@@ -623,7 +626,11 @@ def compute_income_tr_prices(
         tr_factor = max(1.0, r_now / r0)
         current_tr = float(current_price) * tr_factor
 
-        after = work[work["_dt"] > entry_dt]
+        # Keep dividend accrual from entry, but never restore pre-trim highs.
+        peak_start = pd.Timestamp(datetime.fromtimestamp(
+            segment_start or entry_opened_at, tz=ZoneInfo("America/New_York")
+        ).date())
+        after = work[work["_dt"] > peak_start]
         hist_peak_tr = 0.0
         if not after.empty:
             bar_factors = (after["_ratio"] / r0).clip(lower=1.0)
@@ -634,6 +641,7 @@ def compute_income_tr_prices(
             float(raw_peak_price or entry_price),
             float(persisted_peak_tr or entry_price),
             hist_peak_tr,
+            float(session_high or 0.) * tr_factor,
             current_tr,
         )
         return {

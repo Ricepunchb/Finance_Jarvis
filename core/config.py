@@ -26,18 +26,18 @@ def get_active_profile_name() -> str:
 
 _ACTIVE_PROFILE = get_active_profile_name()
 _PROFILE_ENV_PATH = _ROOT / f".env.{_ACTIVE_PROFILE}"
+if _ACTIVE_PROFILE == "mock" and not _PROFILE_ENV_PATH.is_file():
+    raise RuntimeError("종료된 모의계좌입니다. 실계좌 설정으로 전환하지 않습니다.")
 _TARGET_ENV_FILE = f".env.{_ACTIVE_PROFILE}" if _PROFILE_ENV_PATH.exists() else ".env"
 
 _DEFAULT_PROFILE_PORTS = {
     "isa": (8800, 8501),
     "real": (8801, 8502),
-    "mock": (8802, 8503),
     "meritz": (8803, 8504),
 }
 _DEFAULT_PROFILE_NAMES = {
     "isa": "ISA 절세 계좌",
     "real": "실전 일반 계좌 (수수료 무료)",
-    "mock": "모의투자 계좌",
     "meritz": "메리츠 해외 실전 계좌",
     "default": "기본 계좌",
 }

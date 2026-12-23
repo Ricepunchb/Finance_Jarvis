@@ -156,16 +156,16 @@ def main():
     subparsers.add_parser("status", help="프로필 가동 현황 요약")
 
     p_switch = subparsers.add_parser("switch", help="기본 활성 프로필 변경")
-    p_switch.add_argument("name", help="프로필 이름 (예: isa, real, mock)")
+    p_switch.add_argument("name", help="프로필 이름 (예: isa, real, meritz)")
 
     p_start = subparsers.add_parser("start", help="지정 프로필 tmux 세션 기동")
-    p_start.add_argument("name", help="프로필 이름 (예: isa, real, mock)")
+    p_start.add_argument("name", help="프로필 이름 (예: isa, real, meritz)")
 
     p_stop = subparsers.add_parser("stop", help="지정 프로필 tmux 세션 중지")
-    p_stop.add_argument("name", help="프로필 이름 (예: isa, real, mock)")
+    p_stop.add_argument("name", help="프로필 이름 (예: isa, real, meritz)")
 
     p_restart = subparsers.add_parser("restart", help="지정 프로필 tmux 세션 재기동")
-    p_restart.add_argument("name", help="프로필 이름 (예: isa, real, mock)")
+    p_restart.add_argument("name", help="프로필 이름 (예: isa, real, meritz)")
 
     subparsers.add_parser("start-all", help="마스터 데몬 + 모든 프로필 일괄 기동")
     subparsers.add_parser("stop-all", help="모든 프로필 + 마스터 데몬 일괄 정지")

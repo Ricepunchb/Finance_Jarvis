@@ -33,7 +33,7 @@ with st.sidebar:
     days = st.selectbox("분석 기간", [7, 14, 30, 60, 90], index=2, format_func=lambda d: f"최근 {d}일")
     st.toggle("상승=빨강 · 하락=파랑 (한국식)", value=True, key="korean_colors",
               help="끄면 상승=파랑 · 하락=빨강. 숫자에는 항상 +/− 부호가 함께 표시됩니다.")
-    force = st.button("데이터 새로고침", width="stretch", help="일봉 데이터를 다시 조회합니다. 모의계좌는 1초당 1회 제한이라 오래 걸릴 수 있습니다.")
+    force = st.button("데이터 새로고침", width="stretch", help="일봉 데이터를 다시 조회합니다.")
     if force:
         clear_cache()
     st.divider()

@@ -2,7 +2,7 @@
 """미래전략실 외부 공식 API 키 해석기 및 연동 상태 리포터.
 
 프로필별 `.env.{profile}`에 키가 비어 있어도 루트 `.env`에 한 번만 붙여넣으면
-모든 프로필(isa, real, mock, meritz)과 intel-master가 공통으로 읽을 수 있게 한다.
+모든 프로필(isa, real, meritz)과 intel-master가 공통으로 읽을 수 있게 한다.
 """
 from __future__ import annotations
 

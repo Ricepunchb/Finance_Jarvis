@@ -1,7 +1,7 @@
 # pages/0_계좌_마스터.py
 """Finance Jarvis 멀티 계좌 마스터 관제 허브 (Master Hub).
 
-등록된 모든 계좌 프로필(ISA, 실전 일반, 모의투자)의 실시간 프로세스 상태,
+등록된 모든 계좌 프로필(ISA, 실전 일반, 메리츠 해외)의 실시간 프로세스 상태,
 백엔드 엔진 및 대시보드 구동 여부, 실시간 자산/손익을 종합 모니터링하고
 원클릭으로 On/Off, 재기동, 기본 프로필 전환을 제어합니다.
 """
@@ -99,7 +99,7 @@ st.html(
 header_col1, header_col2 = st.columns([3, 1])
 with header_col1:
     st.title("계좌 마스터 관제 허브")
-    st.caption("멀티 계좌 프로필(ISA / 실전 일반 / 모의투자 / 메리츠 해외) 실시간 구동 제어 및 종합 관제탑")
+    st.caption("멀티 계좌 프로필(ISA / 실전 일반 / 메리츠 해외) 실시간 구동 제어 및 종합 관제탑")
 
 with header_col2:
     st.write("")
@@ -131,7 +131,7 @@ with kpi_col1:
         value=f"{total_holdings_krw:,.0f} 원",
         delta=usd_delta,
         delta_color="off",
-        help="실전 원화(KRW) 계좌 평가금액 합계 (모의투자 제외, 해외 USD 계좌는 하단에 별도 표기)",
+        help="실전 원화(KRW) 계좌 평가금액 합계 (해외 USD 계좌는 하단에 별도 표기)",
     )
 
 with kpi_col2:
@@ -146,7 +146,7 @@ with kpi_col2:
         value=f"{pnl_prefix}{total_unrealized_krw:,.0f} 원",
         delta=usd_pnl_str,
         delta_color="off" if real_usd_profiles else "normal",
-        help="실전 원화(KRW) 계좌 미실현 손익 합계 (모의투자 제외, 해외 USD 손익 별도 표기)",
+        help="실전 원화(KRW) 계좌 미실현 손익 합계 (해외 USD 손익 별도 표기)",
     )
 
 with kpi_col3:

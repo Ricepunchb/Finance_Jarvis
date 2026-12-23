@@ -199,7 +199,7 @@ def render(names: Dict[str, str]) -> None:
                             clear_cache()
                             st.rerun()
                         else:
-                            st.error("동기화에 실패했습니다. 백엔드 API 서버 상태 및 계좌 연동을 확인하세요 (모의투자는 권리조회를 지원하지 않을 수 있습니다).")
+                            st.error("동기화에 실패했습니다. 백엔드 API 서버 상태 및 계좌 연동을 확인하세요.")
 
         with t3:
             st.markdown("##### CSV 파일 일괄 등록")

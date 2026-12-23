@@ -40,14 +40,6 @@ PROFILE_DEFAULTS = {
         "broker": "kis",
         "shadow_mode": False,
     },
-    "mock": {
-        "display": "모의투자 계좌",
-        "api_port": 8802,
-        "front_port": 8503,
-        "is_mock": True,
-        "broker": "kis",
-        "shadow_mode": False,
-    },
     "meritz": {
         "display": "메리츠 해외 실전 계좌",
         "api_port": 8803,
@@ -310,7 +302,6 @@ def get_all_profiles_info() -> List[Dict[str, Any]]:
         p_name = p.name.replace(".env.", "")
         profiles_map[p_name] = p
 
-    # 등록된 기본 3대 계좌(isa, real, mock) 중 누락된 것은 순서에 맞춤
     result = []
     for name, path in sorted(profiles_map.items()):
         meta = parse_env_file(path)

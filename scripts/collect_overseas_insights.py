@@ -121,7 +121,7 @@ async def sync_insights_for_db(db_path: str) -> None:
 
 
 async def main():
-    db_paths = ["data/jarvis_mock.db", "data/jarvis_isa.db", "data/jarvis_real.db"]
+    db_paths = ["data/jarvis_isa.db", "data/jarvis_real.db"]
     for path in db_paths:
         if Path(path).exists():
             await sync_insights_for_db(path)

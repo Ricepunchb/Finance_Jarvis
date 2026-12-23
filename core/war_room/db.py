@@ -2,7 +2,7 @@
 """미래전략실(Strategic War Room) 공유 DB 스키마 및 Repository.
 
 기존 공유 인텔리전스 DB(`data/jarvis_intel.db`) 내에 미래전략실 전용 테이블을
-추가하여 멀티 계좌 프로필(isa, real, mock, meritz)이 동일한 거시 진단, 7대 쇼크,
+추가하여 멀티 계좌 프로필(isa, real, meritz)이 동일한 거시 진단, 7대 쇼크,
 유튜브 팩트체크, 이벤트 캘린더, 예측 성적표를 공유하도록 한다.
 """
 from __future__ import annotations
@@ -192,7 +192,7 @@ CREATE INDEX IF NOT EXISTS idx_wr_scorecard_status
 CREATE TABLE IF NOT EXISTS war_room_shadow_log (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     created_at REAL NOT NULL,
-    profile TEXT NOT NULL,                  -- 'isa' | 'real' | 'mock' | 'meritz'
+    profile TEXT NOT NULL,                  -- 'isa' | 'real' | 'meritz'
     integration_mode TEXT NOT NULL,         -- 'shadow' | 'context' | 'guarded'
     stage TEXT NOT NULL,                    -- 'MODE2_REBALANCE' | 'MODE2_DISCOVERY' | 'MODE2_SHIFT' | 'MODE3_SIGNAL' | 'MODE3_EXIT' | 'MODE3_US_3SLEEVE'
     rule_name TEXT NOT NULL,

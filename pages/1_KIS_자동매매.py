@@ -517,7 +517,11 @@ with tab_settings:
     st.markdown("#### 손절 · 트레일링익절 (밴드/쿨다운과 무관하게 항상 우선 평가)")
     e1, e2 = st.columns(2)
     e1.metric("손절", f"평단가 대비 -{fmt_pct(config['stop_loss_pct'])}")
-    e2.metric("트레일링 익절", f"고점 대비 -{fmt_pct(config['trailing_take_profit_pct'])}")
+    e2.metric("ATR 미확인 시 기본 익절 폭", f"고점 대비 -{fmt_pct(config['trailing_take_profit_pct'])}")
+    if config.get("domestic_only") and (config.get("profit_protection") or {}).get("fast_scan"):
+        st.caption("장중 5분마다 보유 종목 익절 검사 | LLM 호출 없음 | 매수 1호가 기준 예상 순수익 확인")
+    elif status.get("profile_name") == "meritz" and (config.get("profit_protection") or {}).get("fast_scan"):
+        st.caption("미국 정규장 5분 익절 검사 | LLM 호출 없음 | 예상 거래비용을 반영한 지정가 하한 적용")
 
     st.divider()
     st.markdown("#### 스윙 시그널 (밴드는 보조 상한으로만 작동)")
@@ -899,7 +903,7 @@ with tab_ai:
     dv2.metric("점수 계산된 후보", discovery_view.get("scored_count", 0))
     with dv3:
         if discovery_view.get("refreshing"):
-            st.info("발굴 갱신 진행 중 (모의투자는 수 분 소요) - 잠시 후 새로고침하세요.")
+            st.info("발굴 갱신 중입니다. 잠시 후 새로고침하세요.")
         elif st.button("지금 발굴 갱신", width='stretch'):
             if api_post("/discovery/refresh") is not None:
                 st.info("발굴 갱신을 시작했습니다 - 수 분 뒤 새로고침하세요.")

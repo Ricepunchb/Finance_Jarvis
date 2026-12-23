@@ -34,7 +34,7 @@ def parse_args():
         "--profile",
         type=str,
         default="",
-        help="사용할 계좌 프로필 (예: meritz, isa, real, mock)",
+        help="사용할 계좌 프로필 (예: meritz, isa, real)",
     )
     parser.add_argument(
         "--symbols",

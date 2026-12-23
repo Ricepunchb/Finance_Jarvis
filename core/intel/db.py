@@ -2,7 +2,7 @@
 """공유 인텔리전스 DB (`data/jarvis_intel.db`) 스키마 및 Repository.
 
 계좌별 트레이딩 DB(`data/jarvis_{profile}.db`)와 의도적으로 분리하여,
-여러 프로필(real, isa, mock, meritz)이 동일한 뉴스/리포트/인사이트를
+여러 프로필(real, isa, meritz)이 동일한 뉴스/리포트/인사이트를
 중복 분석하지 않고 단일 마스터 DB를 안전하게 공유(SQLite WAL)하도록 한다.
 """
 from __future__ import annotations

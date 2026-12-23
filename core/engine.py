@@ -44,6 +44,7 @@ logger = logging.getLogger(__name__)
 KST = ZoneInfo("Asia/Seoul")
 NY = ZoneInfo("America/New_York")
 CYCLE_INTERVAL_SEC = 1800  # 종목당 모니터링/매매 윈도우: 30분
+PROFIT_SCAN_INTERVAL_SEC = 300
 CHART_LOOKBACK_DAYS = 135
 
 # 미국 거래소(NASD/NYSE/AMEX) 정규장. America/New_York 시간대로 판정하므로 서머타임 전환은
@@ -485,28 +486,38 @@ class TradingEngine:
                     logger.exception("체결통보 후 KIS 실잔고 재조회(더블 체크) 실패")
 
     async def _run_loop(self) -> None:
+        # A restart between regular cycles must not run an extra round of buys.
+        regular = scan = time.monotonic()
+        if settings.PROFIT_FAST_SCAN and not self.is_meritz and self.conn:
+            last = float(await db.get_state(self.conn, "heartbeat_at") or 0)
+            age = time.time() - last
+            if 0 <= age < CYCLE_INTERVAL_SEC and _is_krx_open_now():
+                regular += CYCLE_INTERVAL_SEC - age
         while not self._stop_event.is_set():
-            try:
-                await self._run_one_cycle()
-            except Exception:
-                logger.exception("사이클 실행 중 처리되지 않은 예외 — 다음 사이클로 계속")
-            if self.conn is not None:
-                await db.set_state(self.conn, "heartbeat_at", str(time.time()))
-            deadline = time.monotonic() + CYCLE_INTERVAL_SEC
-            while not self._stop_event.is_set():
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
+            now = time.monotonic()
+            if now >= regular:
                 try:
-                    await asyncio.wait_for(self._stop_event.wait(),
-                                           min(300, remaining) if settings.PROFIT_FAST_SCAN else remaining)
+                    await self._run_one_cycle()
+                except Exception:
+                    logger.exception("사이클 실행 중 처리되지 않은 예외 — 다음 사이클로 계속")
+                if self.conn is not None:
+                    await db.set_state(self.conn, "heartbeat_at", str(time.time()))
+                regular = (now if settings.PROFIT_FAST_SCAN else time.monotonic()) + CYCLE_INTERVAL_SEC
+                scan = now + PROFIT_SCAN_INTERVAL_SEC
+            elif settings.PROFIT_FAST_SCAN and now >= scan:
+                try:
+                    async with self._cycle_lock:
+                        await self._scan_profits()
+                except Exception:
+                    logger.exception("추가 익절 점검 실패")
+                scan = now + PROFIT_SCAN_INTERVAL_SEC
+            deadline = min(regular, scan) if settings.PROFIT_FAST_SCAN else regular
+            delay = deadline - time.monotonic()
+            if delay > 0:
+                try:
+                    await asyncio.wait_for(self._stop_event.wait(), delay)
                 except asyncio.TimeoutError:
-                    if settings.PROFIT_FAST_SCAN and deadline - time.monotonic() > 30:
-                        try:
-                            async with self._cycle_lock:
-                                await self._scan_profits()
-                        except Exception:
-                            logger.exception("추가 익절 점검 실패")
+                    pass
 
     async def _scan_profits(self):
         """Check holdings only. Never run entry, rebalance or order revision on this timer."""
@@ -518,8 +529,6 @@ class TradingEngine:
         if await self.risk.is_kill_switch_active() or (us and await get_effective_domestic_only(self.conn)):
             return
         weights = await db.get_active_target_weights(self.conn)
-        if not weights:
-            return
         if us:
             balance = await meritz_overseas.get_present_balance_krw(self.client)
             equity = float(balance["totals"].get("tot_asst_amt") or 0)
@@ -530,6 +539,15 @@ class TradingEngine:
             return
         cycle = await db.new_cycle(self.conn)
         info = await db.get_portfolio_symbol_info(self.conn)
+        if not us and self.ws_client and settings.ENABLE_WS_MARKET_STREAM:
+            symbols = set(weights) | {h["pdno"] for h in balance["holdings"] if h.get("pdno")}
+            try:
+                await self.ws_client.sync_market_subscriptions(
+                    [s for s in sorted(symbols) if info.get(s, {}).get("market") != "overseas"]
+                )
+            except Exception:
+                logger.warning("익절 점검 중 시세 구독 동기화 실패", exc_info=True)
+        checked = errors = 0
         for h in balance["holdings"]:
             if self._stop_event.is_set() or await self.risk.is_kill_switch_active():
                 break
@@ -542,14 +560,18 @@ class TradingEngine:
                     continue
                 target = weights.get(symbol, 0.)
                 if us:
-                    exchange = info.get(symbol, {}).get("exchange") or h.get("ovrs_excg_cd")
-                    if _is_market_open("overseas", exchange):
-                        await self._process_overseas_symbol(cycle, symbol, exchange, target, h,
-                                                            equity, False, profit_only=True)
+                    exchange = h.get("ovrs_excg_cd") or info.get(symbol, {}).get("exchange")
+                    if not _is_market_open("overseas", exchange):
+                        continue
+                    await self._process_overseas_symbol(cycle, symbol, exchange, target, h,
+                                                        equity, False, profit_only=True)
                 elif _is_krx_open_now():
                     await self._process_symbol(cycle, symbol, target, h, equity, False, profit_only=True)
+                checked += 1
             except Exception:
+                errors += 1
                 logger.exception("추가 익절 점검 실패 %s", symbol)
+        logger.info("5분 익절 점검 완료 cycle=%s 처리=%s 오류=%s", cycle, checked, errors)
 
     async def _run_one_cycle(self) -> None:
         async with self._cycle_lock:
@@ -1042,11 +1064,24 @@ class TradingEngine:
         self, cycle_id: int, symbol: str, target_weight: float, current_weight: float,
         qty: float, price: float, avg_price: float, exit_reason: str, context: dict, *, partial_exit: bool = False,
     ) -> bool:
-        """국내 손절/트레일링익절 강제매도. 체결 확실성이 우선이므로 시장가로 낸다
-        (order_cash는 price=None이면 시장가 — 기존에 실사용 이력이 없던 경로라 모의투자로
-        먼저 검증할 것). 쿨다운/일일손실한도를 의도적으로 우회하지만, (symbol, cycle_id)
-        UNIQUE 제약은 그대로 적용되어 같은 사이클 이중주문은 여전히 불가능하다."""
+        """국내 청산. 익절은 비용을 보전할 수 있는 호가에서만 실행한다."""
         qty = float(int(qty))
+        if settings.PROFIT_FAST_SCAN and exit_reason == profit_protection.TP:
+            policy = await db.get_symbol_override_policy(self.conn, symbol)
+            if policy and policy.get("disposal_owner") == "MANUAL":
+                logger.info("%s 수동 처분 지정으로 자동 익절 보류", symbol)
+                return False
+            book = await kis_domestic.get_asking_price(self.client, symbol)
+            bid = float(book.get("bidp1") or 0)
+            fee = settings.BACKTEST_DEFAULT_FEE_PCT
+            tax = 0.0 if is_krx_etf(symbol) else settings.BACKTEST_DEFAULT_TAX_PCT
+            estimate = bid * (1 - fee - tax) - avg_price * (1 + fee)
+            context["profit_bid"] = bid
+            context["estimated_net_per_share"] = estimate
+            if estimate <= 0:
+                await self._log_no_op(cycle_id, symbol, target_weight,
+                                      "익절 보류 - 매수호가 미확인 또는 추정 거래비용 미충족", context)
+                return False
         if not settings.IS_MOCK:
             qty = await self._confirmed_exit_quantity(symbol, qty, overseas=False)
         if qty <= 0:
@@ -1133,7 +1168,17 @@ class TradingEngine:
         tech_signal = None
         is_accumulation = (settings.PROFILE_NAME == "isa" or getattr(settings, "ACCUMULATION_MODE", False))
         if qty > 0:
-            await db.update_position_peak(self.conn, symbol, price)
+            observed_high = price
+            if settings.PROFIT_FAST_SCAN:
+                position = await db.get_position(self.conn, symbol)
+                if position and position["qty"] > 0:
+                    try:
+                        observed_high = await profit_protection.domestic_high(
+                            self.conn, self.client, symbol, position, price_info, today,
+                        )
+                    except Exception:
+                        logger.warning("%s 장중 고가 확인 실패, 현재가 사용", symbol, exc_info=True)
+            await db.update_position_peak(self.conn, symbol, observed_high)
             position_row = await db.get_position(self.conn, symbol)
             peak_price = position_row["peak_price_since_entry"] if position_row else None
             partial_tp_taken = bool(position_row.get("partial_tp_taken")) if position_row else False
@@ -1620,6 +1665,17 @@ class TradingEngine:
         )
         if exec_plan is not None and exec_mode == "active" and exec_plan.limit_price and exec_plan.limit_price > 0:
             discounted_price = float(exec_plan.limit_price)
+        if self.is_meritz and settings.PROFIT_FAST_SCAN and exit_reason in profit_protection.PROFITS:
+            income = context.get("exit_check", {}).get("income_tr") or {}
+            discounted_price = profit_protection.us_profit_limit(
+                price_foreign, discounted_price, eval_avg_price or 0.,
+                income.get("tr_factor", 1.), settings.BACKTEST_DEFAULT_FEE_PCT,
+            )
+            if discounted_price is None:
+                await self._log_no_op(cycle_id, symbol, target_weight,
+                                      "미국장 익절 보류 - 추정 비용 차감 후 수익 미확인", context)
+                return False
+            context["profit_limit_usd"] = discounted_price
         try:
             intent_id = await db.create_order_intent(
                 self.conn, cycle_id, symbol, "sell", qty, "limit", discounted_price, exit_reason,
@@ -1831,10 +1887,8 @@ class TradingEngine:
         tech_signal = None
         us_sortino_sig = None
         if qty > 0:
-            await db.update_position_peak(self.conn, symbol, eval_price)
-            position_row = await db.get_position(self.conn, symbol)
-            peak_price = position_row["peak_price_since_entry"] if position_row else None
-            entry_opened_at = position_row["entry_opened_at"] if position_row else None
+            if profit_only and is_cash_parking_etf:
+                return
             atr_pct = None
             is_uptrend = False
             try:  # 일봉은 아래 시그널 계산에서도 재사용. 실패해도 폴백값으로 청산 평가는 계속한다.
@@ -1845,6 +1899,23 @@ class TradingEngine:
                 is_uptrend = bool(us_sortino_sig.get("is_uptrend") or tech_signal.get("is_uptrend", False))
             except Exception:
                 logger.exception(f"'{symbol}' 일봉 조회 실패 - ATR 없이 고정값으로 청산 평가")
+            session_high = eval_price
+            segment_start = None
+            fast_us = self.is_meritz and settings.PROFIT_FAST_SCAN and not is_cash_parking_etf
+            if fast_us:
+                pos = await db.get_position(self.conn, symbol)
+                if pos and pos["qty"] > 0:
+                    segment_start = await profit_protection.us_segment_start(self.conn, symbol, pos)
+                    try:
+                        session_high = await profit_protection.us_session_high(
+                            self.client, exchange, symbol, segment_start, datetime.now(NY), df, eval_price,
+                        )
+                    except Exception:
+                        logger.warning("%s 미국 정규장 고가 조회 실패, 현재가 사용", symbol, exc_info=True)
+            await db.update_position_peak(self.conn, symbol, session_high)
+            position_row = await db.get_position(self.conn, symbol)
+            peak_price = position_row["peak_price_since_entry"] if position_row else None
+            entry_opened_at = position_row["entry_opened_at"] if position_row else None
             is_accumulation = (settings.PROFILE_NAME == "isa" or getattr(settings, "ACCUMULATION_MODE", False))
             exit_decision = None
             income_tr_snap = None
@@ -1855,15 +1926,15 @@ class TradingEngine:
             elif use_3sleeve and sym_role == "TACTICAL_HIGH_BETA" and ts_cfg is not None:
                 nav_sma20 = us_sortino_sig.get("nav_sma20") if us_sortino_sig else None
                 peak_tr_state_key = f"us_income_peak_tr:{symbol.upper()}"
+                peak_epoch = segment_start if fast_us else entry_opened_at
                 persisted_peak_tr = None
                 try:
                     raw_peak_tr = await db.get_state(self.conn, peak_tr_state_key)
                     if raw_peak_tr:
                         parsed_pt = json.loads(raw_peak_tr)
                         if (
-                            entry_opened_at is not None
-                            and parsed_pt.get("entry_opened_at") is not None
-                            and abs(float(parsed_pt["entry_opened_at"]) - float(entry_opened_at)) < 1.0
+                            peak_epoch is not None
+                            and parsed_pt.get("segment_start", parsed_pt.get("entry_opened_at")) == peak_epoch
                         ):
                             persisted_peak_tr = float(parsed_pt.get("peak_tr") or 0.0) or None
                 except Exception:
@@ -1875,6 +1946,8 @@ class TradingEngine:
                     df=df,
                     entry_opened_at=entry_opened_at,
                     persisted_peak_tr=persisted_peak_tr,
+                    segment_start=segment_start,
+                    session_high=session_high,
                 )
                 if entry_opened_at is not None and income_tr_snap["peak_tr_price"] > 0:
                     try:
@@ -1883,6 +1956,7 @@ class TradingEngine:
                             peak_tr_state_key,
                             json.dumps({
                                 "entry_opened_at": float(entry_opened_at),
+                                "segment_start": peak_epoch,
                                 "peak_tr": round(income_tr_snap["peak_tr_price"], 6),
                             }),
                         )
@@ -1984,7 +2058,7 @@ class TradingEngine:
             }
             if exit_decision is not None:
                 sell_qty = qty if exit_decision.sell_ratio >= 1.0 else max(1.0, float(int(qty * exit_decision.sell_ratio)))
-                if allocation.enabled():
+                if allocation.enabled() or (fast_us and exit_decision.reason in profit_protection.PROFITS):
                     policy = await db.get_symbol_override_policy(self.conn, symbol)
                     if policy and policy.get("disposal_owner") == "MANUAL":
                         await self._log_no_op(cycle_id, symbol, target_weight, "수동 처분 종목", context)
