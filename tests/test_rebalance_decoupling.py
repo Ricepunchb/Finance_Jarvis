@@ -295,6 +295,8 @@ def test_scheduler_weekly_pre_market_allows_defense_without_pushing_schedule(mon
 
 def test_defense_track_option_b_hides_candidates_and_blocks_adds(monkeypatch):
     monkeypatch.setattr(settings, "BROKER", "kis")
+    # The unchanged 50% fixture must be within the test account's position cap.
+    monkeypatch.setattr(settings, "MAX_POSITION_PCT", 0.50)
     monkeypatch.setattr(settings, "AI_REBALANCE_DEFENSE_HIDE_CANDIDATES", True)
 
     captured = {}

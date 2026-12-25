@@ -178,7 +178,13 @@ async def health_check():
 async def ledger_report():
     conn = await db.get_connection()
     try:
-        return await ledger.report(conn)
+        result = await ledger.report(conn)
+        if engine.is_meritz:
+            from core.us_market import allocation
+            if allocation.enabled():
+                result["us_ledger_blocks"] = await allocation.ledger_blocks(conn)
+                result["us_last_block"] = json.loads(await db.get_state(conn, "us_rebalance_block") or "{}")
+        return result
     finally:
         await conn.close()
 

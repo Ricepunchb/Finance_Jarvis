@@ -179,6 +179,11 @@ elif not ledger.get("enabled"):
     st.caption("체결 원장 자동 대조 꺼짐")
 if ledger.get("enabled"):
     holds = ledger["holds"]
+    if ledger.get("us_ledger_blocks"):
+        st.warning("미국 자동 리밸런싱 보류 / " + ", ".join(ledger["us_ledger_blocks"]))
+    elif ledger.get("us_last_block"):
+        last_block = ledger["us_last_block"]
+        st.caption(f"최근 미국 리밸런싱 보류 기록 {fmt_kst(last_block['at'])} / {last_block['reason']}")
     if ledger.get("unknown_actions"):
         st.caption("정정·취소 주체 미확인 · " + ", ".join(ledger["unknown_actions"]))
     if ledger.get("manual_open"):

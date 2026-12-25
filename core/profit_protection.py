@@ -174,6 +174,22 @@ def protect(decision, avg, peak, price, atr, up, ratio, *, previous=0.,
     return decision, floor
 
 
+def domestic_add_limit(held, requested, avg, peak, quote, fill_price, atr, up):
+    """Stop before the first partial fill that would trigger profit taking at the same quote."""
+    if not settings.PROFIT_TREND_LOCK or held <= 0 or avg <= 0 or requested <= 0:
+        return requested
+    peak = max(peak or 0, quote, fill_price)
+    for n in range(1, int(requested) + 1):
+        basis = (held * avg + n * fill_price) / (held + n)
+        if basis >= quote:
+            continue
+        decision = exit_guard.evaluate_exit(basis, peak, quote, atr, bool(up), has_target_weight=True)
+        decision, _ = protect(decision, basis, peak, quote, atr, up, .5, tighten=True)
+        if decision and decision.reason == TP:
+            return n - 1
+    return requested
+
+
 async def apply(conn, symbol, position, decision, avg, peak, price, atr, up, ratio,
                 *, us=False, core=None, income=None):
     """A filled partial exit starts a fresh trailing segment, just like the position peak."""

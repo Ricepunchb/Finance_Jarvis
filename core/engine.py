@@ -1580,6 +1580,21 @@ class TradingEngine:
                 effective_price, market="domestic", is_etf=is_krx_etf(symbol), side=action.side
             )
 
+        if action.side == "buy" and qty > 0 and settings.PROFIT_TREND_LOCK:
+            requested = action.qty
+            for fill_price in {price, clean_price or price}:
+                action.qty = profit_protection.domestic_add_limit(
+                    qty, action.qty, avg_price, peak_price, price, fill_price, atr_pct,
+                    is_uptrend if tech_signal else None,
+                )
+            if action.qty < requested:
+                context["profit_add_limit"] = {"requested": requested, "allowed": action.qty,
+                                               "limit_price": clean_price}
+                if not action.qty:
+                    await self._log_no_op(cycle_id, symbol, target_weight,
+                                          "추가 매수 시 즉시 익절 조건 충족", context)
+                    return False
+
         try:
             intent_id = await db.create_order_intent(
                 self.conn, cycle_id, symbol, action.side, action.qty, effective_order_type,

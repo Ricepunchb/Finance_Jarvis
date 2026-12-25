@@ -346,7 +346,9 @@ def test_war_room_fomc_midnight_loaded_and_finnhub_macro_classification(tmp_path
             await conn.close()
 
         wr_policy._POLICY_CACHE.clear()
-        with patch("core.war_room.policy.datetime") as mock_dt:
+        # Keep the freshness check and the calendar on the same historical clock.
+        with patch("core.war_room.policy.datetime") as mock_dt, \
+             patch("core.war_room.policy.time.time", return_value=now_kst.timestamp()):
             mock_dt.now.return_value = now_kst
             mock_dt.strptime = datetime.strptime
             mock_dt.fromisoformat = datetime.fromisoformat

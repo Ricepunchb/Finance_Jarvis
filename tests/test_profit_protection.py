@@ -34,6 +34,18 @@ def test_actual_fill_only_and_local_holiday(monkeypatch,us):
     asyncio.run(run())
 
 
+def test_domestic_add_limit_prevents_same_price_exit(monkeypatch):
+    monkeypatch.setattr(settings, "PROFIT_TREND_LOCK", True)
+    args = (68800, 77400, 74500, 74500, .04755513, False)
+    assert pp.domestic_add_limit(1, 3, *args) == 2
+    assert pp.domestic_add_limit(1, 2, *args) == 2
+    assert pp.domestic_add_limit(3, 1, 72600, *args[1:]) == 0
+    assert pp.domestic_add_limit(0, 3, *args) == 3
+    assert pp.domestic_add_limit(1, 3, *args[:-1], True) == 3
+    monkeypatch.setattr(settings, "PROFIT_TREND_LOCK", False)
+    assert pp.domestic_add_limit(1, 3, *args) == 3
+
+
 def test_persisted_floor_resets_after_fill_or_reentry(monkeypatch):
     monkeypatch.setattr(settings,"PROFIT_RATCHET",True)
     monkeypatch.setattr(settings,"PROFIT_TREND_LOCK",False)

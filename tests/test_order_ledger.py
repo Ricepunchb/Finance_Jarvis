@@ -50,6 +50,65 @@ def kr(symbol, no, qty, done, gross, side="buy"):
                 ord_qty=qty, tot_ccld_qty=done, tot_ccld_amt=gross, avg_prvs=round(gross/max(done, 1)))
 
 
+def meritz_row(day, done, gross, remaining):
+    return dict(pdno="ABC", odno="123", sll_buy_dvsn_cd="02", ft_ord_qty=1,
+                ft_ccld_qty=done, cntg_dqty=done, cntg_camt=gross, ncnt_odqt=remaining,
+                crcd="USD", oder_date=day, oder_rctf_cncl_cls_code="0", aspr_type_code="2",
+                oder_cnfr_yn="Y", oder_cond_cls_code="0", ovrs_stck_oder_stat_cls_code="0")
+
+
+@pytest.mark.parametrize("ws,rest,allowed", [
+    ("100.3085", "100.31", True), ("100.3104", "100.31", True),
+    ("100.305", "100.31", False), ("100.3085", "100.30", False),
+    ("100.3085", "100.3090", False),
+])
+def test_meritz_cent_settlement(replay, monkeypatch, ws, rest, allowed):
+    monkeypatch.setattr(settings, "BROKER", "meritz")
+    @replay
+    async def run(c, _):
+        day = trading_day(time.time(), US)
+        iid = await submit(c, "ABC", 1, 123, market=US)
+        intent = (await rows(c, "SELECT * FROM order_intents WHERE intent_id=?", (iid,)))[0]
+        await ws_fill(c, intent, 1, float(ws), time.time())
+        raw = [meritz_row(day, 1, rest, 0)]
+        for _ in range(2):
+            assert not await audit_day(c, US, day, raw)
+            assert bool(await rows(c, "SELECT * FROM ledger_holds")) != allowed
+            assert await totals(c, iid) == (1, Decimal(rest if allowed else ws))
+            assert (await rows(c, "SELECT price FROM fills"))[0][0] == float(ws)
+            assert len(await rows(c, "SELECT * FROM reconciliation_log WHERE kind='MERITZ_USD_ROUNDING'")) == int(allowed)
+
+
+def test_meritz_expiry_needs_complete_history_and_prior_working_qty(replay, monkeypatch):
+    monkeypatch.setattr(settings, "BROKER", "meritz")
+    @replay
+    async def run(c, _):
+        day = "20261222"
+        now = datetime(2026,12,22,12,tzinfo=zone(US)).timestamp()
+        iid = await submit(c, "ABC", 1, 123, market=US)
+        await c.execute("UPDATE order_intents SET created_at=? WHERE intent_id=?", (now, iid))
+        await c.commit()
+        async def check(row, expected="SUBMITTED", complete=True):
+            assert not await audit_day(c, US, day, [row], complete=complete)
+            for table in ("order_intents", "broker_orders"):
+                assert (await rows(c, f"SELECT status FROM {table}"))[0][0] == expected
+        zero = meritz_row(day, 0, "0", 0)
+        with monkeypatch.context() as m:
+            m.setattr(time, "time", lambda: now + 86400)
+            await check(zero)
+            await check(meritz_row(day, 0, "0", 1))
+            m.setattr(time, "time", lambda: now)
+            await check(zero)
+            m.setattr(time, "time", lambda: now + 86400)
+            await check(zero, complete=False)
+            await check(dict(zero, ncnt_odqt=None))
+            await check(dict(zero, oder_cond_cls_code="1"))
+            await check(zero, "CANCELLED")
+            await check(zero, "CANCELLED")
+        assert not await rows(c, "SELECT * FROM fills")
+        assert len(await rows(c, "SELECT * FROM reconciliation_log WHERE kind='MERITZ_DAY_EXPIRED'")) == 1
+
+
 async def totals(c, iid):
     data = await rows(c, "SELECT qty,price,amount FROM fills LEFT JOIN ledger_amounts USING(fill_id) "
                       "WHERE intent_id=?", (iid,))

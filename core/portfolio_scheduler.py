@@ -570,11 +570,36 @@ class PortfolioScheduler:
                 return f"{row['symbol']} 뉴스감성 강도 {strength:.2f} ({direction})"
         return None
 
+    async def _report_us_block(self, conn, reason):
+        """Keep the dashboard current and alert once per uninterrupted block."""
+        from core.us_market.notifier import notify_rebalance_event
+        key = "us_rebalance_block"
+        last = await db.get_state(conn, key)
+        if not reason and not last:
+            return
+        previous = json.loads(last) if last else {}
+        same = previous.get("reason") == reason
+        now = time.time()
+        if same and (previous.get("sent") or now - previous["at"] < 900):
+            return
+        if not reason:
+            await db.set_state(conn, key, "")
+            return
+        logger.warning("미국 자동 리밸런싱 보류 %s", reason)
+        state = dict(reason=reason, at=now, sent=False)
+        await db.set_state(conn, key, json.dumps(state))
+        ok, _ = await notify_rebalance_event(title="미국 자동 리밸런싱 보류", summary=reason,
+                                             profile=settings.PROFILE_NAME)
+        if ok:
+            state["sent"] = True
+            await db.set_state(conn, key, json.dumps(state))
+
     async def _tick_meritz_overseas(self) -> None:
         """메리츠 해외주식 전용 리밸런싱 & 글로벌 유망 종목 발굴 틱.
         국내 종목 발굴(discovery) 및 KIS 원화 스케줄러를 완전 배제하고,
         미국장 5대 멀티팩터 종목 발굴 캐시 갱신 및 순수 USD 가용 예수금 유입(Inflow)/밴드 드리프트(±5%p)를 처리한다.
         """
+        block = None
         conn = await db.get_connection()
         try:
             # 1) 미국장 글로벌 유망 종목 발굴 스코어링 주기적 갱신 (내부 4시간 캐시 TTL 적용)
@@ -662,29 +687,38 @@ class PortfolioScheduler:
             async with self.cycle_lock:
                 if not await self._may_update_targets(conn) or not get_us_market_status().get("is_regular_open"):
                     return
-                if allocation.enabled() and (await allocation.pending(conn)
-                        or await db.get_state(conn, "ledger_health") != "ok"
-                        or await conn.execute_fetchall("SELECT 1 FROM ledger_holds WHERE market='overseas' LIMIT 1")):
-                    return
+                if allocation.enabled():
+                    reasons = await allocation.ledger_blocks(conn)
+                    if reasons:
+                        block = ", ".join(reasons)
+                        return
                 if allocation.enabled() and settings.ENABLE_WEBSOCKET:
                     from core.risk import RiskManager
                     if not (self.ws_connected and self.ws_connected()) and not await RiskManager(conn).is_ws_healthy():
-                        logger.warning("체결 통신 확인 대기 중 - 자동 리밸런싱 보류")
+                        block = "체결 통신 확인 대기 중"
                         return
                 drift = await analyze_us_portfolio_drift(conn, client=self.client, persist_cash_baseline=True)
                 plan = build_us_rebalance_plan(drift)
                 if plan.status == "BLOCKED":
-                    logger.warning("미국 리밸런싱 보류 %s", plan.warning)
+                    block = plan.warning or "잔고와 주문가능액 확인 필요"
                     return
                 await db.set_state(conn, "last_rebalance_trigger_check_at", str(time.time()))
                 if (plan.items and plan.trigger_type in ("CASH_INFLOW", "BAND_DRIFT", "DEFICIT_REBALANCE")
                         and is_auto and await allocation.automatic(conn)):
                     result = await execute_us_rebalance_plan(conn, plan, client=self.client, require_market_open=True)
                     logger.info("메리츠 자동 리밸런싱 %s", result["status"])
+                    if result["status"] == "BLOCKED":
+                        block = result.get("message") or "주문 검증 실패"
+                        return
+                block = ""
         except Exception as e:
             logger.warning(f"메리츠 포트폴리오 스케줄러 틱 처리 중 예외: {e}")
         finally:
-            await conn.close()
+            try:
+                if block is not None:
+                    await self._report_us_block(conn, block)
+            finally:
+                await conn.close()
 
     async def _war_room_shift_trigger_detail(self, conn) -> Optional[RebalanceTrigger]:
         """[모드 2] 미래전략실 국면 악화 전환 또는 DEFCON<=2 격상 시 리밸런싱 트리거(briefing_id별 1회)."""

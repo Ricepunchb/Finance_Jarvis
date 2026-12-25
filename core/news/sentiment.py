@@ -164,8 +164,11 @@ async def get_symbol_sentiment(
     intel_conn = None
     try:
         intel_conn = await intel_db.get_intel_connection()
-        if not await intel_conn.execute_fetchall("SELECT 1 FROM sqlite_master WHERE name='news_event_nodes'"):
-            await intel_conn.executescript(intel_db.INTEL_SCHEMA_SQL)
+        # Parallel ETF anchors must never see only the first table of a fresh DB.
+        tables = await intel_conn.execute_fetchall(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('news_event_nodes','news_cluster_aliases')")
+        if len(tables) != 2:
+            await intel_conn.executescript("BEGIN IMMEDIATE;\n" + intel_db.INTEL_SCHEMA_SQL + "\nCOMMIT;")
     except Exception as e:
         if intel_conn is not None:
             await intel_conn.close()

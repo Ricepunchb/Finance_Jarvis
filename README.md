@@ -176,6 +176,8 @@ JARVIS_PROFILE=isa uv run streamlit run app.py --server.address 127.0.0.1 --serv
 
 옵션은 각각 독립적이다. 국내 프로필의 `PROFIT_TREND_LOCK`과 `PROFIT_REBUY_PAUSE`는 메리츠에서 꺼져 있다. [고점과 수익 보호 계산](core/profit_protection.py)은 브로커 시세와 체결 시각을 사용한다.
 
+국내 `PROFIT_TREND_LOCK`을 켜면 기존 보유분에 추가 매수할 때 현재가와 주문 지정가로 부분 체결별 예상 평단을 계산한다. 같은 현재가에서 익절이 발동하는 최초 수량 직전까지 매수를 제한한다. 첫 1주부터 충돌하면 주문을 보류하고 판단 로그에 `profit_add_limit`을 남긴다.
+
 ### 고점과 거래비용
 
 | 구분 | 국내 KIS | 미국 메리츠 |

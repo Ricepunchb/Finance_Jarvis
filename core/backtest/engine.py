@@ -12,7 +12,7 @@ from typing import Any, Dict, List, Optional
 
 import pandas as pd
 
-from core import exit_guard, flow_signals, indicators, market_regime, meta_labeling, portfolio_risk, signal_engine
+from core import exit_guard, flow_signals, indicators, market_regime, meta_labeling, portfolio_risk, profit_protection, signal_engine
 from core.config import settings
 
 
@@ -102,10 +102,13 @@ class BacktestEngine:
         target_stock_vol: float = settings.RISK_TARGET_STOCK_VOL,
         corr_cluster_threshold: float = settings.RISK_CORR_CLUSTER_THRESHOLD,
         max_corr_cluster_pct: float = settings.RISK_MAX_CORR_CLUSTER_PCT,
+        profit_add_guard: bool = True,
     ):
         self.symbols = symbols
         self.data = data_by_symbol
         self.initial_cash = initial_cash
+        self.profit_add_guard = profit_add_guard
+        self.profit_add_limits = 0
         self.cash = initial_cash
         self.fee_rate = fee_rate
         self.tax_rate = tax_rate
@@ -322,10 +325,14 @@ class BacktestEngine:
             # 2. 트레일링 익절 체크
             trail_pct, arm_pct = exit_guard.trailing_params(atr_pct, is_uptrend=is_uptrend)
             peak = max(pos.peak_price, pos.avg_price)
-            if (peak - pos.avg_price) / pos.avg_price >= arm_pct:
-                stop_price = exit_guard.trailing_stop_price(
-                    pos.avg_price, peak, trail_pct, is_uptrend=is_uptrend
-                )
+            if settings.PROFIT_TREND_LOCK:
+                _, stop_price = profit_protection.protect(
+                    None, pos.avg_price, peak, close_p, atr_pct, is_uptrend, .5, tighten=True)
+            elif (peak - pos.avg_price) / pos.avg_price >= arm_pct:
+                stop_price = exit_guard.trailing_stop_price(pos.avg_price, peak, trail_pct, is_uptrend=is_uptrend)
+            else:
+                stop_price = 0.
+            if stop_price > 0:
                 # 고점 대비 하락 또는 비용/수익 보전선 도달 여부
                 if low <= stop_price:
                     exec_price = min(open_p, stop_price)
@@ -681,6 +688,20 @@ class BacktestEngine:
 
     def _execute_buy(self, symbol: str, qty: float, price: float, cur_date: str, reason: str) -> None:
         exec_price = price * (1.0 + self.slippage_pct)
+        if self.profit_add_guard and settings.PROFIT_TREND_LOCK and symbol in self.positions:
+            pos = self.positions[symbol]
+            hist = self._get_historical_slice(symbol, cur_date)
+            atr = indicators.compute_atr_pct(hist, settings.ATR_LENGTH)
+            close = hist["close"]
+            up = bool(len(close) >= 60 and price >= close.tail(20).mean() >= close.tail(60).mean())
+            requested = qty
+            for expected in (price, exec_price):
+                qty = profit_protection.domestic_add_limit(
+                    pos.qty, qty, pos.avg_price, pos.peak_price, price, expected, atr, up)
+            if qty < requested:
+                self.profit_add_limits += 1
+            if qty <= 0:
+                return
         notional = exec_price * qty
         fee = notional * self.fee_rate
         total_cost = notional + fee

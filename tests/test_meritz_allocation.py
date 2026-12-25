@@ -39,6 +39,28 @@ def managed(tmp_path, monkeypatch):
     return run
 
 
+def test_rebalance_block_reporting(managed, monkeypatch):
+    from core.portfolio_scheduler import PortfolioScheduler
+    notify = AsyncMock(return_value=(True, ""))
+    monkeypatch.setattr("core.us_market.notifier.notify_rebalance_event", notify)
+    @managed
+    async def run(c):
+        await db.set_state(c, "ledger_health", "ok")
+        assert not await a.ledger_blocks(c)
+        iid = await db.create_order_intent(c, await db.new_cycle(c), "SGOV", "buy",
+                                           1, "limit", 100, "test", "overseas")
+        await db.update_order_intent(c, iid, "SUBMITTED", "999")
+        await c.execute("INSERT INTO ledger_holds VALUES('overseas','WMT','POSITION','test',0)")
+        reasons = await a.ledger_blocks(c)
+        assert len(reasons) == 2 and "SGOV" in reasons[0] and "WMT" in reasons[1]
+        scheduler = PortfolioScheduler(None)
+        for _ in range(2):
+            await scheduler._report_us_block(c, ", ".join(reasons))
+        notify.assert_awaited_once()
+        await scheduler._report_us_block(c, "")
+        assert not await db.get_state(c, "us_rebalance_block")
+
+
 def test_completed_session_clock():
     def stamp(s):
         return datetime.fromisoformat(s).replace(tzinfo=a.NY).timestamp()
@@ -168,6 +190,8 @@ def test_scheduler_regular_session_only_and_ws(managed,monkeypatch):
     from types import SimpleNamespace
     from core.portfolio_scheduler import PortfolioScheduler
     monkeypatch.setattr(settings,"ENABLE_WEBSOCKET",True)
+    notify = AsyncMock(return_value=(True, ""))
+    monkeypatch.setattr("core.us_market.notifier.notify_rebalance_event", notify)
     monkeypatch.setattr("core.us_market.discovery.score_us_discovery_universe",AsyncMock(return_value={}))
     monkeypatch.setattr(evolution,"refresh_evolution",AsyncMock())
     status={"is_regular_open":False}
@@ -188,6 +212,13 @@ def test_scheduler_regular_session_only_and_ws(managed,monkeypatch):
         assert send.await_count==0
         assert not await db.get_state(c,"last_rebalance_trigger_check_at")
         sched.ws_connected=lambda:True
+        await c.execute("INSERT INTO ledger_holds VALUES('overseas','SGOV','POSITION','test',0)")
+        await c.commit()
+        await sched._tick()
+        assert not send.await_count and "SGOV" in notify.await_args.kwargs["summary"]
+        await c.execute("DELETE FROM ledger_holds WHERE symbol='SGOV'")
+        await c.commit()
         await sched._tick()
         await sched._tick()
         assert send.await_count==1
+        assert not await db.get_state(c, "us_rebalance_block")

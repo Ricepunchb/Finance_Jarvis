@@ -68,10 +68,26 @@ async def automatic(conn):
     return apply and await db.get_state(conn, "ai_rebalance_scheduler_enabled") == "1"
 
 
+_PENDING = ("FROM order_intents WHERE market='overseas' AND status IN "
+            "('PENDING','UNKNOWN','PARTIALLY_FILLED','SUBMITTED')")
+
+
 async def pending(conn):
-    return bool(await conn.execute_fetchall(
-        "SELECT 1 FROM order_intents WHERE market='overseas' AND status IN "
-        "('PENDING','UNKNOWN','PARTIALLY_FILLED','SUBMITTED') LIMIT 1"))
+    return bool(await conn.execute_fetchall("SELECT 1 " + _PENDING + " LIMIT 1"))
+
+
+async def ledger_blocks(conn):
+    reasons = []
+    health = await db.get_state(conn, "ledger_health")
+    if health != "ok":
+        reasons.append(f"원장 상태 {health or '확인 중'}")
+    for symbol, status in await conn.execute_fetchall(
+            "SELECT DISTINCT symbol,status " + _PENDING + " ORDER BY symbol,status"):
+        reasons.append(f"{symbol} 미해결 주문 {status}")
+    for symbol, reason in await conn.execute_fetchall(
+            "SELECT symbol,reason FROM ledger_holds WHERE market='overseas' ORDER BY symbol,reason"):
+        reasons.append(f"{symbol} 원장 보류 {reason}")
+    return reasons
 
 
 def rotate(current, scores, ranked, protected, streaks, equity, slots, max_names,
