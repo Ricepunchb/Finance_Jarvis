@@ -34,7 +34,9 @@ from core.war_room.models import (
     SHOCK_DOMAINS,
     VERDICT_LABELS_KO,
 )
-from core.war_room.policy import summarize_shadow_audit
+from core.war_room.policy import summarize_shadow_audit, feature_modes
+from core.war_room.review import audit_shadow, review_flags
+from ui.war_room_review import render_review
 from core.war_room.scorecard import summarize_scorecard
 from core.war_room.service import run_full_war_room_scan, send_war_room_telegram_briefing
 
@@ -109,7 +111,8 @@ async def _load_war_room_snapshot() -> Dict[str, Any]:
         cal_start = date.today().isoformat()
         calendar_events = await wr_db.list_calendar_events(conn, start_date=cal_start, limit=60)
         forecasts = await wr_db.list_forecasts(conn, limit=60)
-        shadow_events = await wr_db.list_shadow_events(conn, limit=100, lookback_days=14)
+        shadow_events = await wr_db.list_shadow_events(
+            conn, profile=settings.PROFILE_NAME, limit=1000, lookback_days=30)
     finally:
         await conn.close()
     return {
@@ -285,6 +288,21 @@ if send_tg_clicked:
             st.success("텔레그램으로 미래전략실 브리핑을 발송했습니다.")
         else:
             st.warning("텔레그램 설정(TELEGRAM_BOT_TOKEN/CHAT_ID)이 비어 있거나 발송에 실패했습니다.")
+
+render_review()
+with st.expander("계좌별 활성 기능과 Shadow 설정"):
+    st.caption("실전 화면에 표시 중인 기능")
+    st.write(", ".join(k for k, enabled in review_flags().items() if enabled and settings.WAR_ROOM_ENABLED) or "없음")
+    modes = feature_modes(_mode_raw if settings.WAR_ROOM_ENABLED else "advisory")
+    names = {"macro_context": "LLM 입력", "gross_cap": "노출 상한", "discovery_tilt": "발굴 점수",
+             "regime_shift": "국면 전환 트리거", "sizing": "매수 수량과 문턱", "panic_accel": "적립 가속",
+             "freeze": "신규 매수 동결", "shock_veto": "쇼크 차단", "sector_veto": "섹터 차단",
+             "event": "거시 이벤트 차단", "earnings": "실적 전 대기", "kr_exit": "국내 익절",
+             "us_exit": "미국 익절", "income_parking": "Income 대피"}
+    info = {"macro_context", "gross_cap", "discovery_tilt", "regime_shift", "income_parking"}
+    st.dataframe([{"기능": names[k], "설정": v, "Shadow 채점": (
+        "-" if v != "shadow" else "정보 기록" if k in info else "신호 발생 7일 후"
+    )} for k, v in modes.items()], hide_index=True)
 
 # --- 데이터 없을 때 온보딩 안내 ---
 if not briefing:
@@ -575,6 +593,7 @@ with tab1:
 # 탭 2: 이벤트 캘린더
 # ==============================================================================
 with tab2:
+    st.caption("반복 거시 일정은 추정일을 포함합니다. 공식 발표 시각 확인 전에는 이벤트 차단 성적을 집계에서 제외합니다.")
     cal_events = data["calendar_events"]
     feed_status = data.get("finnhub_status")
     if feed_status and feed_status != "ok":
@@ -820,11 +839,23 @@ with tab4:
         st.dataframe(df_fc, width="stretch", hide_index=True)
 
     st.divider()
-    st.markdown("#### 모드 2·3 Shadow 검증 감사 원장 (1주일 검증 후 실서비스 승격 판단)")
-    shadow_events = data.get("shadow_events") or []
-    sh_sum = summarize_shadow_audit(shadow_events)
+    st.markdown(f"#### {settings.PROFILE_DISPLAY_NAME} Shadow 채점")
+    try:
+        shadow_events = audit_shadow(data.get("shadow_events") or [])
+    except Exception:
+        st.warning("체결 원장 조회 실패로 적중률 계산을 보류합니다.")
+        shadow_events = []
+    eligible = [e for e in shadow_events if not e["exclusion"]]
+    sh_sum = summarize_shadow_audit(eligible)
+    pending = [e for e in shadow_events if e["eval_status"] == "PENDING"]
+    if pending:
+        st.dataframe([{"만기 KST": _fmt_ts(e["eval_after_ts"]), "규칙": e["rule_name"], "종목": e["symbol"],
+                       "집계": e["exclusion"] or "채점 대기"}
+                      for e in sorted(pending, key=lambda e: e["eval_after_ts"] or 0)], hide_index=True)
+    st.caption(f"최근 30일 최대 1,000건 / 집계 제외 {len(shadow_events)-len(eligible)}건. "
+               "가격 신호는 발생 7일 후 첫 거시 수집 때 채점합니다. 정보 기록은 자동 채점하지 않습니다.")
     sh1, sh2, sh3, sh4 = st.columns(4)
-    sh1.metric("최근 14일 가상 개입", f"{sh_sum['total_events']}건", f"채점 대기 {sh_sum['pending']}건")
+    sh1.metric("체결 연결 신호", f"{sh_sum['evaluated']+sh_sum['pending']}건", f"채점 대기 {sh_sum['pending']}건")
     sh2.metric(
         "사후 방어/가속 적중률",
         f"{sh_sum['hit_rate_pct']:.1f}%" if sh_sum["hit_rate_pct"] is not None else "7일 경과 대기",
@@ -852,10 +883,11 @@ with tab4:
                     "단계": e.get("stage", ""),
                     "발동 룰": e.get("rule_name", ""),
                     "종목": e.get("symbol", ""),
-                    "기존 결정 (실제)": e.get("baseline_action", ""),
+                    "기존 신호": e.get("baseline_action", ""),
                     "미래전략실 (가상)": e.get("war_room_action", ""),
-                    "사후 수익률": f"{e['forward_return_pct']:+.2f}%" if e.get("forward_return_pct") is not None else "대기",
-                    "판정": e.get("value_add_label") or "7일 대기",
+                    "채점 만기": _fmt_ts(e.get("eval_after_ts")),
+                    "사후 수익률": f"{e['forward_return_pct']:+.2f}%" if e.get("forward_return_pct") is not None else "-",
+                    "판정": e["exclusion"] or e.get("value_add_label") or ("정보 기록" if e["eval_status"] == "INFO_ONLY" else "7일 대기"),
                     "사유": e.get("reason", ""),
                 }
                 for e in shadow_events

@@ -15,6 +15,8 @@ import pandas as pd
 import plotly.graph_objects as go
 import requests
 import streamlit as st
+from core.war_room.review import discovery_notes
+from ui.war_room_review import render_review
 
 from core.config import settings
 
@@ -172,6 +174,7 @@ if status is None or config is None:
     )
     st.stop()
 
+review_policy = render_review() if status.get("profile_name") == settings.PROFILE_NAME else None
 ledger = api_get("/engine/ledger") or {}
 if not ledger:
     st.warning("체결 원장 상태 조회 실패 · 잔고와 미체결 확인 필요")
@@ -924,6 +927,7 @@ with tab_ai:
 
     shortlist = discovery_view.get("shortlist") or []
     if shortlist:
+        notes = discovery_notes(review_policy, shortlist) if review_policy else {}
         sdf = pd.DataFrame(
             [
                 {
@@ -931,6 +935,7 @@ with tab_ai:
                     "symbol": e["symbol"],
                     "관점": e.get("angle_label"),
                     "점수": round(e.get("score", 0), 3),
+                    **({"미래전략실 참고 / 순위 미반영": notes.get(e["symbol"], "-")} if notes else {}),
                     "근거": " | ".join(e.get("thesis") or []) or "-",
                     "소스": ", ".join(SOURCE_LABELS.get(s, s) for s in e.get("sources") or {}) or e.get("universe_tag"),
                     "PER": e.get("per"),

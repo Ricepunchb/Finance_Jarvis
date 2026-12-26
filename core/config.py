@@ -1,7 +1,7 @@
 # core/config.py
 import os
 from pathlib import Path
-from typing import Optional
+from typing import Literal, Optional
 from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -418,6 +418,17 @@ class Settings(BaseSettings):
     #   "guarded"  : 모드 2 + 모드 3 전면 활성 (실시간 매매 밸브·3-Sleeve 선제 SGOV·쇼크 Veto·이벤트 스탠드다운)
     WAR_ROOM_ENABLED: bool = True
     WAR_ROOM_INTEGRATION_MODE: str = "shadow"
+    # 표시 전용. LLM 입력, 승인, 발굴 순위, 주문에는 전달하지 않는다.
+    WAR_ROOM_REVIEW_ENABLED: bool = False
+    WAR_ROOM_DISCOVERY_NOTES_ENABLED: bool = False
+    WAR_ROOM_HOLDINGS_ALERT_ENABLED: bool = False
+    WAR_ROOM_EXPOSURE_ALERT_ENABLED: bool = False
+    # 주문 연동과 별개인 Shadow 수집 필터. 실전 권한을 부여하지 않는다.
+    WAR_ROOM_FEATURE_MODES: dict[Literal[
+        "macro_context", "gross_cap", "discovery_tilt", "regime_shift",
+        "sizing", "panic_accel", "freeze", "shock_veto", "sector_veto",
+        "event", "earnings", "kr_exit", "us_exit", "income_parking",
+    ], Literal["off", "shadow"]] = {}
     WAR_ROOM_MACRO_INTERVAL_SEC: int = 21600       # 6시간 주기 거시·시장 스트레스 갱신
     WAR_ROOM_EVENT_INTERVAL_SEC: int = 3600        # 1시간 주기 글로벌 7대 쇼크·유튜브 스캔
     WAR_ROOM_LLM_MIN_INTERVAL_SEC: int = 43200     # 국면/DEFCON 변동 없을 때 LLM 브리핑 최소 재호출 간격 (12시간)

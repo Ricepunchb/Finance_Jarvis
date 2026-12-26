@@ -163,6 +163,23 @@ JARVIS_PROFILE=isa uv run streamlit run app.py --server.address 127.0.0.1 --serv
 
 [메뉴 구성](app.py)에 따라 KIS 해외 기능을 켜면 미국장 시그널 룸도 표시된다.
 
+### 미래전략실 계좌 검토
+
+계좌별 `.env.<profile>`에서 아래 표시 기능을 따로 켠다. [계좌 검토](core/war_room/review.py)는 화면을 열 때 두 DB를 읽기 전용으로 조회한다. 추가 LLM 호출, 알림 발송, 자동 승인, 주문 변경은 없다.
+
+| 설정 | 화면에 반영하는 정보 |
+|---|---|
+| `WAR_ROOM_REVIEW_ENABLED` | 최신 브리핑으로 현재 목표와 최근 대기 제안 검토, Core/SGOV 목표 |
+| `WAR_ROOM_HOLDINGS_ALERT_ENABLED` | 구조적 쇼크에 연결된 보유 및 편입 목표 종목 |
+| `WAR_ROOM_EXPOSURE_ALERT_ENABLED` | 비방어 목표 비중과 DEFCON 기준 초과분 |
+| `WAR_ROOM_DISCOVERY_NOTES_ENABLED` | 국내 발굴 후보의 섹터 근거와 가상 점수 |
+
+`WAR_ROOM_INTEGRATION_MODE=shadow`일 때 `WAR_ROOM_FEATURE_MODES`의 기능별 값은 `shadow` 또는 `off`다. 생략한 키는 Shadow를 유지한다. [설정 예시](.env.template)를 참고한다. 기존 `context`와 `guarded`는 일괄 실전 모드이며 이 필터를 적용하지 않는다. 표시 설정은 대시보드, 가상 개입 수집 설정은 엔진이 시작할 때 읽는다.
+
+미래전략실 성적표에서 계좌별 만기와 제외 사유를 확인한다. 가격 신호는 발생 7일 후, 거시 예측은 30일과 90일 후 첫 거시 수집 시점에 채점한다. 정보성 기록에는 채점 만기가 없다. 수집 실패 시 다음 수집으로 넘어갈 수 있다.
+
+원장에는 체결 전 신호도 남는다. 화면은 계좌, 종목, 기록 시각 ±5초로 단일 결정을 찾아 체결이 연결된 신호만 집계한다. 매수 수량이 같거나 거시 이벤트 시각이 검증되지 않은 기록은 제외한다. 적중률은 신호 이후 가격 방향을 나타내며 실제 손익을 계산하지 않는다.
+
 ## 익절 기준
 
 [매매 엔진](core/engine.py)은 손절과 익절을 일반 매매 신호보다 먼저 평가한다. **5분 추가 검사에서는 익절 주문만 새로 낼 수 있다.** 정기 매매와 별도로 국내 실시간 급락 이벤트도 청산 조건을 재평가할 수 있다.

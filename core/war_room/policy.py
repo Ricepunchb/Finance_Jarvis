@@ -61,6 +61,23 @@ _SECTOR_MATCH_KEYWORDS: Dict[str, Tuple[str, ...]] = {
 _POLICY_CACHE: Dict[str, Tuple[float, "WarRoomTradingPolicy"]] = {}
 _POLICY_CACHE_TTL_SEC = 300.0
 
+MODE2 = ("macro_context", "gross_cap", "discovery_tilt", "regime_shift")
+VETO_FEATURES = ("freeze", "shock_veto", "sector_veto", "event", "earnings")
+MODE3 = ("sizing", "panic_accel", *VETO_FEATURES, "kr_exit", "us_exit", "income_parking")
+
+
+def feature_modes(mode: str) -> dict[str, str]:
+    """The shadow filter has no authority to enable trading."""
+    modes = {}
+    for feature in (*MODE2, *MODE3):
+        value = "off"
+        if mode == "shadow":
+            value = settings.WAR_ROOM_FEATURE_MODES.get(feature, "shadow")
+        elif mode == "guarded" or (mode == "context" and feature in MODE2):
+            value = "live"
+        modes[feature] = value
+    return modes
+
 
 @dataclass
 class WarRoomTradingPolicy:
@@ -71,6 +88,7 @@ class WarRoomTradingPolicy:
     is_active_mode3: bool = False
     is_shadow: bool = False
     is_stale: bool = True
+    modes: dict[str, str] = field(default_factory=dict)
 
     briefing_id: Optional[int] = None
     briefing_age_hours: float = 999.0
@@ -120,7 +138,8 @@ class WarRoomTradingPolicy:
     standdown_symbols: Set[str] = field(default_factory=set)  # 개별 실적 발표 직전 종목
 
     def is_symbol_buy_vetoed(
-        self, symbol: str, symbol_name: str = "", *, is_defensive: bool = False, is_accumulation: bool = False
+        self, symbol: str, symbol_name: str = "", *, is_defensive: bool = False, is_accumulation: bool = False,
+        features: tuple[str, ...] = VETO_FEATURES,
     ) -> Tuple[bool, str, str]:
         """단일 종목의 신규 매수 차단 여부와 (rule_name, reason)을 반환한다.
 
@@ -129,21 +148,23 @@ class WarRoomTradingPolicy:
         if self.is_stale or is_defensive:
             return False, "", ""
 
+        if self.is_shadow:
+            features = tuple(k for k in features if self.modes.get(k) != "off")
         sym = (symbol or "").strip().upper()
 
         # 1. DEFCON 1 비상 또는 극단 공포 VIX>=35 (적립식 ISA 제외 공격적 신규 스윙 매수 전면 동결)
-        if self.defcon_level <= 1 and not is_accumulation:
+        if "freeze" in features and self.defcon_level <= 1 and not is_accumulation:
             return True, "DEFCON1_FREEZE", "DEFCON 1 시스템 위기 — 공격적 신규 매수 일시 동결"
-        if self.vix_panic_freeze and not is_accumulation:
+        if "freeze" in features and self.vix_panic_freeze and not is_accumulation:
             vix_txt = f"{self.vix_value:.1f}" if self.vix_value is not None else "극단"
             return True, "VIX_PANIC_FREEZE", f"극단 변동성(VIX {vix_txt}) — 공격적 신규 스윙 매수 일시 동결"
 
         # 2. 구조적 쇼크 직접/나비효과 피해 종목 매수 Veto (48시간)
-        if sym in self.shock_veto_symbols:
+        if "shock_veto" in features and sym in self.shock_veto_symbols:
             return True, "SHOCK_VETO", self.shock_veto_reasons.get(sym, f"{sym} 구조적 쇼크 나비효과 매수 Veto")
 
         # 3. 피해 섹터 키워드 매칭 (DEFCON <= 2일 때만 보수적 차단)
-        if self.defcon_level <= 2 and self.blocked_sectors and symbol_name and not is_accumulation:
+        if "sector_veto" in features and self.defcon_level <= 2 and self.blocked_sectors and symbol_name and not is_accumulation:
             haystack = f"{sym} {symbol_name}".upper()
             for sec in self.blocked_sectors:
                 for sec_key, kws in _SECTOR_MATCH_KEYWORDS.items():
@@ -151,11 +172,11 @@ class WarRoomTradingPolicy:
                         return True, "BLOCKED_SECTOR_VETO", f"DEFCON {self.defcon_level} 경계 섹터({sec}) 신규 매수 차단"
 
         # 4. 폭풍 전야 이벤트 스탠드다운 (FOMC·CPI·NFP 직전 12시간 — 적립식 ISA는 장기 적립 유지)
-        if self.pre_event_standdown and not is_accumulation:
+        if "event" in features and self.pre_event_standdown and not is_accumulation:
             return True, "PRE_EVENT_STANDDOWN", self.standdown_reason
 
         # 5. 개별 기업 대형 실적 발표 직전 스탠드다운
-        if sym in self.standdown_symbols and not is_accumulation:
+        if "earnings" in features and sym in self.standdown_symbols and not is_accumulation:
             return True, "EARNINGS_STANDDOWN", f"{sym} 분기 실적 발표 직전 — 결과 확인 후 진입 대기"
 
         return False, "", ""
@@ -259,13 +280,15 @@ def compute_war_room_policy(
     profile_type: str = "kr_swing",  # "isa_accumulation" | "kr_swing" | "us_3sleeve"
     now_ts: Optional[float] = None,
     now_dt: Optional[datetime] = None,
+    review_only: bool = False,
 ) -> WarRoomTradingPolicy:
     """미래전략실 스냅샷으로부터 결정론적 모드 2·3 매매 정책을 산출하는 순수 함수."""
-    mode = _resolve_integration_mode(integration_mode)
+    mode = "shadow" if review_only else _resolve_integration_mode(integration_mode)
     ts_now = now_ts if now_ts is not None else time.time()
 
     policy = WarRoomTradingPolicy(
         integration_mode=mode,
+        modes=feature_modes(mode),
         is_active_mode2=mode in ("context", "guarded"),
         is_active_mode3=(mode == "guarded"),
         is_shadow=(mode == "shadow"),
@@ -464,7 +487,7 @@ def compute_war_room_policy(
         if not isinstance(ev, dict) or str(ev.get("verdict") or "") != "STRUCTURAL_SHOCK":
             continue
         pub = _safe_float(ev.get("published_at"), 0.0) or 0.0
-        if pub < veto_cutoff:
+        if pub < veto_cutoff or (review_only and pub > ts_now):
             continue
         dom_ko = SHOCK_DOMAINS.get(str(ev.get("domain") or ""), str(ev.get("domain") or ""))
         for sym in (ev.get("affected_symbols") or []):
@@ -482,6 +505,24 @@ def compute_war_room_policy(
     policy.standdown_reason = sd_reason
     policy.standdown_symbols = earn_syms
 
+    if policy.is_shadow and not review_only:
+        # Only remove disabled simulations. Do not modify live policy parameters.
+        disabled = {key for key, value in policy.modes.items() if value == "off"}
+        if "macro_context" in disabled:
+            policy.macro_context_text = ""
+        if "gross_cap" in disabled:
+            policy.gross_equity_cap = 1.0
+        if "discovery_tilt" in disabled:
+            policy.discovery_sector_tilts = {}
+        if "regime_shift" in disabled:
+            policy.rebalance_shift_recommended = False
+        if "income_parking" in disabled:
+            policy.us_income_budget_scale = 1.0
+            policy.us_force_defensive_income = False
+        sizing = "panic_accel" if policy.swing_buy_threshold < 0.50 else "sizing"
+        if sizing in disabled:
+            policy.swing_buy_threshold = 0.50
+            policy.buy_size_mult = policy.onboarding_budget_mult = policy.onboarding_days_mult = 1.0
     return policy
 
 
@@ -497,7 +538,7 @@ async def load_active_war_room_policy(
     if not getattr(settings, "WAR_ROOM_ENABLED", True) or mode == "advisory":
         return WarRoomTradingPolicy(integration_mode=mode)
 
-    cache_key = f"{db_path or 'default'}:{profile_type}:{mode}"
+    cache_key = f"{db_path or 'default'}:{profile_type}:{mode}:{feature_modes(mode)}"
     if use_cache and cache_key in _POLICY_CACHE:
         cached_at, cached_pol = _POLICY_CACHE[cache_key]
         if (time.time() - cached_at) < _POLICY_CACHE_TTL_SEC:
@@ -555,6 +596,9 @@ async def log_war_room_shadow_event(
     db_path: Optional[str] = None,
 ) -> Optional[int]:
     """실거래 엔진 핫루프에서 예외를 절대 전파하지 않는 안전한 Shadow 감사 로거."""
+    if integration_mode == "shadow" and stage == "MODE3_EXIT":
+        if settings.WAR_ROOM_FEATURE_MODES.get("us_exit" if market == "US" else "kr_exit") == "off":
+            return None
     try:
         await wr_db.init_war_room_db(db_path)
         conn = await intel_db.get_intel_connection(db_path)
