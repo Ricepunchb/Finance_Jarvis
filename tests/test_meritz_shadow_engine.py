@@ -19,7 +19,9 @@ def test_meritz_engine_initialization():
         assert isinstance(engine.client, AsyncMeritzClient)
 
 
-def test_meritz_engine_shadow_cycle():
+def test_meritz_engine_shadow_cycle(monkeypatch):
+    # This isolated broker fixture uses 100% AAPL without an allocation policy.
+    monkeypatch.setattr(settings, "US_CORE_SGOV_ENABLED", False)
     async def run():
         conn = await aiosqlite.connect(":memory:")
         conn.row_factory = aiosqlite.Row
@@ -162,7 +164,9 @@ def test_reconciliation_24h_unfilled_buy_does_not_create_phantom_fill_when_posit
     asyncio.run(run())
 
 
-def test_daily_prices_overseas_falls_back_to_correct_exchange_and_updates_db():
+def test_daily_prices_overseas_falls_back_to_correct_exchange_and_updates_db(monkeypatch):
+    # Exercise a legacy NVDY holding, which cannot be newly added under Core/SGOV.
+    monkeypatch.setattr(settings, "US_CORE_SGOV_ENABLED", False)
     """잘못된 거래소(NASD)로 저장된 해외 ETF(NVDY)가 AMEX 폴백 조회에 성공하면 DB 거래소도 자동 교정된다."""
     from core import daily_prices
 

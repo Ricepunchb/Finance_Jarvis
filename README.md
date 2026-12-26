@@ -16,7 +16,7 @@
 |---|---|---|---|---|
 | `isa` | KIS 국내 ISA / KRW | `.env.isa` | `8800` / `8501` | 추세 이탈 시 수익 보호, 익절 후 재매수 보류, 적립식 |
 | `real` | KIS 국내 일반 / KRW | `.env.real` | `8801` / `8502` | 추세 이탈 시 수익 보호, 익절 후 재매수 보류 |
-| `meritz` | 메리츠 미국 / USD | `.env.meritz` | `8803` / `8504` | 3-Sleeve, 배당 반영, 익절 지정가 하한 |
+| `meritz` | 메리츠 미국 / USD | `.env.meritz` | `8803` / `8504` | Core 65 / SGOV 35, 배당 반영, 익절 지정가 하한 |
 
 [계좌 마스터 허브](http://127.0.0.1:8500)에서 전체 계좌를 확인할 수 있다. 만료된 `mock` 프로필은 운영 목록에서 제거했다. 계좌마다 `data/jarvis_<profile>.db`와 별도 엔진을 쓴다.
 
@@ -119,7 +119,7 @@ PROFIT_TREND_LOCK=True
 PROFIT_REBUY_PAUSE=True
 ```
 
-메리츠의 3-Sleeve 전략과 비중 관리는 [미국장 설정](#미국-3-sleeve)에서 별도로 확인한다.
+메리츠의 전략과 비중 관리는 [미국장 설정](#미국-core-65--sgov-35)에서 확인한다.
 
 ### 프로필 실행
 
@@ -158,7 +158,7 @@ JARVIS_PROFILE=isa uv run streamlit run app.py --server.address 127.0.0.1 --serv
 | 계좌 성과 및 복기 | 체결, 매매 달력, 차트, 리밸런싱 이력, 배당 |
 | KIS 자동매매 / 메리츠 해외 자동매매 | 엔진 제어, 원장 보류, 목표 비중, AI 제안 승인, 매매 로그 |
 | AI 인사이트 / 글로벌 인사이트 | 리포트, 뉴스, 종목 발굴 결과 |
-| 전략 백테스트 | 국내 스윙, 미국 3-Sleeve 및 Dual-Sortino 비교 |
+| 전략 백테스트 | 국내 스윙, 미국 Core 65 / SGOV 35 및 과거 전략 비교 |
 | 미래전략실 | 거시 지표, 이벤트, 시장 위험과 정책 브리핑 |
 
 [메뉴 구성](app.py)에 따라 KIS 해외 기능을 켜면 미국장 시그널 룸도 표시된다.
@@ -200,25 +200,34 @@ JARVIS_PROFILE=isa uv run streamlit run app.py --server.address 127.0.0.1 --serv
 
 세부 계산은 [청산 규칙](core/exit_guard.py)과 [스윙 판단](core/signal_engine.py)을 참고한다.
 
-### 미국 3-Sleeve
+### 미국 Core 65 / SGOV 35
 
 메리츠는 USD 기준으로 평가한다. 아래 비중은 전략 예산이며 실제 보유 비중은 리밸런싱과 위험 한도에 따라 달라진다.
 
 | 구분 | 기본 예산 | 청산 규칙 |
 |---|---:|---|
 | 코어 | 65% | 고점 수익률이 `5.5 × ATR%`와 25% 중 큰 값 이상이면 추적 시작. 기본 하락 폭은 `4.5 × ATR%`를 8~20%로 제한. 현재 수익률이 5%를 초과해야 익절 가능 |
-| 인컴 ETF | 30% | 배당을 포함한 총수익 고점이 +6% 이상이고 고점에서 5% 이상 하락하면 전량 익절 검토. 총수익 −6% 손절과 NAV 이탈 기준을 우선 적용 |
-| SGOV 등 현금성 ETF | 최소 5% | 자동 추적 익절에서 제외. 위험 국면과 인컴 후보 부족에 따라 현금성 자산 비중 조정 |
+| Income ETF | 0% | 신규 편입과 매수를 차단한다. 기존 보유분의 매도 보호 규칙은 유지한다. |
+| SGOV | 최소 35% | 종목별 상한을 넘는 금액과 수동 제외한 비중을 받는다. 추적 익절에서 제외한다. |
 
 - 코어는 상승 추세이거나 목표 비중이 남아 있으면 기본 15%를 분할 매도한다. 청산 주문은 기본적으로 직전가보다 2% 낮은 지정가를 사용하고 익절 주문에만 비용 하한을 적용한다.
-- 운영 프로필은 `US_THREE_SLEEVE_ENABLED=True`, `US_MANAGED_ALLOCATION=True`다. 정기 리밸런싱은 **30거래일**로 설정했다. 코드 기본값은 20거래일이다. 시장 국면이 바뀌면 정기 일정 전에도 판단할 수 있다.
+- 메리츠에서 `US_CORE_SGOV_ENABLED=True`, `US_THREE_SLEEVE_ENABLED=False`, `US_MANAGED_ALLOCATION=True`와 예산 0.65/0/0.35를 함께 설정한다. 정기 리밸런싱은 **30거래일**이며 국면 전환 시에도 목표를 점검한다.
+- 발굴한 종목은 본주로 편입한다. 1주를 살 수 없으면 건너뛴다. 수동 편입 시 후보 목록 밖 신규 티커는 주식 여부를 확인한다. `GET /engine/config`의 `us_strategy_mode`가 `us_core_sgov`인지 확인한다. 과거 국면과 갱신 시각은 기존 DB 키로 이어받는다.
 - 코어 종목별 상한은 `US_CORE_POSITION_CAP`과 `MAX_POSITION_PCT` 중 작은 값이다. 운영 설정은 35%다. 비중 초과로 인한 매도와 추적 익절은 매도 사유가 다르다.
+- 정기 비중 갱신은 양수 목표가 있는 종목만 재배분한다. 매도 대기 종목은 목표 0%를 유지한다. Core를 전부 제외하면 SGOV 목표가 100%가 된다.
+- 배포 후 `GET /engine/status`에서 엔진 상태를 확인한다. `POST /us-market/rebalance/optimize-sortino`에 `{"apply_immediately": false, "top_k": 2}`를 보내면 실제 목표를 변경하지 않고 새 전략의 계산값을 확인할 수 있다. 계산값을 `GET /portfolio/weights`와 비교한다.
 
 [미국장 전략](core/us_market/strategy.py) | [비중 관리](core/us_market/allocation.py) | [정규장과 단축장 판정](core/utils/us_calendar.py)
 
 ## 백테스트
 
-**미국 3-Sleeve**를 검증하려면 메리츠 화면의 **전략 백테스트 → 전략 엔진 모드 → 미국장 3-Sleeve**를 선택한다. [CLI](scripts/run_backtest.py)는 프로필로 설정을 읽고 [전략 자동 감지](core/backtest/engine.py)를 사용한다. 미국 종목만 지정하면 `us_adaptive`가 선택된다.
+메리츠의 **전략 백테스트 → 미국장 Core 65 / SGOV 35**는 SGOV를 필수로 포함한다. 현재 Core와 종목 구성이 일치하면 저장된 기준 비중을 사용하고 그 외에는 균등 배분한다. 일봉 모의실험은 배당 원천징수 15%를 가정한다. [비중 비교 코드](scripts/backtest_core_sgov.py)는 2026-12-25 기준 종목을 사후 고정했다. 3-Sleeve는 과거 비교용이다. [CLI](scripts/run_backtest.py) 자동 감지에서 미국 종목만 지정하면 `us_adaptive`가 선택된다.
+
+2023-12-26~2026-12-24 일봉, 초기자금 4,000 USD에서 65/35는 Sortino 2.346, 누적 수익률 +79.66%, MDD −14.13%를 기록했다. Core 66~95%를 1%p 간격으로 비교했으며 세 지표를 동시에 개선한 조합은 없었다. 현재 종목을 사후에 고정한 모의실험이다. [비교 재현 코드](scripts/backtest_core_sgov.py)
+
+```bash
+uv run python -m scripts.backtest_core_sgov --download
+```
 
 ```bash
 # 국내 스윙
@@ -247,7 +256,7 @@ uv run python scripts/run_backtest.py --profile meritz --symbols WMT,NVDA,SCHD,A
 
 이 구간에서 대형주 5종목의 MDD는 −22.29%, KODEX 200은 −50.70%였다. 국내 9종목의 누적 수익률은 +50.05%로 종목 구성에 따라 결과가 달랐다.
 
-#### 미국 3-Sleeve
+#### 과거 미국 3-Sleeve
 
 당시 메리츠 전략의 14종목(`WMT`, `NVDA`, `SCHD`, `OZEM`, `AMZN`, `ANT`, `QDTY`, `TSLW`, `CHPY`, `NVDY`, `AMZY`, `SDTY`, `YANT`, `SGOV`)을 대상으로 **3년 순수 달러(USD) 기준 백테스트**를 수행했다.
 

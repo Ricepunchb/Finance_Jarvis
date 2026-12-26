@@ -91,17 +91,16 @@ def inject_us_ui_styles() -> None:
 # =========================================================================
 def render_us_rebalance_section(key_prefix: str = "us_reb") -> None:
     """순수 USD 기준 스마트 자산배분 & 자동 리밸런싱 제어 섹션."""
-    st.subheader("미국장 스마트 자산배분 & 자동 리밸런싱")
-    st.caption(
-        "순수 USD 기준 계좌로 운영되며, **달러 입금 시 세금 없는 매수 우선(Cash-Inflow)**, "
-        "**비중 초과(±5%p) 시 슬림화(Band Drift)**, **고단가 1주 보호(EXCESS_LOCKED)**를 수행합니다."
-    )
-
     reb_status = api_get("/us-market/rebalance/status", timeout=15)
     if not reb_status:
         st.warning("미국장 포트폴리오 비중 상태를 불러올 수 없습니다. FastAPI 서버를 확인하세요.")
         return
 
+    core_sgov = reb_status.get("strategy_mode") == "us_core_sgov"
+    strategy_label = "Core 65 / SGOV 35" if core_sgov else "미국장 자산배분"
+    st.subheader(f"{strategy_label} 자동 리밸런싱")
+    if core_sgov:
+        st.caption("발굴 종목은 Core 내부에서 본주로 편입합니다. 종목별 상한은 35%이며 초과분은 SGOV에 배정합니다. Income ETF 신규 매수는 차단합니다.")
     tot_eq = float(reb_status.get("total_equity_usd") or 0.0)
     tot_stock = float(reb_status.get("total_stock_eval_usd") or 0.0)
     avail_usd = float(reb_status.get("available_usd") or 0.0)
@@ -241,7 +240,7 @@ def render_us_rebalance_section(key_prefix: str = "us_reb") -> None:
                 new_p_weight_pct = pa3.number_input(
                     "배정할 목표 비중 (%)",
                     min_value=0.5,
-                    max_value=100.0,
+                    max_value=35.0 if core_sgov else 100.0,
                     value=5.0,
                     step=0.5,
                 )
@@ -286,7 +285,8 @@ def render_us_rebalance_section(key_prefix: str = "us_reb") -> None:
             st.markdown("###### 편입 종목 수동 제외")
             managed_syms = [
                 p["symbol"] for p in pos_list
-                if float(p.get("target_weight") or 0.0) > 0 or p.get("status") == "STANDBY"
+                if (float(p.get("target_weight") or 0.0) > 0 or p.get("status") == "STANDBY")
+                and not (core_sgov and p["symbol"] == "SGOV")
             ]
             if managed_syms:
                 sym_to_remove = st.selectbox(
@@ -295,7 +295,8 @@ def render_us_rebalance_section(key_prefix: str = "us_reb") -> None:
                     key=f"{key_prefix}_remove_p_sym_sel",
                 )
                 auto_norm_del = st.checkbox(
-                    "제외 후 남은 종목들의 비중을 100%로 자동 재정규화",
+                    "제외한 비중은 SGOV에 배정" if core_sgov else "제외 후 남은 종목들의 비중을 100%로 자동 재정규화",
+                    disabled=core_sgov,
                     value=True,
                     key=f"{key_prefix}_remove_p_auto_norm",
                 )
@@ -321,9 +322,9 @@ def render_us_rebalance_section(key_prefix: str = "us_reb") -> None:
     with st.expander("미국장 포트폴리오 목표 비중(Target Weights) 일괄 편집", expanded=False):
         st.caption("각 종목의 목표 비중을 백분율(%)로 입력하세요. 총합이 100%여야 의도한 비율대로 리밸런싱 계획이 수립됩니다.")
         cur_targets = {
-            p["symbol"]: round(p["target_weight"] * 100, 1)
+            p["symbol"]: round(p["target_weight"] * 100, 2)
             for p in pos_list
-            if p.get("status") != "STANDBY"
+            if p.get("status") != "STANDBY" and (not core_sgov or p["target_weight"] > 0)
         }
         w_inputs = {}
 
@@ -386,24 +387,21 @@ def render_us_rebalance_section(key_prefix: str = "us_reb") -> None:
                         time.sleep(1)
                         st.rerun()
 
-    # 4-2. 백테스트 검증 Dual-Sortino 국면 적응형 최적 비중 원클릭 진단 & 적용
-    with st.expander("백테스트 검증 Dual-Sortino 국면 진단 & 최적 비중 자동 배분", expanded=False):
-        st.caption(
-            "4x1년 및 4x6개월 독립 백테스트 전 구간 승리(Sortino 2.52~5.82)로 검증된 **국면 적응형 듀얼-소티노(Regime-Adaptive Dual-Sortino)** "
-            "엔진을 통해 현재 시장 브레드스(`breadth_ma15`) 국면을 진단하고 하방 반편차 대비 모멘텀 효율 최상위 종목으로 목표 비중을 최적화합니다."
-        )
+    with st.expander(f"{strategy_label} 국면 진단 및 목표 비중", expanded=False):
+        if core_sgov:
+            st.caption("국면 전환 또는 30거래일 경과 시 Core 기준 비중과 종목별 한도를 다시 적용합니다.")
         ds_col1, ds_col2, ds_col3 = st.columns([1.2, 1.4, 1.4])
         with ds_col1:
-            ds_top_k = st.slider("집중 배분 상위 종목 수 (Top-K)", min_value=1, max_value=4, value=2, key=f"{key_prefix}_ds_topk")
+            ds_top_k = 2 if core_sgov else st.slider("집중 배분 상위 종목 수 (Top-K)", min_value=1, max_value=4, value=2, key=f"{key_prefix}_ds_topk")
         with ds_col2:
             st.write("")
-            btn_ds_preview = st.button("현재 국면 & Dual-Sortino 비중 진단", width="stretch", key=f"{key_prefix}_ds_prev_btn")
+            btn_ds_preview = st.button("현재 국면과 목표 비중 진단", width="stretch", key=f"{key_prefix}_ds_prev_btn")
         with ds_col3:
             st.write("")
-            btn_ds_apply = st.button("Dual-Sortino 최적 비중 즉시 적용", type="primary", width="stretch", key=f"{key_prefix}_ds_apply_btn")
+            btn_ds_apply = st.button("목표 비중 즉시 적용", type="primary", width="stretch", key=f"{key_prefix}_ds_apply_btn")
 
         if btn_ds_preview or btn_ds_apply:
-            with st.spinner("실시간 일봉 및 하방 반편차(Downside Risk) 기반 Dual-Sortino 최적 비중 산출 중..."):
+            with st.spinner("목표 비중 계산 중..."):
                 ds_res = api_post(
                     "/us-market/rebalance/optimize-sortino",
                     {"top_k": ds_top_k, "apply_immediately": bool(btn_ds_apply)},
@@ -412,12 +410,16 @@ def render_us_rebalance_section(key_prefix: str = "us_reb") -> None:
                 if ds_res and ds_res.get("status") == "ok":
                     st.session_state[f"{key_prefix}_ds_last_diag"] = ds_res
                     if btn_ds_apply:
-                        st.success(f"Dual-Sortino 최적 목표 비중이 계좌 포트폴리오에 적용되었습니다! ({ds_res.get('regime_label')})")
+                        st.success(f"목표 비중을 반영했습니다. {ds_res.get('regime_label')}")
                         time.sleep(0.8)
                         st.rerun()
 
         ds_diag = st.session_state.get(f"{key_prefix}_ds_last_diag")
-        if ds_diag:
+        if ds_diag and core_sgov and ds_diag.get("strategy_mode") == "us_core_sgov":
+            st.info(ds_diag["regime_label"])
+            st.dataframe([{"티커": s, "목표 비중": f"{w:.2%}"} for s, w in
+                          ds_diag["recommended_weights"].items()], width="stretch", hide_index=True)
+        elif ds_diag and not core_sgov:
             st.info(f"**현재 감지된 시장 국면**: {ds_diag.get('regime_label')} (15일 평균 브레드스: `{ds_diag.get('breadth_ma15')}`)")
             rec_w = ds_diag.get("recommended_weights", {})
             sc_map = ds_diag.get("scores", {})

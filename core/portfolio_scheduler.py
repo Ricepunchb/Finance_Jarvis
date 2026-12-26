@@ -641,7 +641,7 @@ class PortfolioScheduler:
                 is_auto = (state_val == "1")
 
             # 미국 시장 국면 전환과 실제 거래 세션 기준으로 목표 비중을 갱신한다.
-            if getattr(settings, "US_THREE_SLEEVE_ENABLED", False):
+            if settings.us_allocation_enabled:
                 try:
                     last_3s_check_str = await db.get_state(conn, "us_3sleeve_last_regime_check_at")
                     last_3s_check = float(last_3s_check_str) if last_3s_check_str else 0.0
@@ -650,6 +650,9 @@ class PortfolioScheduler:
                         diag = await propose_us_sortino_optimal_weights(conn, client=self.client, apply_immediately=False)
                         cur_regime = str(diag.get("regime") or "")
                         prev_regime = await db.get_state(conn, STATE_US_LAST_REGIME)
+                        if settings.US_CORE_SGOV_ENABLED and prev_regime:
+                            # A strategy rename alone must not trigger a rebalance.
+                            prev_regime = prev_regime.replace("THREE_SLEEVE_", "CORE_SGOV_", 1)
                         last_3s_rebal_str = await db.get_state(conn, STATE_US_LAST_3SLEEVE_REBAL)
                         last_3s_rebal = float(last_3s_rebal_str) if last_3s_rebal_str else 0.0
 
@@ -670,7 +673,7 @@ class PortfolioScheduler:
                                         await allocation.apply_targets(conn, diag["full_weights"], diag["prior_weights"], cur_regime)
                                 else:
                                     await propose_us_sortino_optimal_weights(conn, client=self.client, apply_immediately=True)
-                                logger.info(f"🇺🇸 3-Sleeve 목표비중 자동 갱신 완료 ({trigger_lbl})")
+                                logger.info(f"🇺🇸 미국 목표비중 자동 갱신 완료 ({trigger_lbl})")
                             elif not allocation.enabled():
                                 # 수동 모드에서는 단순 권고 텔레그램을 발송하지 않고 기준 상태만 기록
                                 await db.set_state(conn, STATE_US_LAST_REGIME, cur_regime)
@@ -680,7 +683,7 @@ class PortfolioScheduler:
                             await db.set_state(conn, STATE_US_LAST_REGIME, cur_regime)
                         await db.set_state(conn, "us_3sleeve_last_regime_check_at", str(time.time()))
                 except Exception as s3_err:
-                    logger.warning(f"미국장 3-Sleeve 국면 점검 중 예외: {s3_err}")
+                    logger.warning(f"미국장 국면 점검 중 예외: {s3_err}")
 
             if not market_open:
                 return
@@ -727,7 +730,7 @@ class PortfolioScheduler:
 
             is_meritz = getattr(settings, "BROKER", "kis").lower() == "meritz"
             prof_type = (
-                "us_3sleeve"
+                ("us_core_sgov" if settings.US_CORE_SGOV_ENABLED else "us_3sleeve")
                 if is_meritz
                 else (
                     "isa_accumulation"

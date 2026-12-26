@@ -622,6 +622,10 @@ async def add_portfolio_symbol(
 ) -> None:
     now = time.time()
     clean_sym = symbol.strip().upper() if str(market or "").lower() == "overseas" else symbol.strip()
+    if settings.US_CORE_SGOV_ENABLED and market == "overseas":
+        from core.us_market.strategy import core_sgov_allowed
+        if not core_sgov_allowed(clean_sym):
+            raise ValueError(f"Core/SGOV 편입 불가 {clean_sym}")
     await conn.execute(
         "INSERT INTO portfolio_symbols(symbol, market, exchange, added_at, enabled) VALUES (?, ?, ?, ?, 1) "
         "ON CONFLICT(symbol) DO UPDATE SET enabled = 1, market = excluded.market, exchange = excluded.exchange, "
@@ -645,7 +649,7 @@ async def add_portfolio_symbol(
         await conn.commit()
 
 
-async def start_symbol_winddown(conn: aiosqlite.Connection, symbol: str) -> bool:
+async def start_symbol_winddown(conn: aiosqlite.Connection, symbol: str, *, commit: bool = True) -> bool:
     """사용자가 포트폴리오에서 종목을 삭제했지만 보유분이 남아있을 때 "정리 대기"로 표시한다.
     즉시 청산이 아니다 — 엔진은 신규매수를 멈추고, 매도 신호가 오거나 기한(WINDDOWN_MAX_DAYS)이
     지나면 전량 매도한다. 이미 정리 대기 중이면 시작 시각을 유지한다(기한 연장 방지)."""
@@ -653,7 +657,8 @@ async def start_symbol_winddown(conn: aiosqlite.Connection, symbol: str) -> bool
         "UPDATE portfolio_symbols SET winding_down_at = COALESCE(winding_down_at, ?) "
         "WHERE symbol = ? AND enabled = 1", (time.time(), symbol),
     )
-    await conn.commit()
+    if commit:
+        await conn.commit()
     return cur.rowcount > 0
 
 
@@ -1005,6 +1010,9 @@ async def decide_target_weight(conn: aiosqlite.Connection, proposal_id: int, app
     try:
         if approve:
             await _activate_weights(conn, "id", proposal_id)
+            if commit and settings.US_CORE_SGOV_ENABLED:
+                from core.us_market.allocation import check_weights
+                check_weights(await get_active_target_weights(conn))
         if commit:
             await conn.commit()
     except BaseException:
@@ -1014,6 +1022,14 @@ async def decide_target_weight(conn: aiosqlite.Connection, proposal_id: int, app
 
 async def _activate_weights(conn, column: str, value: int) -> None:
     assert column in ("id", "rebalance_event_id")
+    if settings.US_CORE_SGOV_ENABLED:
+        from core.us_market.strategy import core_sgov_allowed
+        rows = await conn.execute_fetchall(
+            f"SELECT symbol FROM target_weights WHERE {column}=? AND status='APPROVED' AND weight>0",
+            (value,))
+        for (symbol,) in rows:
+            if not core_sgov_allowed(symbol):
+                raise ValueError(f"Core/SGOV 편입 불가 {symbol}")
     await conn.execute(
         "INSERT INTO active_target_weights(symbol, weight, approved_at, source_proposal_id) "
         f"SELECT symbol, weight, decided_at, id FROM target_weights WHERE {column}=? AND status='APPROVED' "
@@ -1188,6 +1204,9 @@ async def apply_rebalance_event(
         )
         if applied:
             await _activate_weights(conn, "rebalance_event_id", event_id)
+            if settings.US_CORE_SGOV_ENABLED:
+                from core.us_market.allocation import check_weights
+                check_weights(await get_active_target_weights(conn))
             mkt = "overseas" if settings.BROKER.lower() == "meritz" else "domestic"
             eff_at = next_executable_at(now, mkt)
             ever_exec = 1 if eff_at <= now else 0
@@ -1679,6 +1698,10 @@ async def check_buy_blocked_by_override_policy(
     명시적으로 allow_reentry_after_manual_sell=True가 설정되지 않는 한 재진입을 보류한다.
     """
     sym = symbol.strip().upper()
+    if settings.US_CORE_SGOV_ENABLED and market == "overseas":
+        from core.us_market.strategy import core_sgov_allowed
+        if not core_sgov_allowed(sym):
+            return "Core/SGOV 매수 제한"
     policy = await get_symbol_override_policy(conn, sym, now=now)
     if policy is not None:
         if not bool(policy.get("allow_new_buy", 1)):

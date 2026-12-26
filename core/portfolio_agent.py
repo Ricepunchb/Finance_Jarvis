@@ -383,7 +383,7 @@ async def _propose_rebalance_inner(
     from core.war_room.policy import load_active_war_room_policy, log_war_room_shadow_event
 
     prof_type = (
-        "us_3sleeve"
+        ("us_core_sgov" if settings.US_CORE_SGOV_ENABLED else "us_3sleeve")
         if is_meritz
         else (
             "isa_accumulation"

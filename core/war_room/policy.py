@@ -395,7 +395,7 @@ def compute_war_room_policy(
     kr_fx_th = float(getattr(settings, "WAR_ROOM_KR_MACRO_USDKRW_5D_STRESS", 2.5))
     stress_inc_scale = float(getattr(settings, "WAR_ROOM_US_STRESS_INCOME_SCALE", 0.50))
 
-    is_us_profile = (profile_type == "us_3sleeve")
+    is_us_profile = profile_type in ("us_3sleeve", "us_core_sgov")
     policy.uptrend_sell_ratio_kr = base_sell_ratio
     policy.vix_panic_freeze = bool(policy.vix_value is not None and policy.vix_value >= vix_freeze_th)
     macro_vix_stress_us = bool(policy.vix_value is not None and policy.vix_value >= vix_th_us)
@@ -436,7 +436,9 @@ def compute_war_room_policy(
         (policy.hy_oas_value is not None and policy.hy_oas_value >= hy_th)
         or (policy.hyg_ief_z is not None and policy.hyg_ief_z <= us_hy_z_th)
     )
-    if defcon <= 2:
+    if profile_type == "us_core_sgov":
+        policy.us_income_budget_scale = 1.0  # No Income allocation to evacuate.
+    elif defcon <= 2:
         policy.us_income_budget_scale = 0.0
         policy.us_force_defensive_income = True
         policy.us_evac_reason = f"미래전략실 DEFCON {defcon} 선제 전량 SGOV 대피 (코어 65% 보존)"

@@ -102,7 +102,7 @@ def evaluate_us_exit_guard(
     pnl_pct = (current_price - avg_entry_price) / avg_entry_price
     effective_peak = max(peak_price or avg_entry_price, avg_entry_price, current_price)
 
-    if symbol and getattr(settings, "US_THREE_SLEEVE_ENABLED", False):
+    if symbol and settings.us_allocation_enabled:
         from core import exit_guard
         from core.us_market.strategy import (
             classify_us_symbol_role,
@@ -165,7 +165,7 @@ def evaluate_us_exit_guard(
                 "drop_from_peak": round(drop_from_peak * 100, 2),
                 "peak_price": effective_peak,
                 "reason": (
-                    f"🎯 [3-Sleeve 코어 분할익절] 최고가(${effective_peak:.2f}) 대비 "
+                    f"🎯 [미국 Core 분할익절] 최고가(${effective_peak:.2f}) 대비 "
                     f"{drop_from_peak * 100:.1f}% 하락 (15% 분할 익절, 평단 대비 {pnl_pct * 100:+.1f}%)"
                 ),
             }
@@ -280,7 +280,7 @@ def compute_us_signals(
     )
 
     # 1. 일봉 기술적 지표 계산 + 백테스트 검증 롤링 소티노(Dual-Sortino) 시그널 결합
-    ts_cfg = get_active_us_three_sleeve_config() if getattr(settings, "US_THREE_SLEEVE_ENABLED", False) else None
+    ts_cfg = get_active_us_three_sleeve_config() if settings.us_allocation_enabled else None
     daily_signal = compute_technical_signal(df_daily)
     us_sortino_sig = evaluate_us_live_symbol_signal(clean_sym, df_daily, three_sleeve_config=ts_cfg)
     if clean_sym in CASH_PARKING_ETFS:

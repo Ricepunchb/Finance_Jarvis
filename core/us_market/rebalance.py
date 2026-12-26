@@ -228,6 +228,65 @@ async def save_us_core_anchor_weights(conn, weights: Dict[str, float], *, commit
     return normed
 
 
+async def verify_core_addition(symbol: str) -> None:
+    """For manual additions outside the curated list, verify stock status before writing."""
+    from core.us_market.discovery import load_us_seed_candidates
+    from core.us_market.dynamic_universe import _equity_details
+    from core.us_market.strategy import core_sgov_allowed
+
+    symbol = symbol.strip().upper()
+    if not core_sgov_allowed(symbol):
+        raise ValueError(f"Core/SGOV 편입 불가 {symbol}")
+    if symbol == "SGOV" or any(row["symbol"] == symbol and allocation.eligible_candidate(row)
+                               for row in load_us_seed_candidates()):
+        return
+    try:
+        details = await asyncio.wait_for(asyncio.to_thread(_equity_details, symbol), timeout=8)
+    except Exception as exc:
+        raise ValueError(f"{symbol} 본주 여부 확인 실패") from exc
+    if (not details or details.get("quoteType") != "EQUITY" or details.get("symbol") != symbol
+            or not core_sgov_allowed(symbol, details.get("longName") or details.get("shortName") or "")):
+        raise ValueError(f"{symbol} 본주 여부 확인 실패")
+
+
+async def _publish_core_sgov(conn, weights, prior, *, exchange=None, winddown=None):
+    """Publish a complete manual change with the same checks as scheduled rotation."""
+    allocation.check_weights(weights)
+    if prior.keys() - weights.keys():
+        raise ValueError("기존 종목은 목표 비중을 명시하세요. 제외할 종목은 0으로 입력하세요.")
+    for sym, weight in weights.items():
+        if sym not in prior and weight > 0:
+            await verify_core_addition(sym)
+    await conn.execute("BEGIN IMMEDIATE")
+    try:
+        active = await db.get_active_target_weights(conn)
+        if {s:w for s,w in active.items() if w > 0} != prior or await allocation.pending(conn):
+            raise ValueError("목표 변경 또는 미체결 주문으로 비중 갱신 보류")
+        for sym, weight in weights.items():
+            if sym not in prior and weight == 0:
+                continue
+            if weight > 0 and sym not in prior:
+                exch = (exchange or {}).get(sym) or SYMBOL_EXCHANGE_MAP.get(sym, "NASD")
+                await db.add_portfolio_symbol(conn, sym, "overseas", exch, commit=False)
+                await db.upsert_us_watchlist_item(conn, sym, target_weight=weight, commit=False)
+            proposal = await db.propose_target_weight(
+                conn, sym, weight, "manual", "Core 65 / SGOV 35", commit=False)
+            await db.decide_target_weight(conn, proposal, True, commit=False)
+            if weight == 0:
+                if sym == winddown:
+                    await db.start_symbol_winddown(conn, sym, commit=False)
+                else:
+                    await db.finish_symbol_removal(conn, sym, commit=False)
+        allocation.check_weights(await db.get_active_target_weights(conn))
+        await save_us_core_anchor_weights(conn, weights, commit=False)
+        await allocation.sync_watchlist(conn)
+        await conn.commit()
+    except BaseException:
+        await conn.rollback()
+        raise
+    return {s:w for s,w in weights.items() if w > 0}
+
+
 async def set_us_target_weights(
     conn,
     weights: Dict[str, float],
@@ -244,6 +303,8 @@ async def set_us_target_weights(
     if getattr(settings, "DOMESTIC_ONLY", False) or getattr(settings, "BROKER", "kis").lower() != "meritz":
         raise ValueError("국내 전용 계좌에서는 미국장 목표 비중을 설정할 수 없습니다.")
 
+    if settings.US_CORE_SGOV_ENABLED and any(not math.isfinite(v) or v < 0 for v in weights.values()):
+        raise ValueError("목표 비중은 0 이상의 유한한 값이어야 합니다.")
     clean = {k.strip().upper(): max(0.0, float(v)) for k, v in weights.items() if k.strip()}
     total = sum(clean.values())
     if total <= 0:
@@ -254,6 +315,12 @@ async def set_us_target_weights(
         logger.info(f"미국장 목표 비중 입력 합계({total*100:.2f}%) ➔ 100.0%로 비례 정규화하여 저장합니다.")
         clean = {k: round(v / total, 4) for k, v in clean.items()}
 
+    if settings.US_CORE_SGOV_ENABLED:
+        if len(clean) != len(weights):
+            raise ValueError("종목 누락 또는 중복")
+        if abs(sum(clean.values()) - 1.) > 1e-9 and "SGOV" in clean:
+            clean["SGOV"] = round(1 - sum(w for s,w in clean.items() if s != "SGOV"), 4)
+        return await _publish_core_sgov(conn, clean, await get_us_target_weights(conn))
     existing_wl = {it["symbol"].upper(): it for it in await db.list_us_watchlist(conn)}
     for sym, w in clean.items():
         if w > 0:
@@ -324,13 +391,14 @@ async def add_us_portfolio_symbol(
     clean_exch = (exchange or "").strip().upper()
     if clean_exch not in ("NASD", "NYSE", "AMEX"):
         clean_exch = SYMBOL_EXCHANGE_MAP.get(clean_sym, "NASD")
-    SYMBOL_EXCHANGE_MAP[clean_sym] = clean_exch
+    if not settings.US_CORE_SGOV_ENABLED:
+        SYMBOL_EXCHANGE_MAP[clean_sym] = clean_exch
 
     from core.us_market.strategy import CASH_PARKING_ETFS, classify_us_symbol_role, is_income_covered_call_etf
 
     current_weights = await get_us_target_weights(conn)
     other_weights = {k: v for k, v in current_weights.items() if k != clean_sym and v > 0}
-    use_3sleeve = bool(getattr(settings, "US_THREE_SLEEVE_ENABLED", False))
+    use_3sleeve = bool(settings.us_allocation_enabled)
     added_role = classify_us_symbol_role(clean_sym)
 
     if auto_normalize and other_weights:
@@ -380,6 +448,12 @@ async def add_us_portfolio_symbol(
         new_weights = {k: round(v, 4) for k, v in other_weights.items()}
         new_weights[clean_sym] = round(w, 4)
 
+    if settings.US_CORE_SGOV_ENABLED:
+        if clean_sym == "SGOV":
+            raise ValueError("SGOV 목표는 일괄 비중 편집에서 변경하세요.")
+        updated = await _publish_core_sgov(conn, new_weights, current_weights, exchange={clean_sym:clean_exch})
+        return {"symbol": clean_sym, "exchange": clean_exch, "target_weight": updated[clean_sym],
+                "weights": updated, "total_weight": round(sum(updated.values()), 4)}
     await db.add_portfolio_symbol(conn, clean_sym, market="overseas", exchange=clean_exch)
     for sym_k, weight_v in new_weights.items():
         prop_id = await db.propose_target_weight(
@@ -411,6 +485,8 @@ async def remove_us_portfolio_symbol(
     conn,
     symbol: str,
     auto_normalize: bool = True,
+    *,
+    winddown: bool = False,
 ) -> Dict[str, Any]:
     """미국장 실제 계좌 포트폴리오에서 특정 종목을 수동 제외하고, 선택적으로 잔여 종목 비중을 100%로 재정규화한다."""
     if getattr(settings, "DOMESTIC_ONLY", False) or getattr(settings, "BROKER", "kis").lower() != "meritz":
@@ -430,6 +506,15 @@ async def remove_us_portfolio_symbol(
     remaining = {k: v for k, v in current_weights.items() if k != clean_sym and v > 0}
     if not remaining:
         raise ValueError("포트폴리오에 최소 1개 이상의 목표 비중 종목이 남아있어야 합니다.")
+
+    if settings.US_CORE_SGOV_ENABLED:
+        if clean_sym == "SGOV":
+            raise ValueError("Core/SGOV 전략에는 SGOV가 필요합니다.")
+        # Keep the other targets intact. Never increase exposure during removal.
+        remaining["SGOV"] = 1 - sum(w for s, w in remaining.items() if s != "SGOV")
+        updated = await _publish_core_sgov(conn, remaining | {clean_sym:0.}, current_weights,
+                                           winddown=clean_sym if winddown else None)
+        return {"symbol":clean_sym, "weights":updated, "total_weight":round(sum(updated.values()),4)}
 
     prop_id = await db.propose_target_weight(
         conn, clean_sym, 0.0, proposed_by="manual", rationale=f"미국장 포트폴리오 수동 제외 ({clean_sym})"
@@ -678,7 +763,7 @@ async def analyze_us_portfolio_drift(
 
     from core.us_market.strategy import CASH_PARKING_ETFS, is_income_covered_call_etf
 
-    use_3sleeve = bool(getattr(settings, "US_THREE_SLEEVE_ENABLED", False))
+    use_3sleeve = bool(settings.us_allocation_enabled)
     core_ceiling_band = float(getattr(settings, "US_CORE_BAND_CEILING_PCT", 0.12))
     income_drift_band = float(getattr(settings, "US_INCOME_DRIFT_BAND_PCT", 0.04))
 
@@ -808,6 +893,7 @@ async def analyze_us_portfolio_drift(
     blocked = await live_block_reason(conn, "overseas") if not settings.SHADOW_MODE else None
     return {
         "managed": managed,
+        "strategy_mode": settings.us_strategy_mode,
         "buy_rooms": rooms,
         "live_verified": verified,
         "execution_block": blocked,
@@ -848,7 +934,7 @@ def build_us_rebalance_plan(
     deficit_positions: List[USPositionStatus] = drift_data["deficit_positions"]
     band_pct = drift_data["band_pct"]
     use_3sleeve_explicit = drift_data.get("use_3sleeve")
-    use_3sleeve_global = bool(getattr(settings, "US_THREE_SLEEVE_ENABLED", False))
+    use_3sleeve_global = bool(settings.us_allocation_enabled)
     core_ceiling_band = float(getattr(settings, "US_CORE_BAND_CEILING_PCT", 0.12))
     income_drift_band = float(getattr(settings, "US_INCOME_DRIFT_BAND_PCT", 0.04))
 
@@ -994,7 +1080,7 @@ def build_us_rebalance_plan(
                     )
 
     # 3-Sleeve 유휴 달러(배당금/부분익절 잔여 현금) SGOV 자동 파킹
-    if not managed and getattr(settings, "US_THREE_SLEEVE_ENABLED", False) and getattr(settings, "US_PARK_IDLE_CASH_IN_SGOV", True):
+    if not managed and settings.us_allocation_enabled and getattr(settings, "US_PARK_IDLE_CASH_IN_SGOV", True):
         residual_after_buys = round(available_usd + total_sell_usd - total_buy_usd, 2)
         sgov_pos = next((p for p in positions if p.symbol in CASH_PARKING_ETFS and p.current_price > 0), None)
         existing_sgov_item = next(
@@ -1409,9 +1495,17 @@ async def propose_us_sortino_optimal_weights(
     current_weights = await get_us_target_weights(conn)
     cur = await conn.execute("SELECT symbol FROM portfolio_symbols WHERE market = 'overseas' AND enabled = 1")
     enabled_rows = await cur.fetchall()
-    symbols = sorted(set(current_weights.keys()) | {r["symbol"].upper() for r in enabled_rows})
+    universe = set(current_weights) | {r["symbol"].upper() for r in enabled_rows}
+    # Core/SGOV discovery owns new entries. Periodic allocation only resizes
+    # positive targets, while retaining zero rows needed for wind-down.
+    symbols = sorted(current_weights if settings.US_CORE_SGOV_ENABLED else universe)
     if not symbols:
+        if settings.US_CORE_SGOV_ENABLED:
+            raise ValueError("Core/SGOV 활성 종목 누락")
         symbols = sorted(DEFAULT_US_TARGET_WEIGHTS.keys())
+    if settings.US_CORE_SGOV_ENABLED:
+        from core.us_market.strategy import validate_core_sgov_symbols
+        validate_core_sgov_symbols(symbols)
 
     today_str = datetime.now(tz=KST).strftime("%Y-%m-%d")
     start_str = (datetime.now(tz=KST) - timedelta(days=120)).strftime("%Y-%m-%d")
@@ -1438,7 +1532,7 @@ async def propose_us_sortino_optimal_weights(
         if df is not None and not df.empty:
             data_by_symbol[sym] = df
 
-    use_3sleeve = bool(getattr(settings, "US_THREE_SLEEVE_ENABLED", False))
+    use_3sleeve = bool(settings.us_allocation_enabled)
     if allocation.enabled():
         allocation.check_weights(current_weights)
         missing = [sym for sym in symbols if sym not in data_by_symbol or len(data_by_symbol[sym]) < 15]
@@ -1461,7 +1555,7 @@ async def propose_us_sortino_optimal_weights(
         # [모드 3-2] 미래전략실 미국장 3-Sleeve 인컴 선제 SGOV 대피 정책 조회
         from core.war_room.policy import load_active_war_room_policy, log_war_room_shadow_event
 
-        wr_policy = await load_active_war_room_policy(profile_type="us_3sleeve")
+        wr_policy = await load_active_war_room_policy(profile_type=settings.us_strategy_mode)
         use_wr_us = bool(wr_policy.is_active_mode3 and not wr_policy.is_stale)
 
         diag = compute_us_live_optimal_weights(
@@ -1474,8 +1568,10 @@ async def propose_us_sortino_optimal_weights(
             war_room_income_scale=wr_policy.us_income_budget_scale if use_wr_us else 1.0,
             war_room_force_defensive_income=wr_policy.us_force_defensive_income if use_wr_us else False,
         )
+        if ts_cfg.core_sgov:
+            diag["full_weights"].update(dict.fromkeys(universe - set(symbols), 0.0))
         # Shadow 모드: 실비중은 기존 3-Sleeve 그대로 두고, 미래전략실 선제 SGOV 대피 시뮬레이션만 원장에 기록
-        if wr_policy.is_shadow and not wr_policy.is_stale and (
+        if not ts_cfg.core_sgov and wr_policy.is_shadow and not wr_policy.is_stale and (
             wr_policy.us_force_defensive_income or wr_policy.us_income_budget_scale < 0.999
         ):
             shadow_diag = compute_us_live_optimal_weights(
@@ -1511,20 +1607,21 @@ async def propose_us_sortino_optimal_weights(
 
     applied = False
     if apply_immediately and full_weights_to_apply:
-        applied_weights = await set_us_target_weights(
-            conn,
-            full_weights_to_apply,
-            preserve_universe=use_3sleeve,
-            update_core_anchor=not use_3sleeve,
-        )
-        if use_3sleeve:
+        if settings.US_CORE_SGOV_ENABLED:
+            applied_weights = await allocation.apply_targets(
+                conn, full_weights_to_apply, current_weights, diag["regime"])
+        else:
+            applied_weights = await set_us_target_weights(
+                conn, full_weights_to_apply, preserve_universe=use_3sleeve,
+                update_core_anchor=not use_3sleeve)
+        if use_3sleeve and not settings.US_CORE_SGOV_ENABLED:
             await db.set_state(conn, STATE_US_LAST_REGIME, str(diag.get("regime", "")))
             await db.set_state(conn, STATE_US_LAST_3SLEEVE_REBAL, str(time.time()))
         applied = True
         try:
             from core.us_market.notifier import notify_rebalance_event
             await notify_rebalance_event(
-                title="미국장 3-Sleeve 목표 비중 리밸런싱 반영" if use_3sleeve else "미국장 최적 목표 비중 리밸런싱 반영",
+                title="미국장 목표 비중 리밸런싱 반영",
                 summary=str(diag.get("regime_label") or "포트폴리오 목표 비중 갱신"),
                 weights=applied_weights,
             )

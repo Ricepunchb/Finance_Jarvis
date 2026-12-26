@@ -170,9 +170,16 @@ class BacktestEngine:
             from core.backtest.us_strategy import is_us_portfolio
             effective_mode = "us_adaptive" if is_us_portfolio(self.symbols) else "kr_swing"
 
-        if effective_mode == "us_3sleeve":
+        if effective_mode in ("us_3sleeve", "us_core_sgov"):
             from core.backtest.us_strategy import run_us_three_sleeve_backtest
-            from core.us_market.strategy import get_active_us_three_sleeve_config
+            from core.us_market.strategy import USThreeSleeveConfig, get_active_us_three_sleeve_config
+            core_sgov = effective_mode == "us_core_sgov"
+            cfg = get_active_us_three_sleeve_config()
+            if core_sgov and not cfg.core_sgov:
+                cfg = USThreeSleeveConfig(core_sgov=True, income_budget=0, sgov_floor=.35,
+                                           rebalance_trading_days=30)
+            elif not core_sgov and cfg.core_sgov:
+                cfg = USThreeSleeveConfig(rebalance_trading_days=cfg.rebalance_trading_days)
             return run_us_three_sleeve_backtest(
                 symbols=self.symbols,
                 data_by_symbol=self.data,
@@ -182,7 +189,9 @@ class BacktestEngine:
                 target_weights=self.target_weights,
                 fee_rate=self.fee_rate,
                 slippage_pct=self.slippage_pct,
-                config=get_active_us_three_sleeve_config(),
+                config=cfg,
+                div_tax_rate=.15 if core_sgov else 0.,
+                core_risk=(cfg.position_cap, .08, 10) if core_sgov else None,
                 macro_signals_by_date=self.macro_signals_by_date,
             )
 

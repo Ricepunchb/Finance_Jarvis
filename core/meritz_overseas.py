@@ -460,7 +460,9 @@ async def order(
 
     if side == "buy":
         notional_usd = float(qty) * price_adjusted
-        from core.us_market.strategy import CASH_PARKING_ETFS
+        from core.us_market.strategy import CASH_PARKING_ETFS, core_sgov_allowed
+        if settings.US_CORE_SGOV_ENABLED and not core_sgov_allowed(clean_sym):
+            raise MeritzApiError(rsp_cd="CORE_SGOV_BLOCK", message=f"Core/SGOV 매수 제한 {clean_sym}")
         is_cash_park = clean_sym in CASH_PARKING_ETFS
         eff_max_notional = (
             settings.MAX_ORDER_NOTIONAL_USD * 2.0 if int(qty) == 1 else settings.MAX_ORDER_NOTIONAL_USD

@@ -5,6 +5,7 @@ from zoneinfo import ZoneInfo
 
 from core import db
 from core.config import settings
+from core.us_market.strategy import core_sgov_allowed, validate_core_sgov_symbols
 from core.utils.us_calendar import is_us_trading_day, regular_close
 
 NY = ZoneInfo("America/New_York")
@@ -12,7 +13,7 @@ NY = ZoneInfo("America/New_York")
 
 def enabled():
     return (settings.US_MANAGED_ALLOCATION and settings.PROFILE_NAME == "meritz"
-            and settings.BROKER == "meritz" and settings.US_THREE_SLEEVE_ENABLED
+            and settings.BROKER == "meritz" and settings.us_allocation_enabled
             and not settings.DOMESTIC_ONLY)
 
 
@@ -23,10 +24,21 @@ def core_cap():
     return cap
 
 
-def check_weights(weights):
+def check_weights(weights, *, enforce_policy=True):
     if (not weights or any(not isfinite(w) or not 0 <= w <= 1 for w in weights.values())
             or abs(sum(weights.values()) - 1) > .0001):
         raise ValueError("미국 목표 비중 검증 실패")
+    if enforce_policy and settings.US_CORE_SGOV_ENABLED:
+        validate_core_sgov_symbols([s for s, w in weights.items() if w > 0])
+        if (abs(sum(weights.values()) - 1) > 1e-8
+                or weights["SGOV"] < settings.US_SGOV_FLOOR_PCT - 1e-9
+                or sum(w for s, w in weights.items() if s != "SGOV") > settings.US_CORE_BUDGET_PCT + 1e-9
+                or any(w > core_cap() + 1e-9 for s, w in weights.items() if s != "SGOV")):
+            raise ValueError("Core 65%, SGOV 최소 35%, 종목별 상한 확인 필요")
+
+
+def eligible_candidate(row):
+    return core_sgov_allowed(row["symbol"], row.get("name") or "", row.get("universe_tag") or "")
 
 
 def loss_zone(price, avg, stop):
@@ -97,6 +109,8 @@ def rotate(current, scores, ranked, protected, streaks, equity, slots, max_names
     if not isfinite(equity) or equity <= 0:
         raise ValueError("미국 자산 평가액 확인 필요")
     check_weights(current)
+    if settings.US_CORE_SGOV_ENABLED:
+        ranked = [row for row in ranked if eligible_candidate(row)]
     core = {s:w for s,w in current.items() if w > 0 and s not in protected
             and s not in CASH_PARKING_ETFS and not is_income_covered_call_etf(s)
             and s not in DEFENSIVE_CORE_ETFS}
@@ -159,7 +173,7 @@ async def apply_targets(conn, weights, prior, regime):
     """Publish a complete strategy snapshot or none, never overwrite newer decisions."""
     import time
     from core.us_market.strategy import CASH_PARKING_ETFS, is_income_covered_call_etf
-    check_weights(weights)
+    check_weights(weights, enforce_policy=False)
     weights = dict(weights)
     overflow = 0.
     for s,w in weights.items():
@@ -178,8 +192,9 @@ async def apply_targets(conn, weights, prior, regime):
         if ({s:w for s,w in active.items() if w>0} != prior or set(weights) != universe
                 or not set(active).issubset(universe) or await pending(conn)):
             raise ValueError("목표·유니버스 변경 또는 미체결 주문")
+        source = "system_core_sgov" if settings.US_CORE_SGOV_ENABLED else "system_3sleeve"
         for sym,w in weights.items():
-            prop = await db.propose_target_weight(conn,sym,w,"system_3sleeve",regime,commit=False)
+            prop = await db.propose_target_weight(conn,sym,w,source,regime,commit=False)
             await db.decide_target_weight(conn,prop,True,commit=False)
             await db.upsert_us_watchlist_item(conn,sym,target_weight=w,commit=False)
         check_weights(await db.get_active_target_weights(conn))
@@ -200,6 +215,16 @@ async def buy_room(conn, sym, price, avg, qty, equity, target):
     from core.profit_protection import buy_block
     if not all(isfinite(v) for v in (price,avg,qty,equity,target)) or min(price,equity,target)<=0:
         return 0
+    if settings.US_CORE_SGOV_ENABLED:
+        if not core_sgov_allowed(sym):
+            return 0
+        active = await db.get_active_target_weights(conn)
+        try:
+            check_weights(active)
+        except ValueError:
+            return 0
+        if active.get(sym) != target:
+            return 0
     if await buy_block(conn,sym,True,time.time()):
         return 0
     if sym in CASH_PARKING_ETFS:

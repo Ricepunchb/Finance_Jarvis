@@ -15,7 +15,8 @@ from core.us_market import allocation as a, evolution, rebalance as rb
 @pytest.fixture
 def managed(tmp_path, monkeypatch):
     for name, value in dict(PROFILE_NAME="meritz", BROKER="meritz", IS_MOCK=False,
-            US_MANAGED_ALLOCATION=True, US_THREE_SLEEVE_ENABLED=True, DOMESTIC_ONLY=False,
+            US_MANAGED_ALLOCATION=True, US_THREE_SLEEVE_ENABLED=True, US_CORE_SGOV_ENABLED=False,
+            DOMESTIC_ONLY=False,
             US_CORE_POSITION_CAP=.35, MAX_POSITION_PCT=.65, STOP_LOSS_PCT=.08,
             MAX_ORDER_NOTIONAL_USD=1000, ORDER_LEDGER_ENABLED=True, SHADOW_MODE=False,
             DB_PATH=str(tmp_path/"demo.db")).items():

@@ -231,6 +231,12 @@ async def get_config():
         "proxy_trading_enabled": is_proxy,
         "cycle_interval_sec": CYCLE_INTERVAL_SEC,
         "us_managed_allocation": settings.US_MANAGED_ALLOCATION,
+        "us_strategy_mode": settings.us_strategy_mode if settings.BROKER == "meritz" else None,
+        "us_allocation": {
+            "core": settings.US_CORE_BUDGET_PCT,
+            "income": settings.US_INCOME_BUDGET_PCT,
+            "sgov_floor": settings.US_SGOV_FLOOR_PCT,
+        } if settings.us_allocation_enabled else None,
         "us_core_position_cap": settings.US_CORE_POSITION_CAP,
         "us_rebalance_sessions": settings.US_REBALANCE_TRADING_DAYS,
         "profit_protection": {
@@ -324,7 +330,12 @@ async def add_symbol(req: AddSymbolRequest):
         is_domestic = await get_effective_domestic_only(conn)
         if is_domestic and req.market != "domestic":
             raise HTTPException(status_code=400, detail="국내 전용 모드(DOMESTIC_ONLY)라 해외 종목은 등록할 수 없습니다")
+        if settings.US_CORE_SGOV_ENABLED and req.market == "overseas":
+            from core.us_market.rebalance import verify_core_addition
+            await verify_core_addition(sym)
         await db.add_portfolio_symbol(conn, sym, req.market, req.exchange)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     finally:
         await conn.close()
     return {"status": "added", "symbol": sym}
@@ -353,6 +364,13 @@ async def remove_symbol(symbol: str):
         if symbol not in rows:
             raise HTTPException(status_code=404, detail=f"등록된 종목이 아닙니다: {symbol}")
         position = await db.get_position(conn, symbol)
+        if settings.US_CORE_SGOV_ENABLED:
+            from core.us_market.rebalance import remove_us_portfolio_symbol
+            try:
+                await remove_us_portfolio_symbol(conn, symbol, winddown=True)
+            except ValueError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            return {"status": "winding_down", "symbol": symbol, "qty": position["qty"] if position else None}
         # 해외 종목은 관리 중일 때만 잔고가 동기화되어 positions가 낡았을 수 있으므로 0이어도 믿지 않는다 —
         # 정리 대기로 넘기고, 엔진이 실제 잔고를 보고 보유가 없으면 제거한다.
         if rows[symbol]["market"] != "overseas" and (not position or float(position["qty"] or 0) <= 0):
@@ -374,8 +392,17 @@ async def set_weight(req: SetWeightRequest):
     """Phase 1: 목표비중을 수동으로 입력 -> 즉시 승인 (LLM 제안/승인 워크플로는 Phase 2)."""
     conn = await db.get_connection()
     try:
-        proposal_id = await db.propose_target_weight(conn, req.symbol, req.weight, proposed_by="manual")
-        await db.decide_target_weight(conn, proposal_id, approve=True)
+        if settings.US_CORE_SGOV_ENABLED:
+            from core.us_market.rebalance import add_us_portfolio_symbol, remove_us_portfolio_symbol
+            if req.weight == 0:
+                await remove_us_portfolio_symbol(conn, req.symbol, winddown=True)
+            else:
+                await add_us_portfolio_symbol(conn, req.symbol, req.weight)
+        else:
+            proposal_id = await db.propose_target_weight(conn, req.symbol, req.weight, proposed_by="manual")
+            await db.decide_target_weight(conn, proposal_id, approve=True)
+    except (LookupError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     finally:
         await conn.close()
     return {"status": "approved", "symbol": req.symbol, "weight": req.weight}
@@ -886,6 +913,8 @@ async def run_backtest_endpoint(req: RunBacktestRequest):
     try:
         runner = BacktestRunner(conn, client=engine.client)
         return await runner.run(config)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as e:
         logger.exception("백테스트 실행 실패")
         raise HTTPException(status_code=500, detail=str(e))

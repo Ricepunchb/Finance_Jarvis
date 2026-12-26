@@ -1,5 +1,5 @@
 # core/us_market/strategy.py
-"""미국장 전용 국면 적응형 듀얼 소티노 & 3-Sleeve(User Core + NAV-Guarded Income + SGOV Shield) 전략 코어.
+"""미국장 Core 65 / SGOV 35 실전 전략 및 과거 3-Sleeve, Dual-Sortino 비교 엔진.
 
 소프트웨어 공학적 설계 원칙:
 1. 단일 진실 공급원 (Single Source of Truth & DRY):
@@ -137,6 +137,8 @@ class USThreeSleeveConfig:
     core_trailing_sell_ratio_uptrend: float = 0.15
     core_band_ceiling_pct: float = 0.12
     park_idle_cash_in_sgov: bool = True
+    core_sgov: bool = False
+    position_cap: float = 0.35
 
 
 DEFAULT_US_STRATEGY_CONFIG = USDualSortinoConfig()
@@ -148,6 +150,8 @@ def get_active_us_three_sleeve_config() -> USThreeSleeveConfig:
     from core.config import settings
 
     return USThreeSleeveConfig(
+        core_sgov=settings.US_CORE_SGOV_ENABLED,
+        position_cap=min(settings.US_CORE_POSITION_CAP, settings.MAX_POSITION_PCT),
         core_budget=float(getattr(settings, "US_CORE_BUDGET_PCT", 0.65)),
         income_budget=float(getattr(settings, "US_INCOME_BUDGET_PCT", 0.30)),
         sgov_floor=float(getattr(settings, "US_SGOV_FLOOR_PCT", 0.05)),
@@ -220,6 +224,28 @@ def is_income_covered_call_etf(symbol: str, name: str = "", universe_tag: str = 
     if name_l and any(kw in name_l for kw in _INCOME_ETF_NAME_KEYWORDS):
         return True
     return False
+
+
+def core_sgov_allowed(symbol: str, name: str = "", universe_tag: str = "") -> bool:
+    """Shared eligibility for discovery, targets, replay and the final buy guard."""
+    from core.news.etf_mapper import load_etf_map
+
+    sym = symbol.strip().upper()
+    if sym == "SGOV":
+        return True
+    if not sym or sym in CASH_PARKING_ETFS or is_income_covered_call_etf(sym, name, universe_tag):
+        return False
+    info = load_etf_map().get(sym, {})
+    return (info.get("type") != "SINGLE_STOCK"
+            and not is_income_covered_call_etf(sym, name=info.get("name") or ""))
+
+
+def validate_core_sgov_symbols(symbols):
+    if "SGOV" not in symbols:
+        raise ValueError("Core/SGOV 전략에는 SGOV가 필요합니다.")
+    blocked = sorted(s for s in symbols if not core_sgov_allowed(s))
+    if blocked:
+        raise ValueError(f"Core/SGOV 편입 불가 {blocked}")
 
 
 def classify_us_symbol_role(symbol: str, name: str = "", universe_tag: str = "") -> str:
@@ -821,6 +847,10 @@ def compute_us_live_optimal_weights(
     use_3sleeve = (three_sleeve_config is not None) or (user_core_weights is not None)
     ts_cfg = three_sleeve_config or DEFAULT_US_THREE_SLEEVE_CONFIG
     cooldown_set = {s.strip().upper() for s in (sl_cooldown_symbols or set())}
+    if ts_cfg.core_sgov:
+        validate_core_sgov_symbols(clean_syms)
+        if ts_cfg.income_budget or not math.isclose(ts_cfg.core_budget + ts_cfg.sgov_floor, 1):
+            raise ValueError("Core/SGOV 비중 설정 오류")
 
     mats = compute_dual_sortino_matrices(
         clean_syms,
@@ -831,6 +861,8 @@ def compute_us_live_optimal_weights(
         breadth_min_ret_override=ts_cfg.breadth_min_ret if use_3sleeve else None,
     )
     if mats is None or len(mats.close_df) == 0:
+        if ts_cfg.core_sgov:
+            raise ValueError("Core/SGOV 일봉 부족으로 목표 갱신 보류")
         eq_w = round(1.0 / max(1, len(clean_syms)), 4)
         return {
             "regime": "NEUTRAL",
@@ -854,10 +886,13 @@ def compute_us_live_optimal_weights(
     if use_3sleeve:
         eff_inc_scale = max(0.0, min(1.0, float(war_room_income_scale)))
         breadth_defensive = breadth_ma15 <= ts_cfg.breadth_defensive_threshold
-        macro_defensive = bool(war_room_force_defensive_income or eff_inc_scale <= 0.0)
+        macro_defensive = not ts_cfg.core_sgov and (war_room_force_defensive_income or eff_inc_scale <= 0.0)
         is_defensive_regime = breadth_defensive or macro_defensive
         regime_code = "THREE_SLEEVE_RISK_OFF" if is_defensive_regime else "THREE_SLEEVE_EXPANSION"
-        if breadth_defensive:
+        if ts_cfg.core_sgov:
+            regime_code = "CORE_SGOV_RISK_OFF" if is_defensive_regime else "CORE_SGOV_EXPANSION"
+            regime_label = f"Core 65 / SGOV 35 ({'방어' if is_defensive_regime else '확장'}, Breadth={breadth_ma15:.2f})"
+        elif breadth_defensive:
             regime_label = (
                 f"🛡️ 3-Sleeve Risk-Off 방어 국면 (Breadth={breadth_ma15:.2f} <= {ts_cfg.breadth_defensive_threshold:.2f} ➔ 인컴 전량 SGOV 대피)"
             )
@@ -892,6 +927,15 @@ def compute_us_live_optimal_weights(
                     rec_weights[s] = round((0.5 * u_w + 0.5 / n_c) * eff_core_budget, 4)
                 else:
                     rec_weights[s] = round(u_w * eff_core_budget, 4)
+
+        if ts_cfg.core_sgov and core_syms:
+            # Preserve the cash floor even if rounding several anchors up.
+            for s in core_syms:
+                rec_weights[s] = min(rec_weights[s], ts_cfg.position_cap)
+            excess = round(sum(rec_weights.values()) - eff_core_budget, 4)
+            if excess > 0:
+                largest = max(core_syms, key=rec_weights.get)
+                rec_weights[largest] = round(rec_weights[largest] - excess, 4)
 
         # 2) Income Sleeve (30%): 확장 국면 & NAV 안정 + Total-Return 정배열 통과 Top-K(기본 2)
         income_nav_status: Dict[str, Dict[str, Any]] = {}
@@ -960,7 +1004,7 @@ def compute_us_live_optimal_weights(
         sgov_total = round(sum(rec_weights.get(s, 0.0) for s in cash_syms), 4)
 
         return {
-            "strategy_mode": "us_3sleeve",
+            "strategy_mode": "us_core_sgov" if ts_cfg.core_sgov else "us_3sleeve",
             "regime": regime_code,
             "regime_label": regime_label,
             "is_defensive": is_defensive_regime,

@@ -90,6 +90,7 @@ def test_dynamic_discovery_adds_verified_stocks_to_ranking_and_expires_them(tmp_
     monkeypatch.setattr(settings, "DB_PATH", str(tmp_path / "account.db"))
     monkeypatch.setattr(settings, "INTEL_DB_PATH", intel_path)
     monkeypatch.setattr(settings, "US_THREE_SLEEVE_ENABLED", False)
+    monkeypatch.setattr(settings, "US_CORE_SGOV_ENABLED", False)
     now = time.time()
     quote = {
         "symbol": "NEWCO", "longName": "Newco Inc.", "quoteType": "EQUITY", "exchange": "NMS",

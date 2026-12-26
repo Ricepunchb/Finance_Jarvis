@@ -50,7 +50,22 @@ class BacktestRunner:
         from core.utils.symbol_mapper import is_overseas_symbol
 
         data_by_symbol: Dict[str, pd.DataFrame] = {}
-        total_return = config.strategy_mode.strip().lower() == "us_3sleeve"
+        mode = config.strategy_mode.strip().lower()
+        total_return = mode in ("us_3sleeve", "us_core_sgov")
+        if mode == "us_core_sgov":
+            from core.us_market.strategy import validate_core_sgov_symbols
+            from core.us_market.rebalance import STATE_US_CORE_ANCHOR
+            from core import db
+            import json
+
+            symbols = list(dict.fromkeys(s.strip().upper() for s in config.symbols))
+            validate_core_sgov_symbols(symbols)
+            weights = config.target_weights
+            if weights is None and settings.US_CORE_SGOV_ENABLED:
+                anchors = json.loads(await db.get_state(self.conn, STATE_US_CORE_ANCHOR) or "{}")
+                if set(anchors) == set(symbols) - {"SGOV"}:
+                    weights = anchors
+            config = config.model_copy(update={"symbols": symbols, "target_weights": weights})
         for sym in dict.fromkeys(config.symbols):
             if total_return:
                 data_by_symbol[sym] = await self.data_manager.total_return_bars(sym, config.start_date, config.end_date)

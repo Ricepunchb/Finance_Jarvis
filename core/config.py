@@ -119,9 +119,10 @@ class Settings(BaseSettings):
     BAND_CEILING_RELATIVE_MULT: float = 1.8      # 목표비중 대비 최대 1.8배 상한
     BAND_CEILING_RELATIVE_MIN_BUF: float = 0.04  # 최소 target + band + 4%p 여유 보장
 
-    # --- 미국장 3-Sleeve (User Core + NAV-Guarded Income + SGOV Shield) 전용 파라미터 ---
+    # --- 미국장 Core 65 / SGOV 35 및 기존 3-Sleeve 비교용 파라미터 ---
     # 국내장 TRAILING_* 파라미터와 완전히 격리되어 상호 간섭을 원천 차단한다.
-    US_THREE_SLEEVE_ENABLED: bool = False             # 메리츠 해외 프로필(.env.meritz)에서 True 활성화
+    US_THREE_SLEEVE_ENABLED: bool = False  # legacy profile
+    US_CORE_SGOV_ENABLED: bool = False
     US_MANAGED_ALLOCATION: bool = False
     US_CORE_POSITION_CAP: float = 0.35
     US_CORE_BUDGET_PCT: float = 0.65                  # 코어 복리 슬리브 비중 (65%)
@@ -449,8 +450,27 @@ class Settings(BaseSettings):
     FINNHUB_API_KEY: str = ""                      # Finnhub 거시 캘린더·컨센서스 API (https://finnhub.io, 선택)
     FRED_API_KEY: str = ""                         # 미국 FRED Official API (https://fred.stlouisfed.org, 선택 — 미입력 시 무인증 CSV 사용)
 
+    @property
+    def us_allocation_enabled(self) -> bool:
+        return self.US_CORE_SGOV_ENABLED or self.US_THREE_SLEEVE_ENABLED
+
+    @property
+    def us_strategy_mode(self) -> str:
+        if self.US_CORE_SGOV_ENABLED:
+            return "us_core_sgov"
+        return "us_3sleeve" if self.US_THREE_SLEEVE_ENABLED else "us_adaptive"
+
     @model_validator(mode="after")
     def _sync_profile_paths(self):
+        if self.US_CORE_SGOV_ENABLED:
+            if (self.PROFILE_NAME != "meritz" or self.BROKER != "meritz" or self.DOMESTIC_ONLY
+                    or not self.US_MANAGED_ALLOCATION or self.US_THREE_SLEEVE_ENABLED):
+                raise ValueError("Core/SGOV requires the managed Meritz profile and legacy mode off")
+            if ((self.US_CORE_BUDGET_PCT, self.US_INCOME_BUDGET_PCT, self.US_SGOV_FLOOR_PCT)
+                    != (.65, 0., .35) or self.US_CORE_WEIGHT_MODE != "user_weights"
+                    or not self.US_PARK_IDLE_CASH_IN_SGOV
+                    or not 0 < min(self.US_CORE_POSITION_CAP, self.MAX_POSITION_PCT) <= .35):
+                raise ValueError("Core/SGOV requires 65/0/35, user weights, SGOV parking and cap <=35%")
         if self.PROFILE_NAME and self.PROFILE_NAME != "default":
             # DB_PATH가 하드코딩 기본값이면 프로필별 DB로 자동 재할당
             if self.DB_PATH == "data/jarvis.db":

@@ -48,7 +48,7 @@ def _make_bars(dates, start_price, daily_ret, div_every=0, div_amt=0.0):
     return pd.DataFrame(rows)
 
 
-def test_env_meritz_loads_user_core_3sleeve_params_without_affecting_kr_defaults():
+def test_env_meritz_loads_core_sgov_params_without_affecting_kr_defaults():
     """`.env.meritz`에 확정된 User Core 최종 파라미터가 정확히 반영되고, 기본(KR) 설정은 영향받지 않음을 검증."""
     # KR 기본값 불변성 검증
     kr_default = Settings(_env_file=None)
@@ -63,10 +63,11 @@ def test_env_meritz_loads_user_core_3sleeve_params_without_affecting_kr_defaults
     ms = Settings(_env_file=str(meritz_env))
     assert ms.TRAILING_ATR_MULT == 2.5
     assert ms.TRAILING_ARM_FALLBACK_PCT == 0.03
-    assert ms.US_THREE_SLEEVE_ENABLED is True
+    assert ms.US_CORE_SGOV_ENABLED and ms.us_allocation_enabled
+    assert ms.US_THREE_SLEEVE_ENABLED is False
     assert ms.US_CORE_BUDGET_PCT == 0.65
-    assert ms.US_INCOME_BUDGET_PCT == 0.30
-    assert ms.US_SGOV_FLOOR_PCT == 0.05
+    assert ms.US_INCOME_BUDGET_PCT == 0
+    assert ms.US_SGOV_FLOOR_PCT == 0.35
     assert ms.US_CORE_WEIGHT_MODE == "user_weights"
     assert ms.US_BREADTH_DEFENSIVE_THRESHOLD == 0.30
     assert ms.US_REBALANCE_TRADING_DAYS == (30 if ms.US_MANAGED_ALLOCATION else 20)
@@ -178,6 +179,7 @@ def test_live_pipeline_onboarding_preserve_universe_and_sgov_parking(monkeypatch
     from core.us_market import rebalance as us_reb
 
     monkeypatch.setattr(settings, "US_MANAGED_ALLOCATION", False)  # legacy SGOV parking
+    monkeypatch.setattr(settings, "US_CORE_SGOV_ENABLED", False)
     monkeypatch.setattr(settings, "DOMESTIC_ONLY", False)
     monkeypatch.setattr(settings, "BROKER", "meritz")
     monkeypatch.setattr(settings, "US_THREE_SLEEVE_ENABLED", True)

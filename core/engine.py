@@ -763,7 +763,7 @@ class TradingEngine:
                         if (
                             market == "overseas"
                             and self.is_meritz
-                            and getattr(settings, "US_THREE_SLEEVE_ENABLED", False)
+                            and settings.US_THREE_SLEEVE_ENABLED
                             and winddown_liquidating is None
                             and await db.is_active_weight_from_proposer(self.conn, symbol, "system_3sleeve")
                         ):
@@ -1896,7 +1896,7 @@ class TradingEngine:
 
         is_cash_parking_etf = symbol.strip().upper() in CASH_PARKING_ETFS
         sym_role = classify_us_symbol_role(symbol)
-        use_3sleeve = bool(getattr(settings, "US_THREE_SLEEVE_ENABLED", False))
+        use_3sleeve = bool(settings.us_allocation_enabled)
         ts_cfg = get_active_us_three_sleeve_config() if use_3sleeve else None
         df = None
         tech_signal = None
@@ -1991,7 +1991,7 @@ class TradingEngine:
             elif use_3sleeve and ts_cfg is not None:
                 from core.war_room.policy import load_active_war_room_policy, log_war_room_shadow_event
 
-                wr_us_exit_pol = await load_active_war_room_policy(profile_type="us_3sleeve")
+                wr_us_exit_pol = await load_active_war_room_policy(profile_type=settings.us_strategy_mode if settings.US_CORE_SGOV_ENABLED else "us_3sleeve")
                 eff_us_core_sell = (
                     wr_us_exit_pol.core_trailing_sell_ratio_us
                     if (wr_us_exit_pol.is_active_mode3 and not wr_us_exit_pol.is_stale)
@@ -2165,7 +2165,7 @@ class TradingEngine:
         if use_3sleeve and is_cash_parking_etf and target_weight > 0 and current_weight > target_weight:
             await self._log_no_op(
                 cycle_id, symbol, target_weight,
-                "3-Sleeve 현금 파킹 ETF 과비중 유지 (유휴 달러 파킹 보존)",
+                "SGOV 등 현금성 ETF 과비중 유지 (유휴 달러 파킹 보존)",
                 context,
             )
             return
@@ -2180,7 +2180,7 @@ class TradingEngine:
             effective_band = settings.REBALANCE_BAND_PCT
         from core.war_room.policy import load_active_war_room_policy, log_war_room_shadow_event
 
-        wr_us_policy = await load_active_war_room_policy(profile_type="us_3sleeve")
+        wr_us_policy = await load_active_war_room_policy(profile_type=settings.us_strategy_mode if settings.US_CORE_SGOV_ENABLED else "us_3sleeve")
         wr_us_vetoed, wr_us_rule, wr_us_reason = wr_us_policy.is_symbol_buy_vetoed(
             symbol, "", is_defensive=is_defensive, is_accumulation=is_accumulation
         )

@@ -1,5 +1,5 @@
 # pages/5_전략_백테스트.py
-"""전략 백테스트 전용 페이지 — 국내 스윙 전략과 미국장 3-Sleeve / Dual-Sortino 전략을 과거 데이터로 시뮬레이션한다."""
+"""전략 백테스트 전용 페이지 — 국내 스윙 전략과 미국장 Core/SGOV, 기존 3-Sleeve, Dual-Sortino 전략을 과거 데이터로 시뮬레이션한다."""
 import importlib
 import streamlit as st
 

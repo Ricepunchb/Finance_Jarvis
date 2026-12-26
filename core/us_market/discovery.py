@@ -720,6 +720,9 @@ async def propose_us_discovery_portfolio_weights(
         if sym.strip().isalpha() and float(w or 0) > 0:
             init_weights[sym.strip().upper()] = float(w)
 
+    if settings.US_CORE_SGOV_ENABLED:
+        from core.us_market import allocation
+        allocation.check_weights(init_weights)
     if not init_weights:
         init_weights = dict(DEFAULT_US_TARGET_WEIGHTS)
 
@@ -732,9 +735,12 @@ async def propose_us_discovery_portfolio_weights(
         if c.get("universe_tag") != US_DYNAMIC_TAG
         or is_qualified_dynamic_pick(c, min_score=max(DEFAULT_US_DISCOVERY_MIN_SCORE, min_discovery_score))
     ]
+    if settings.US_CORE_SGOV_ENABLED:
+        proposal_candidates = [c for c in proposal_candidates
+                               if allocation.eligible_candidate(c) and c["symbol"] != "SGOV"]
     eligible_new = select_additions(proposal_candidates, init_weights, max_new_additions, min_discovery_score)
 
-    use_3sleeve = bool(getattr(settings, "US_THREE_SLEEVE_ENABLED", False))
+    use_3sleeve = bool(settings.us_allocation_enabled)
     ts_cfg = get_active_us_three_sleeve_config() if use_3sleeve else None
 
     added_syms: List[str] = [c["symbol"] for c in eligible_new]
@@ -804,8 +810,12 @@ async def propose_us_discovery_portfolio_weights(
     total_w = sum(proposed.values())
     if total_w > 0 and abs(total_w - 1.0) > 1e-5:
         anchor_key = max(proposed, key=lambda k: proposed[k])
+        if settings.US_CORE_SGOV_ENABLED and existing_core:
+            anchor_key = max(existing_core, key=proposed.get)
         proposed[anchor_key] = round(proposed[anchor_key] + (1.0 - total_w), 4)
 
+    if settings.US_CORE_SGOV_ENABLED:
+        allocation.check_weights(proposed)
     items_detail: List[Dict[str, Any]] = []
     for sym, new_w in sorted(proposed.items(), key=lambda x: x[1], reverse=True):
         prev_w = init_weights.get(sym, 0.0)
@@ -836,6 +846,8 @@ async def propose_us_discovery_portfolio_weights(
             f"{s}({cand_map.get(s, {}).get('total_score', 0):.1f}점)" for s in added_syms
         )
         sleeve_note = " (3-Sleeve 코어 65% / 인컴 30% / SGOV 쉴드 예산 구조 유지)" if use_3sleeve else ""
+        if settings.US_CORE_SGOV_ENABLED:
+            sleeve_note = " (Core 65 / SGOV 35)"
         summary_reason = (
             f"기존 포트폴리오({len(init_weights)}종목)를 유지하면서, "
             f"5대 멀티팩터 발굴 엔진이 포착한 글로벌 주도주 [{added_desc}]를 "

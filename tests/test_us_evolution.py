@@ -20,6 +20,7 @@ def test_grade_priority():
 
 
 def test_weight_only_schedule(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "US_CORE_SGOV_ENABLED", False)
     monkeypatch.setattr(settings, "US_MANAGED_ALLOCATION", False)  # legacy, without broker snapshots
     monkeypatch.setattr(settings, "PROFILE_NAME", "meritz")
     monkeypatch.setattr(settings, "BROKER", "meritz")
@@ -75,6 +76,7 @@ def test_weight_only_schedule(tmp_path, monkeypatch):
 
 
 def test_evolution_includes_qualified_dynamic_picks_and_blocks_negative(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "US_CORE_SGOV_ENABLED", False)
     monkeypatch.setattr(settings, "US_MANAGED_ALLOCATION", False)  # legacy, without broker snapshots
     monkeypatch.setattr(settings, "PROFILE_NAME", "meritz")
     monkeypatch.setattr(settings, "BROKER", "meritz")

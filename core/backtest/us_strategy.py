@@ -261,6 +261,11 @@ def run_us_three_sleeve_backtest(
     if not clean_syms:
         return BacktestResult(initial_cash, initial_cash, 0.0, [], [], symbols, start_date, end_date)
 
+    if config.core_sgov:
+        from core.us_market.strategy import validate_core_sgov_symbols
+        validate_core_sgov_symbols(clean_syms)
+        if set(clean_syms) != set(symbols):
+            raise ValueError("Core/SGOV 일봉 데이터 누락")
     dual_cfg = USDualSortinoConfig(
         model_a_fast_ret_days=config.fast_ret_days,
         model_a_slow_ret_days=config.slow_ret_days,

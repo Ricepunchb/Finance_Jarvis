@@ -19,7 +19,7 @@ from ui.common import API_BASE, fmt_krw, symbol_label
 
 def render(names: Optional[Dict[str, str]] = None) -> None:
     st.caption(
-        "Finance Jarvis의 실제 매매 엔진(손절, ATR 트레일링 익절, 스윙 시그널 / 미국장 3-Sleeve, "
+        "Finance Jarvis의 실제 매매 엔진(손절, ATR 트레일링 익절, 스윙 시그널 / 미국장 Core/SGOV, "
         "밴드 상한 강제축소, 온보딩 분할매수)을 과거 일봉에 시뮬레이션하고 "
         "동기간 벤치마크와 1:1 비교 검증합니다."
     )
@@ -29,11 +29,18 @@ def render(names: Optional[Dict[str, str]] = None) -> None:
         col_sym, col_bench = st.columns([3, 2])
         with col_sym:
             is_meritz = getattr(settings, "BROKER", "kis").lower() == "meritz"
-            default_symbols = "NVDA,TSLW,SCHD,VOO,SGOV,PLTW,GLD,GOOG" if is_meritz else "005930,000660"
+            default_symbols = "WMT,SCHD,VST,GOOGL,AMZN,ANGX,SGOV" if is_meritz else "005930,000660"
+            if is_meritz and settings.US_CORE_SGOV_ENABLED:
+                try:
+                    response = requests.get(f"{API_BASE}/portfolio/weights", timeout=3)
+                    response.raise_for_status()
+                    default_symbols = ",".join(s for s, w in response.json().items() if w > 0)
+                except (requests.RequestException, ValueError):
+                    st.warning("현재 목표를 읽지 못해 예시 종목을 표시합니다.")
             symbols_input = st.text_input(
                 "테스트 대상 종목코드 (쉼표 구분)",
                 value=default_symbols,
-                help="예: NVDA,TSLW,SCHD,VOO,SGOV,PLTW,GLD,GOOG 또는 005930,000660",
+                help="미국장 예시 WMT,SCHD,AMZN,SGOV",
             )
         with col_bench:
             default_bench = "QQQ" if is_meritz else "360750"
@@ -78,14 +85,14 @@ def render(names: Optional[Dict[str, str]] = None) -> None:
         with col_c1:
             initial_cash = st.number_input(
                 "초기 자본금 (USD)" if is_meritz else "초기 자본금 (원)",
-                value=10_000 if is_meritz else 10_000_000,
+                value=4_000 if is_meritz else 10_000_000,
                 step=1_000 if is_meritz else 1_000_000,
                 format="%d",
             )
         with col_c2:
             stop_loss_pct = st.number_input(
                 "손절 기준 (STOP_LOSS)",
-                value=0.06,
+                value=0.08 if settings.US_CORE_SGOV_ENABLED else 0.06,
                 step=0.01,
                 format="%.2f",
                 help="평단가 대비 -6% 도달 시 즉시 전량 매도 (최적화값)",
@@ -93,7 +100,7 @@ def render(names: Optional[Dict[str, str]] = None) -> None:
         with col_c3:
             cooldown_days = st.number_input(
                 "손절 후 쿨다운 (일)",
-                value=5,
+                value=10 if settings.US_CORE_SGOV_ENABLED else 5,
                 step=1,
                 min_value=0,
                 max_value=30,
@@ -115,12 +122,13 @@ def render(names: Optional[Dict[str, str]] = None) -> None:
                 "전략 엔진 모드",
                 [
                     "자동 감지 (미국장: Dual-Sortino / 국내장: 스윙)",
-                    "미국장 3-Sleeve (User Core 65% + 인컴 30% + SGOV)",
+                    "미국장 Core 65 / SGOV 35",
+                    "미국장 3-Sleeve (과거 전략 비교용)",
                     "미국장 전용 (Regime-Adaptive Dual-Sortino)",
                     "국내장 전용 (KRX 스윙 & 손절)",
                 ],
-                index=1 if is_meritz else 0,
-                help="미국장 3-Sleeve 모드는 User Core(65%) + NAV 안정 가드 고배당 인컴(30%) + SGOV 쉴드(5%~35%)를 사용합니다.",
+                index=(1 if settings.US_CORE_SGOV_ENABLED else 2) if is_meritz else 0,
+                help="Core 65 / SGOV 35는 현재 Core 종목 구성이 일치하면 기준 비중을 사용하고 그 외에는 균등 배분합니다. Income ETF는 제외합니다.",
             )
         with col_f2:
             require_uptrend = st.checkbox(
@@ -143,7 +151,9 @@ def render(names: Optional[Dict[str, str]] = None) -> None:
             st.error("테스트 대상 종목을 최소 1개 이상 입력해주세요.")
             return
 
-        if strategy_choice.startswith("미국장 3-Sleeve"):
+        if strategy_choice.startswith("미국장 Core"):
+            strat_mode = "us_core_sgov"
+        elif strategy_choice.startswith("미국장 3-Sleeve"):
             strat_mode = "us_3sleeve"
         elif strategy_choice.startswith("미국장"):
             strat_mode = "us_adaptive"
@@ -152,14 +162,14 @@ def render(names: Optional[Dict[str, str]] = None) -> None:
         else:
             strat_mode = "auto"
 
-        is_us_run = is_meritz or strat_mode in ("us_3sleeve", "us_adaptive")
+        is_us_run = is_meritz or strat_mode in ("us_core_sgov", "us_3sleeve", "us_adaptive")
         payload = {
             "symbols": symbols_list,
             "start_date": start_date.strftime("%Y-%m-%d"),
             "end_date": end_date.strftime("%Y-%m-%d"),
             "initial_cash": float(initial_cash),
             "benchmark_symbol": bench_input.strip() or ("QQQ" if is_us_run else "360750"),
-            "fee_rate": 0.0005 if is_us_run else 0.00015,
+            "fee_rate": 0.0005 if is_us_run and strat_mode != "us_core_sgov" else 0.00015,
             "tax_rate": 0.0 if is_us_run else 0.0018,
             "slippage_pct": 0.0005,
             "stop_loss_pct": float(stop_loss_pct),
@@ -189,7 +199,7 @@ def render(names: Optional[Dict[str, str]] = None) -> None:
         return
 
     cfg = res.get("config") or {}
-    is_us_res = is_meritz or cfg.get("strategy_mode") in ("us_3sleeve", "us_adaptive")
+    is_us_res = is_meritz or cfg.get("strategy_mode") in ("us_core_sgov", "us_3sleeve", "us_adaptive")
     bench_sym_disp = cfg.get("benchmark_symbol", "QQQ" if is_us_res else "360750")
     metrics = res.get("metrics", {})
     strat = metrics.get("strategy", {})
@@ -239,7 +249,9 @@ def render(names: Optional[Dict[str, str]] = None) -> None:
 
     sub_col1, sub_col2, sub_col3, sub_col4, sub_col5 = st.columns(5)
     st.caption("전일 신호를 다음 거래일 시가에 반영합니다. 일봉만으로는 장중 고가·저가의 순서를 확인할 수 없습니다.")
-    if cfg.get("strategy_mode") == "us_3sleeve":
+    if cfg.get("strategy_mode") == "us_core_sgov":
+        st.caption("Core 65 / SGOV 35 | 배당 원천징수 15% 가정, 종목 상한 35%, 손실 방어 -8%, 재진입 제한 10일")
+    if cfg.get("strategy_mode") in ("us_3sleeve", "us_core_sgov"):
         st.caption("수정종가로 신호를 계산하고 배당락일에 세후 배당을 현금으로 반영합니다. 실제 지급일과 차이가 날 수 있습니다.")
     strat_sortino = float(strat.get("sortino", 0.0))
     sub_col1.metric(

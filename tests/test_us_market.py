@@ -18,6 +18,14 @@ from core.us_market.signals import (
 from core.us_market.notifier import format_signal_alert_message
 
 
+@pytest.fixture
+def unrestricted_weights(monkeypatch):
+    """The original manual API accepts incomplete portfolios and arbitrary caps."""
+    from core.config import settings
+    monkeypatch.setattr(settings, "US_CORE_SGOV_ENABLED", False)
+    monkeypatch.setattr(settings, "US_THREE_SLEEVE_ENABLED", False)
+
+
 def test_us_market_status():
     """미국장 운영 상태 판정 테스트."""
     status = get_us_market_status()
@@ -920,7 +928,7 @@ def test_domestic_candidate_seed_strictly_korean_only():
         assert item["symbol"] not in deprecated_us_etfs, f"미국 프록시 ETF 미제거: {item}"
 
 
-def test_us_discovery_5factor_scoring_and_portfolio_evolution(monkeypatch):
+def test_us_discovery_5factor_scoring_and_portfolio_evolution(monkeypatch, unrestricted_weights):
     """5대 멀티팩터(퀀트25+월가25+섹터20+밸류15+뉴스15) 미국 종목 발굴 및 Init 포트폴리오 진화 제안 검증."""
     import asyncio
     import aiosqlite
@@ -1102,7 +1110,7 @@ def test_us_discovery_api_endpoints(monkeypatch, initialized_account):
     assert r2.json()["proposed_weights"]["AVGO"] == 0.10
 
 
-def test_set_us_target_weights_real_db(tmp_path, monkeypatch):
+def test_set_us_target_weights_real_db(tmp_path, monkeypatch, unrestricted_weights):
     """set_us_target_weights가 NameError 없이 SYMBOL_EXCHANGE_MAP과 DB를 정상 갱신하는지 검증."""
     import asyncio
     from core.config import settings
@@ -1143,7 +1151,7 @@ def test_set_us_target_weights_real_db(tmp_path, monkeypatch):
     asyncio.run(run())
 
 
-def test_update_us_weights_endpoint_real_db(tmp_path, monkeypatch):
+def test_update_us_weights_endpoint_real_db(tmp_path, monkeypatch, unrestricted_weights):
     """FastAPI POST /us-market/rebalance/weights 엔드포인트가 실제 set_us_target_weights를 에러 없이 실행하는지 검증."""
     import asyncio
     from core.config import settings
@@ -1243,7 +1251,7 @@ def test_notify_news_surprise_cooldown(monkeypatch):
     asyncio.run(run())
 
 
-def test_add_and_remove_us_portfolio_symbol_separation_of_concerns(tmp_path, monkeypatch):
+def test_add_and_remove_us_portfolio_symbol_separation_of_concerns(tmp_path, monkeypatch, unrestricted_weights):
     """계좌 포트폴리오 종목 수동 편입/제외 API가 us_watchlist와 분리되어 동작하고 100% 정규화 불변성을 유지하는지 검증."""
     import asyncio
     from core.config import settings
@@ -1312,7 +1320,7 @@ def test_add_and_remove_us_portfolio_symbol_separation_of_concerns(tmp_path, mon
     assert r_del_404.status_code == 404
 
 
-def test_us_news_watchlist_portfolio_auto_sync_and_manual_delete(tmp_path, monkeypatch):
+def test_us_news_watchlist_portfolio_auto_sync_and_manual_delete(tmp_path, monkeypatch, unrestricted_weights):
     """포트폴리오 종목은 뉴스 모니터링에 자동 등록·보호되고, 수동 추가 종목은 개별 삭제 가능한지 검증."""
     import asyncio
     from unittest.mock import AsyncMock
