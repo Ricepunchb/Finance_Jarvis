@@ -104,6 +104,8 @@ class USSectorLeaderItem(BaseModel):
 
 
 class USCandidateScoreItem(BaseModel):
+    research_features: dict = Field(default_factory=dict, exclude=True)
+    research_bars: list = Field(default_factory=list,exclude=True)
     symbol: str
     name: str
     sector: str
@@ -545,7 +547,17 @@ async def _evaluate_single_us_candidate(
         is_held = sym in active_weights and active_weights[sym] > 0
         cur_w = float(active_weights.get(sym, 0.0))
 
+        from core.repositories.observations import completed_bars
+
         return USCandidateScoreItem(
+            research_features={
+                "target_mean_price": target_mean or cons.get("target_mean"),
+                "target_low": cons.get("target_low"),
+                "target_high": cons.get("target_high"),
+                "eps": cons.get("eps"),
+                "fiscal_period": cons.get("fiscal_period"),
+            },
+            research_bars=completed_bars(daily_df, "overseas", time.time()),
             symbol=sym,
             name=name,
             sector=sector,
@@ -694,7 +706,21 @@ async def score_us_discovery_universe(
         "top_new_picks": top_new_picks,
     }
 
-    await db.set_state(conn, STATE_US_DISCOVERY_CACHE, json.dumps(payload, ensure_ascii=False))
+    from core.repositories.observations import record_scan
+
+    await record_scan(
+        conn,
+        "overseas",
+        payload["scored_at"],
+        list(seed_map),
+        [{**i.model_dump(), **i.research_features} for i in scored_items],
+        {i.symbol: i.research_bars for i in scored_items},
+        {"version": 1, "min_score": DEFAULT_US_DISCOVERY_MIN_SCORE},
+        {e["symbol"] for e in top_new_picks},
+    )
+    await db.set_state(
+        conn, STATE_US_DISCOVERY_CACHE, json.dumps(payload, ensure_ascii=False)
+    )
     return payload
 
 

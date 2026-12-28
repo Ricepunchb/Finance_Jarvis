@@ -38,6 +38,9 @@ open-jev = [
 transcripts = [
     "youtube-transcript-api>=1.2.6",
 ]
+research = [
+    "lightgbm>=4.7.0",
+]
 
 [dependency-groups]
 dev = [

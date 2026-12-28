@@ -260,12 +260,30 @@ async def _score_one(
 
     early, early_reasons = discovery_signals.early_signal(entry)
     entry["raw_components"] = {
-        "tech": round(tech_signal["strength"], 3) if tech_signal["direction"] == "BUY" else 0.0,
+        "tech": round(tech_signal["strength"], 3)
+        if tech_signal["direction"] == "BUY"
+        else 0.0,
         "value": round(value_strength, 3),
         "early": round(early, 3),
-        "broker": round(discovery_signals.broker_score((sources.get("broker") or {}).get("reports", [])), 3),
+        "broker": round(
+            discovery_signals.broker_score(
+                (sources.get("broker") or {}).get("reports", [])
+            ),
+            3,
+        ),
     }
     entry["thesis"] = discovery_signals.build_thesis(entry, early_reasons)
+    from core.repositories.observations import completed_bars
+
+    entry["_research_bars"] = completed_bars(df, "domestic", time.time())
+    entry["_research_features"] = {
+        "target_mean_price": (cached or {}).get("target_price_mean"),
+        "recommendation_mean": (cached or {}).get("recomm_mean"),
+        "news_titles": [a.get("title", "") for a in articles],
+        "news_published_at": max(
+            (a.get("published_at") or 0 for a in articles), default=None
+        ),
+    }
     return entry
 
 
@@ -301,13 +319,31 @@ async def score_candidates(
         entry = await _score_one(conn, client, c, broker_reports, benchmark_returns, start_date, end_date)
         if entry is not None:
             scored.append(entry)
+    from core.repositories.observations import record_scan
+
+    bars = {e["symbol"]: e.pop("_research_bars", []) for e in scored}
+    extra = {e["symbol"]: e.pop("_research_features", {}) for e in scored}
     discovery_signals.finalize_scores(scored, settings.DISCOVERY_WEIGHTS)
+    scored_at = time.time()
 
     await db.set_state(
-        conn, STATE_SCORED_CACHE,
-        json.dumps({"scored_at": time.time(), "entries": scored}, ensure_ascii=False, default=str),
+        conn,
+        STATE_SCORED_CACHE,
+        json.dumps(
+            {"scored_at": scored_at, "entries": scored}, ensure_ascii=False, default=str
+        ),
     )
     try:
+        await record_scan(
+            conn,
+            "domestic",
+            scored_at,
+            [c["symbol"] for c in candidates if c.get("market") != "overseas"
+             and not symbol_mapper.is_overseas_symbol(c["symbol"])],
+            [{**e, **extra[e["symbol"]]} for e in scored],
+            bars,
+            {"version": 1, "weights": settings.DISCOVERY_WEIGHTS},
+        )
         trading_day_str = last_krx_trading_day(today.date()).isoformat()
         await db.record_discovery_scores(
             conn,
@@ -490,4 +526,15 @@ async def screen_candidates(
             chosen_symbols.add(e["symbol"])
             added_macro += 1
 
+    from core.repositories.observations import shortlist
+
+    used = cache if fresh else await load_scored_cache(conn)
+    if used:
+        await shortlist(
+            conn,
+            used["scored_at"],
+            chosen_symbols,
+            [e["symbol"] for e in entries],
+            exclude_set,
+        )
     return chosen

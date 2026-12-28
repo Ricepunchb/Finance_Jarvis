@@ -16,6 +16,7 @@ from typing import Any, Dict, List, Literal, Optional
 from zoneinfo import ZoneInfo
 
 from core.config import settings
+from core.meritz_symbols import normalize_symbol as _normalize_overseas_symbol, venue
 from core.meritz_client import AsyncMeritzClient, MeritzApiError
 
 logger = logging.getLogger(__name__)
@@ -24,16 +25,6 @@ KST = ZoneInfo("Asia/Seoul")
 NY = ZoneInfo("America/New_York")
 Side = Literal["buy", "sell"]
 
-_EXCHANGE_SUFFIXES = (".US", ".O", ".N", ".A", ".K", ".P", ".NASD", ".NYSE", ".AMEX")
-
-
-def _normalize_overseas_symbol(raw_sym: str) -> str:
-    """알려진 거래소 접미사만 제거하고 BRK.B / BF.B 같은 클래스 주식 티커는 보존한다."""
-    sym = (raw_sym or "").strip().upper()
-    for suffix in _EXCHANGE_SUFFIXES:
-        if sym.endswith(suffix) and len(sym) > len(suffix):
-            return sym[: -len(suffix)]
-    return sym
 
 # 시세 조회용 거래소 코드 (mrkt_cls_code)
 EXCG_TO_MRKT_CLS: Dict[str, str] = {
@@ -292,13 +283,13 @@ async def get_holdings(client: AsyncMeritzClient, *, strict: bool = False) -> Li
                 if not isinstance(h, dict):
                     continue
                 sym = (h.get("ovrs_stck_symb_iscd") or h.get("pdno") or "").strip()
-                vndr = str(h.get("ovrs_exch_vndr_idno") or "0537").strip()
-                excg = VNDR_IDNO_TO_EXCG.get(vndr, h.get("ovrs_excg_cd") or "NASD")
+                excg = venue(h)
                 all_holdings.append(
                     {
                         **h,
-                        "pdno": sym,
-                        "ovrs_excg_cd": excg,
+                        "raw_symbol": sym,
+                        "pdno": _normalize_overseas_symbol(sym, excg),
+                        "ovrs_excg_cd": excg or "NASD",
                         "cblc_qty13": str(h.get("rmnd_dqty") if h.get("rmnd_dqty") is not None else h.get("cblc_qty13", "0")),
                         "ord_psbl_qty1": str(h.get("seln_able_dqty") if h.get("seln_able_dqty") is not None else h.get("ord_psbl_qty1", "0")),
                         "avg_unpr3": str(h.get("avrg_unpr") if h.get("avrg_unpr") is not None else h.get("avg_unpr3", "0")),
@@ -339,75 +330,56 @@ async def get_currencies(client: AsyncMeritzClient) -> List[Dict[str, Any]]:
     return rows if isinstance(rows, list) else []
 
 
-async def get_present_balance_krw(client: AsyncMeritzClient) -> Dict[str, Any]:
-    """해외주식 현재잔고 및 자산 통합 조회 (USD 기준 및 KRW 환산치 병행).
-
-    메리츠 해외 전용 계좌이므로 기본 tot_asst_amt는 순수 USD 총자산으로 반환한다.
-    원화 환산치는 tot_asst_krw 필드로 제공한다.
-    """
+async def get_present_balance_usd(client: AsyncMeritzClient) -> Dict[str, Any]:
+    """Read the USD book. Retain execution precision and separate available cash."""
     holdings = await get_holdings(client, strict=True)
     currencies = await get_currencies(client)
-
-    tot_asst_krw = 0.0
-    tot_asst_usd = 0.0
-    usd_exrt = 0.0
-    usd_cash = 0.0
-    usd_avail = 0.0
-
-    for c in currencies:
-        if not isinstance(c, dict):
-            continue
-        crcd = c.get("crcd")
-        exrt = float(c.get("vltn_exrt") or 0.0)
-        entm = float(c.get("entm_aset_vltn_amt") or 0.0)
-        frcr = float(c.get("frcr_amt") or 0.0)
-        estm = float(c.get("estm_frcr_amt") or 0.0)
-
-        if crcd == "USD":
-            if exrt > 0:
-                usd_exrt = exrt
-            usd_cash = frcr
-            usd_avail = estm
-            if entm > 0:
-                tot_asst_usd = entm
-            if exrt > 0:
-                tot_asst_krw += entm * exrt
-            else:
-                wncr = float(c.get("excl_wncr_vltn_amt") or 0.0)
-                stck = float(c.get("ovrs_stck_vltn_amt") or 0.0)
-                tot_asst_krw += wncr + stck
-        elif entm > 0 and exrt > 0:
-            tot_asst_krw += entm * exrt
-
-    if tot_asst_usd <= 0 and holdings:
-        stock_eval_usd = sum(
-            float(h.get("cblc_qty13") or 0.0) * float(h.get("psnt_prc") or h.get("avg_unpr3") or 0.0)
+    usd = [c for c in currencies if isinstance(c, dict) and c.get("crcd") == "USD"]
+    if len(usd) != 1 or any(h["crcy_cd"] != "USD" for h in holdings):
+        raise ValueError("USD balance incomplete or mixed currencies")
+    row = usd[0]
+    nav = float(row.get("entm_aset_vltn_amt") or 0)
+    cash = float(row.get("frcr_amt") or 0)
+    available = float(row.get("estm_frcr_amt") or 0)
+    if nav <= 0 and holdings:
+        nav = cash + sum(
+            float(h["cblc_qty13"]) * float(h.get("psnt_prc") or h.get("avg_unpr3") or 0)
             for h in holdings
         )
-        tot_asst_usd = stock_eval_usd + usd_cash
-
-    if tot_asst_krw <= 0 and tot_asst_usd > 0:
-        tot_asst_krw = tot_asst_usd * (usd_exrt or 1342.0)
-
     return {
         "holdings": holdings,
-        "account_summary": currencies,
+        "account_summary": usd,
         "totals": {
-            "tot_asst_amt": str(round(tot_asst_usd, 2)),
-            "tot_asst_usd": str(round(tot_asst_usd, 2)),
-            "tot_asst_krw": str(round(tot_asst_krw, 2)),
-            "cash_usd": str(round(usd_cash, 2)),
-            "avail_usd": str(round(usd_avail, 2)),
-            "available_usd": str(round(usd_avail if usd_avail > 0 else usd_cash, 2)),
-            "bass_exrt": str(usd_exrt) if usd_exrt > 0 else "",
+            "tot_asst_amt": str(round(nav, 2)),
+            "tot_asst_usd": str(round(nav, 2)),
+            "cash_usd": str(cash),
+            "avail_usd": str(available),
+            "available_usd": str(
+                available if row.get("estm_frcr_amt") not in ("", None) else cash
+            ),
             "currency": "USD",
         },
     }
 
 
-async def get_balance(client: AsyncMeritzClient, ovrs_excg_cd: str = "NASD", tr_crcy_cd: str = "USD") -> Dict[str, Any]:
+async def get_present_balance_krw(client: AsyncMeritzClient) -> Dict[str, Any]:
+    """Compatibility only for explicit legacy requests. No extra rate lookup."""
+    result = await get_present_balance_usd(client)
+    rate = float(result["account_summary"][0].get("vltn_exrt") or 0)
+    if rate > 0:
+        totals = result["totals"]
+        totals.update(
+            bass_exrt=str(rate),
+            tot_asst_krw=str(round(float(totals["tot_asst_usd"]) * rate, 2)),
+        )
+    return result
+
+
+async def get_balance(
+    client: AsyncMeritzClient, ovrs_excg_cd: str = "NASD", tr_crcy_cd: str = "USD"
+) -> Dict[str, Any]:
     """해외주식 잔고조회 (보유종목 + 외화요약)."""
-    present = await get_present_balance_krw(client)
+    present = await get_present_balance_usd(client)
     return {"holdings": present["holdings"], "summary": present["totals"]}
 
 
@@ -700,9 +672,8 @@ async def get_ccnl(
                 raise ValueError("해외 주문내역 행 형식 오류")
             continue
         raw_sym = (r.get("ovrs_stck_symb_iscd") or r.get("pdno") or r.get("iscd") or "").strip()
-        sym = _normalize_overseas_symbol(raw_sym)
-        vndr = str(r.get("ovrs_exch_vndr_idno") or "0537").strip()
-        excg = VNDR_IDNO_TO_EXCG.get(vndr, r.get("ovrs_excg_cd") or "NASD")
+        excg = venue(r)
+        sym = _normalize_overseas_symbol(raw_sym, excg)
         # 메리츠 seln_byov_clcd / deal_cls_code: "1"=매도, "2"=매수 -> reconciliation 표준 "01"(매도), "02"(매수)
         raw_side = str(r.get("seln_byov_clcd") or r.get("deal_cls_code") or "").strip()
         if raw_side in ("1", "01"):
@@ -728,6 +699,7 @@ async def get_ccnl(
                 "odno": str(r.get("oder_no") if r.get("oder_no") is not None else r.get("odno", "")),
                 "ord_dt": ord_dt,
                 "pdno": sym,
+                "raw_symbol": raw_sym,
                 "ovrs_excg_cd": excg,
                 "sll_buy_dvsn_cd": sll_buy_cd,
                 "ft_ord_qty": str(

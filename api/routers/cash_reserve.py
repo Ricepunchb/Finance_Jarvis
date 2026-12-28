@@ -1,6 +1,7 @@
 """선언적 현금 확보(Cash Reserve) API 라우터."""
 from __future__ import annotations
 
+import json
 import logging
 import time
 from datetime import datetime
@@ -44,7 +45,7 @@ async def _load_reserve_account_snapshot(conn) -> dict:
 
     try:
         if is_meritz:
-            present = await meritz_overseas.get_present_balance_krw(_engine().client)
+            present = await meritz_overseas.get_present_balance_usd(_engine().client)
             totals = present.get("totals") or {}
             total_equity = float(totals.get("tot_asst_amt") or 0)
             settled_cash = float(totals.get("cash_usd") or totals.get("available_usd") or 0)
@@ -116,7 +117,7 @@ async def _load_reserve_account_snapshot(conn) -> dict:
                     pass
         else:
             cur_nav = await conn.execute(
-                "SELECT cash_balance, nav FROM daily_nav_snapshots WHERE market = 'domestic' "
+                "SELECT cash_balance, nav FROM daily_nav_snapshots WHERE market = 'domestic' AND currency='KRW' AND reconciled_with_broker=1 "
                 "ORDER BY trading_day DESC LIMIT 1"
             )
             nav_row = await cur_nav.fetchone()

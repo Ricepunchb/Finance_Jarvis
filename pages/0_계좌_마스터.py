@@ -16,6 +16,7 @@ from typing import Any, Dict, List
 import streamlit as st
 
 from core.config import settings
+from ui.research_tab import account_card
 from core.profile_manager import (
     clear_kill_switch,
     get_active_profile,
@@ -264,6 +265,9 @@ for p in profiles:
                 st.caption("계좌번호 / HTS")
                 st.markdown(f"**`{acc_no}`**")
                 st.caption(f"통신 포트: API `:{api_port}` | UI `:{front_port}`")
+
+                if status_code == 'running':
+                    account_card(api_port)
 
             with subcol2:
                 st.caption("프로세스 및 루프 상태")

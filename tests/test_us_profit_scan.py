@@ -106,7 +106,7 @@ def test_meritz_fast_scan_core_exit_and_safety(monkeypatch):
     holdings = [dict(pdno=s, ovrs_excg_cd="NASD", avg_unpr3="100", cblc_qty13="20")
                 for s in ("AAPL", "SGOV")]
     balance = dict(holdings=holdings, totals={"tot_asst_amt":10000})
-    monkeypatch.setattr(e.meritz_overseas, "get_present_balance_krw", AsyncMock(return_value=balance))
+    monkeypatch.setattr(e.meritz_overseas, "get_present_balance_usd", AsyncMock(return_value=balance))
     sender = AsyncMock(return_value={"ODNO":"1"})
     monkeypatch.setattr(e, "guarded_send", sender)
 

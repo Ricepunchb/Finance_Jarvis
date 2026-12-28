@@ -7,6 +7,7 @@ import json
 import logging
 import time
 
+from core.meritz_symbols import normalize_symbol, venue
 from .model import Conflict, chain, currency_quantum, key, normalize, number, shares, trading_day, zone
 from .store import hold, log, observe, project, record_adjustment, rows, save_raw_page, writer
 
@@ -126,7 +127,7 @@ async def _meritz_order(c, day, intent, order, row):
         AND trading_day=? AND endpoint='daily_ccld' AND complete=1 ORDER BY id""", (day,))
     for page in pages:
         for old in json.loads(page[0]):
-            if (key(old.get("odno")) == order.no and old.get("pdno") == order.symbol
+            if (key(old.get("odno")) == order.no and normalize_symbol(old.get("pdno"), venue(old)) == order.symbol
                     and old.get("sll_buy_dvsn_cd") == row.get("sll_buy_dvsn_cd")
                     and str(old.get("oder_date")) == day
                     and shares(old.get("ncnt_odqt") or 0) == order.ordered
@@ -237,7 +238,8 @@ async def audit_day(
             raise Conflict("missing symbol")
         row_day = str(row.get("ord_dt") or day).replace("-", "")[:8]
         if row_day == day:
-            grouped[row["pdno"]].append(row)
+            symbol = normalize_symbol(row["pdno"], venue(row)) if market == "overseas" else row["pdno"]
+            grouped[symbol].append(row)
     changes = []
     async with writer(conn) as c:
         raw_sha = ""

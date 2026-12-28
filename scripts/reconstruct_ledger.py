@@ -299,6 +299,7 @@ def main() -> None:
         action="store_true",
         help="--apply 사용 시 대상 DB 변경을 명시 확인",
     )
+    parser.add_argument("--repair-meritz-day", metavar="YYYYMMDD")
     parser.add_argument("--out", help="JSON 리포트 저장 경로")
     args = parser.parse_args()
 
@@ -322,9 +323,14 @@ def main() -> None:
             raise SystemExit("--broker-json은 주문/체결 dict 리스트여야 합니다.")
         broker_rows = raw
 
-    report = asyncio.run(
-        analyze_database(db_path, market=args.market, broker_rows=broker_rows, apply_changes=args.apply)
-    )
+    if args.repair_meritz_day:
+        from core.ledger.meritz_repair import verify_repair
+        if args.market != "overseas" or broker_rows is not None:
+            raise SystemExit("메리츠 복구에는 DB에 저장된 원본만 사용합니다.")
+        report = verify_repair(db_path, args.repair_meritz_day, args.apply)
+    else:
+        report = asyncio.run(analyze_database(
+            db_path, market=args.market, broker_rows=broker_rows, apply_changes=args.apply))
     rendered = json.dumps(report, indent=2, ensure_ascii=False)
     if args.out:
         Path(args.out).write_text(rendered, encoding="utf-8")

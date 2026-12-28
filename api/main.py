@@ -67,10 +67,24 @@ async def lifespan(app: FastAPI):
     is_domestic_only = getattr(settings, "DOMESTIC_ONLY", False)
     if is_meritz and not is_domestic_only:
         us_scheduler.start()
-    worker = asyncio.create_task(ledger.run(engine.client)) if settings.ORDER_LEDGER_ENABLED else None
+    from core.research import collector
+
+    collection = (
+        asyncio.create_task(collector.run(engine.client, ledger.market_name()))
+        if settings.ORDER_LEDGER_ENABLED and not settings.IS_MOCK
+        else None
+    )
+    worker = (
+        asyncio.create_task(ledger.run(engine.client))
+        if settings.ORDER_LEDGER_ENABLED
+        else None
+    )
     try:
         yield
     finally:
+        if collection:
+            collection.cancel()
+            await asyncio.gather(collection, return_exceptions=True)
         if worker:
             worker.cancel()
             await asyncio.gather(worker, return_exceptions=True)
@@ -663,47 +677,64 @@ async def analytics_execution_quality(days: int = 30):
 
 
 @app.get("/analytics/twr")
-async def analytics_twr(start_date: Optional[str] = None, end_date: Optional[str] = None):
-    """P1-5: 증권사 대조 일일 순자산 + 외부 현금흐름 기반 GIPS 시간가중수익률(TWR)."""
-    from core import pnl
-    market = "overseas" if settings.BROKER.lower() == "meritz" else "domestic"
+async def analytics_twr(
+    start_date: Optional[str] = None, end_date: Optional[str] = None
+):
+    """Local currency daily TWR with explicit coverage."""
+    from core.repositories.settlement import report
 
-    async def _calc(conn):
-        navs = await db.list_daily_nav_snapshots(conn, market, start_date=start_date, end_date=end_date)
-        flows = await db.list_cash_flows(conn, market, start_date=start_date, end_date=end_date)
-        return {"market": market, **pnl.compute_gips_twr(navs, flows)}
-
-    return await _with_conn(_calc)
+    try:
+        return await _with_conn(report, ledger.market_name(), start_date, end_date)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
 
 
 @app.get("/analytics/exposure-stress")
-async def analytics_exposure_stress(fx_rate: float = 1400.0):
-    """P1-5: 현재 계좌의 단일 종목 집중·스트레스 테스트."""
-    from core.exposure_stress import AccountExposureInput, HoldingExposure, analyze_consolidated_exposure
+async def analytics_exposure_stress():
+    from core.accounting import currency_for
 
     async def _calc(conn):
-        is_usd = settings.BROKER.lower() == "meritz" or settings.PROFILE_NAME.lower() == "meritz"
-        positions = await db.get_positions(conn)
-        holdings = []
-        holdings_val = 0.0
-        for sym, p in positions.items():
-            q = float(p.get("qty") or 0.0)
-            px = float(p.get("avg_price") or 0.0)
-            if q <= 0:
-                continue
-            mv = q * px
-            holdings_val += mv
-            holdings.append(HoldingExposure(symbol=sym, market_value_local=mv, qty=q))
-        last_nav = await db.get_state(conn, "cf_last_nav")
-        nav_local = float(last_nav) if last_nav and float(last_nav) > holdings_val else holdings_val
-        acc = AccountExposureInput(
-            account_name=settings.PROFILE_NAME or ("meritz" if is_usd else "domestic"),
-            currency="USD" if is_usd else "KRW",
-            nav_local=nav_local,
-            fx_to_krw=float(fx_rate) if is_usd else 1.0,
-            holdings=holdings,
+        market = ledger.market_name()
+        cur = currency_for(market)
+        latest = await conn.execute_fetchall(
+            "SELECT * FROM daily_nav_snapshots WHERE market=? AND currency=? ORDER BY trading_day DESC LIMIT 1",
+            (market, cur),
         )
-        return analyze_consolidated_exposure([acc])
+        if not latest or latest[0]["nav"] <= 0:
+            return {"currency": cur, "status": "INSUFFICIENT", "positions": []}
+        nav = latest[0]["nav"]
+        day = latest[0]["trading_day"]
+        holdings = await conn.execute_fetchall(
+            """SELECT symbol,qty,amount FROM close_positions
+            WHERE market=? AND trading_day=? ORDER BY amount DESC""",
+            (market, day),
+        )
+        if not holdings and latest[0]["holdings_value"]:
+            return {
+                "currency": cur,
+                "status": "INSUFFICIENT",
+                "positions": [],
+                "as_of": day,
+            }
+        result = []
+        for h in holdings:
+            value = h["amount"]
+            result.append(
+                {
+                    "symbol": h["symbol"],
+                    "amount": value,
+                    "weight": value / nav if value else None,
+                    "loss_10pct": value * 0.1 if value else None,
+                    "loss_20pct": value * 0.2 if value else None,
+                }
+            )
+        return {
+            "currency": cur,
+            "as_of": day,
+            "status": "PROVISIONAL",
+            "nav": nav,
+            "positions": result,
+        }
 
     return await _with_conn(_calc)
 
@@ -1629,6 +1660,8 @@ async def save_us_telegram(req: USTelegramSaveRequest):
 
 
 from api.routers import cash_reserve as _cash_reserve_router, dividends as _dividends_router, insights as _insights_router  # noqa: E402
+from api.routers import research as _research_router  # noqa: E402
+app.include_router(_research_router.router)
 app.include_router(_cash_reserve_router.router)
 app.include_router(_insights_router.router)
 app.include_router(_dividends_router.router)

@@ -592,12 +592,12 @@ async def analyze_us_portfolio_drift(
     live_cash_fetched = False
     holdings_fetched = False
 
-    from core.meritz_overseas import get_buyable_cash, get_present_balance_krw
+    from core.meritz_overseas import get_buyable_cash, get_present_balance_usd
     is_meritz = getattr(settings, "BROKER", "kis").lower() == "meritz"
 
     if is_meritz and client is not None:
         try:
-            bal = await get_present_balance_krw(client)
+            bal = await get_present_balance_usd(client)
             totals = bal.get("totals", {}) or {}
             # 키 이름 정합성: available_usd / avail_usd / cash_usd 순으로 추출
             for key in ("available_usd", "avail_usd", "cash_usd"):

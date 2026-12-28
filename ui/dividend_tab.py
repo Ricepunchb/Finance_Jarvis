@@ -33,15 +33,15 @@ def _kpis(summary: Dict[str, Any], currency: str) -> None:
     cur_lbl = currency_display_label(currency)
 
     this_month_str = today_kst()[:7]
-    this_month_net = next((m.get("net_amount_krw") or m.get("total_net_krw", 0.0) for m in by_month if m.get("month") == this_month_str), 0.0)
+    this_month_net = next((m.get("net_amount", m.get("net_amount_krw") or m.get("total_net_krw", 0.0)) for m in by_month if m.get("month") == this_month_str), 0.0)
 
     top_sym = by_symbol[0]["symbol"] if by_symbol else "-"
-    top_sym_amt = (by_symbol[0].get("net_amount_krw") or by_symbol[0].get("total_net_krw", 0.0)) if by_symbol else 0.0
+    top_sym_amt = (by_symbol[0].get("net_amount", by_symbol[0].get("net_amount_krw") or by_symbol[0].get("total_net_krw", 0.0))) if by_symbol else 0.0
 
     c = st.columns(5)
-    c[0].metric("총 배당금(세후)", fmt_money(totals.get("total_net_krw", 0), currency=currency), help=f"수령 완료된 순 배당/분배금 합계 ({cur_lbl})")
-    c[1].metric("세전 총액", fmt_money(totals.get("total_gross_krw", 0), currency=currency), help=f"세금 공제 전 배당금 총액 ({cur_lbl})")
-    c[2].metric("원천징수 세금", fmt_money(totals.get("total_tax_krw", 0), currency=currency), help=f"납부된 소득세/지방소득세 등 세금 총액 ({cur_lbl})")
+    c[0].metric("총 배당금(세후)", fmt_money(totals.get("total_net", totals.get("total_net_krw",0)), currency=currency), help=f"수령 완료된 순 배당/분배금 합계 ({cur_lbl})")
+    c[1].metric("세전 총액", fmt_money(totals.get("total_gross", totals.get("total_gross_krw",0)), currency=currency), help=f"세금 공제 전 배당금 총액 ({cur_lbl})")
+    c[2].metric("원천징수 세금", fmt_money(totals.get("total_tax", totals.get("total_tax_krw",0)), currency=currency), help=f"납부된 소득세/지방소득세 등 세금 총액 ({cur_lbl})")
     c[3].metric("이번 달 배당금", fmt_money(this_month_net, currency=currency), help=f"{this_month_str} 수령액 ({cur_lbl})")
     c[4].metric("최대 기여 종목", top_sym, delta=fmt_money(top_sym_amt, currency=currency) if by_symbol else None, help="가장 많은 배당금을 지급한 종목")
 
@@ -50,7 +50,7 @@ def _chart_monthly(by_month: List[Dict[str, Any]], currency: str) -> go.Figure:
     colors = theme.gain_loss()
     unit = currency_unit(currency)
     months = [m.get("month", "") for m in by_month]
-    amounts = [m.get("net_amount_krw") or m.get("total_net_krw", 0.0) for m in by_month]
+    amounts = [m.get("net_amount", m.get("net_amount_krw") or m.get("total_net_krw", 0.0)) for m in by_month]
 
     fig = go.Figure(go.Bar(
         x=months, y=amounts,
@@ -68,7 +68,7 @@ def _chart_monthly(by_month: List[Dict[str, Any]], currency: str) -> go.Figure:
 
 def _chart_by_symbol(by_symbol: List[Dict[str, Any]], names: Dict[str, str], currency: str) -> go.Figure:
     labels = [symbol_label(s["symbol"], names) for s in by_symbol]
-    values = [s.get("net_amount_krw") or s.get("total_net_krw", 0.0) for s in by_symbol]
+    values = [s.get("net_amount", s.get("net_amount_krw") or s.get("total_net_krw", 0.0)) for s in by_symbol]
 
     fig = px.pie(
         names=labels, values=values,
@@ -129,7 +129,7 @@ def render(names: Dict[str, str]) -> None:
                 f_market = c2.selectbox(
                     "시장",
                     ["domestic", "overseas"],
-                    index=1 if is_usd else 0,
+                    index=1 if is_usd else 0, disabled=True,
                     format_func=lambda x: "국내" if x == "domestic" else "해외",
                 )
                 f_type = c3.selectbox("유형", ["CASH", "ETF_DIST", "STOCK"], format_func=lambda x: {"CASH": "현금배당", "ETF_DIST": "ETF 분배금", "STOCK": "주식배당"}.get(x, x))
@@ -146,7 +146,7 @@ def render(names: Dict[str, str]) -> None:
                 c9, c10, c11 = st.columns(3)
                 f_tax = c9.number_input(f"원천징수세액 ({unit}, 선택)", min_value=0.0, value=0.0, step=tax_step)
                 f_net = c10.number_input(f"실수령액 (세후, {unit}) *", min_value=0.0, value=0.0, step=amt_step)
-                f_curr = c11.selectbox("통화", ["KRW", "USD"], index=1 if is_usd else 0)
+                f_curr = c11.selectbox("통화", [currency], disabled=True)
 
                 f_notes = st.text_input("메모", placeholder="예: 2026 분기배당")
 
@@ -249,7 +249,7 @@ def render(names: Dict[str, str]) -> None:
             f"주당금액({unit})": d.get("dps"),
             gross_col: d.get("gross_amount"),
             tax_col: d.get("tax_amount"),
-            net_col: d.get("net_amount_krw") or d.get("net_amount"),
+            net_col: d.get("net_amount"),
             "통화": d.get("currency", currency),
             "출처": d.get("source", "MANUAL"),
             "메모": d.get("notes") or "",
@@ -276,7 +276,7 @@ def render(names: Dict[str, str]) -> None:
             div_list,
             format_func=lambda x: (
                 f"ID {x['id']} - {x['symbol']} ({x['payment_date']}) "
-                f"실수령 {fmt_money(x.get('net_amount_krw') or x.get('net_amount'), currency=x.get('currency') or currency)}"
+                f"실수령 {fmt_money(x.get('net_amount'), currency=x.get('currency') or currency)}"
             ),
         )
         if del_c2.button("삭제 실행", type="primary", width="stretch"):

@@ -79,8 +79,8 @@ async def refresh_evolution(conn, snapshot, now, *, allow_apply=True, client=Non
             spy = await get_us_daily_bars("SPY", period="1mo")
             due = not spy.empty and str(spy["date"].iloc[-1])[:10] == str(day)
     if managed and due and allow_apply:
-        from core.meritz_overseas import get_present_balance_krw
-        balance = await get_present_balance_krw(client)
+        from core.meritz_overseas import get_present_balance_usd
+        balance = await get_present_balance_usd(client)
         equity = float(balance["totals"]["tot_asst_amt"])
     await conn.execute("BEGIN IMMEDIATE")
     try:

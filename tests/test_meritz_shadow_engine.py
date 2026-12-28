@@ -62,7 +62,7 @@ def test_meritz_engine_shadow_cycle(monkeypatch):
                 {"xymd": "20261105", "open": "195", "high": "205", "low": "190", "clos": "200", "tvol": "10000"}
             ]
 
-            with patch("core.meritz_overseas.get_present_balance_krw", new=AsyncMock(return_value=mock_present)), \
+            with patch("core.meritz_overseas.get_present_balance_usd", new=AsyncMock(return_value=mock_present)), \
                  patch("core.meritz_overseas.get_price", new=AsyncMock(return_value=mock_price)), \
                  patch("core.meritz_overseas.get_buyable_cash", new=AsyncMock(return_value=mock_cash)), \
                  patch("core.meritz_overseas.get_daily_chart", new=AsyncMock(return_value=mock_chart)), \

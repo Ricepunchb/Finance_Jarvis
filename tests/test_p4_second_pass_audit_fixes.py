@@ -128,7 +128,7 @@ def test_rebalance_recognizes_meritz_avg_unpr3_no_100_fallback_and_market_open_g
                 return None  # Failed quote for GHOST -> must NOT fabricate $100.0
 
             with (
-                patch("core.meritz_overseas.get_present_balance_krw", AsyncMock(return_value={"totals": {"available_usd": 100.0}, "holdings": fake_holdings})),
+                patch("core.meritz_overseas.get_present_balance_usd", AsyncMock(return_value={"totals": {"available_usd": 100.0}, "holdings": fake_holdings})),
                 patch("core.meritz_overseas.get_buyable_cash", AsyncMock(return_value={"ovrs_ord_psbl_amt": "100.0"})),
                 patch.object(us_reb, "get_us_quote", fake_quote),
             ):

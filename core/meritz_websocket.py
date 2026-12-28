@@ -19,6 +19,7 @@ from typing import Awaitable, Callable, Optional
 import websockets
 
 from core.config import settings
+from core.meritz_symbols import normalize_symbol, venue
 from core.meritz_client import AsyncMeritzClient
 
 logger = logging.getLogger(__name__)
@@ -53,7 +54,7 @@ def normalize_meritz_notice(body: dict) -> dict:
         "RFUS_YN": rfus_yn,
         "CNTG_QTY": cntg_qty_str,
         "CNTG_UNPR": cntg_prc_str,
-        "STCK_SHRN_ISCD": str(body.get("symb") or body.get("iscd") or "").strip(),
+        "STCK_SHRN_ISCD": normalize_symbol(body.get("symb") or body.get("iscd"), venue(body)),
         "raw": body,
     }
 

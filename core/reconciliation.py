@@ -136,7 +136,7 @@ async def reconcile_positions(client: Any, conn: aiosqlite.Connection) -> None:
         return  # 국내 전용 KIS 모드: 해외 잔고는 조회하지 않고 기존 해외 positions 행도 건드리지 않는다
 
     try:
-        present = await meritz_overseas.get_present_balance_krw(client)
+        present = await meritz_overseas.get_present_balance_usd(client)
     except Exception:
         # 해외 잔고 조회 실패를 "보유 없음"으로 오인해 해외 포지션을 0으로 내리지 않도록 동기화도 건너뛴다.
         if is_meritz:

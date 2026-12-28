@@ -26,20 +26,9 @@ def _today() -> str:
 
 
 def _dividend_account_amount(row: Dict[str, Any], is_usd_account: bool) -> float:
-    """배당 레코드를 현재 계좌 기준 통화(USD 또는 KRW) 세후 금액으로 환산한다."""
-    currency = str(row.get("currency") or "").upper()
-    net_amount = float(row.get("net_amount") or 0.0)
-    net_krw = float(row.get("net_amount_krw") or 0.0)
-    fx_rate = float(row.get("fx_rate") or 0.0)
-    if is_usd_account:
-        if currency == "USD":
-            return net_amount
-        if net_krw > 0 and fx_rate > 0:
-            return net_krw / fx_rate
-        return net_amount
-    if net_krw > 0:
-        return net_krw
-    return net_amount * (fx_rate if fx_rate > 0 else 1.0)
+    if row.get("currency") != ("USD" if is_usd_account else "KRW"):
+        return 0.0
+    return float(row.get("net_amount") or 0)
 
 
 def _date_to_ts(date_str: str, end_of_day: bool = False) -> float:
@@ -335,7 +324,7 @@ async def build_overview(
         "unclassified_realized": sum(e["pnl_krw"] for e in data["events"] if e.get("attribution") == "UNCLASSIFIED"),
     }
 
-    return {
+    result = {
         "generated_at": time.time(),
         "currency": "USD" if is_usd_account else "KRW",
         "range": {"start": start, "end": today, "days": days, "data_start": data_start},
@@ -361,6 +350,16 @@ async def build_overview(
         "price_status": price_status,
         "warnings": warnings,
     }
+    for group in ("symbols", "daily", "matrix", "equity", "kpis"):
+        for row in [result[group]] if group == "kpis" else result[group]:
+            row.update(
+                {
+                    k[:-4]: v
+                    for k, v in row.items()
+                    if k.endswith("_krw") and k[:-4] not in row
+                }
+            )
+    return result
 
 
 # --- 달력 (실현손익) ---

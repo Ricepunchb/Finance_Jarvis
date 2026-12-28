@@ -42,6 +42,8 @@ def fetch_analyst_targets(ticker: str) -> Dict[str, Any]:
 
         return {
             "symbol": clean_ticker,
+            "eps": info.get("forwardEps"),
+            "fiscal_period": info.get("nextFiscalYearEnd"),
             "target_price_mean": float(target_mean) if target_mean is not None else None,
             "price_target_high": float(target_high) if target_high is not None else None,
             "price_target_low": float(target_low) if target_low is not None else None,

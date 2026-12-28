@@ -89,7 +89,7 @@ def test_rotation_atomic_and_no_reentry(managed,monkeypatch):
     rows=[dict(symbol=s,exchange="NASD",universe_tag="US_BIG_TECH",total_score=v,current_price=p)
           for s,v,p in [("WMT",31,120),("HIGH",98,999),("OLD",86,12),("NEW",82,55)]]
     monkeypatch.setattr("core.us_market.discovery.load_us_seed_candidates",lambda:rows)
-    monkeypatch.setattr(meritz_overseas,"get_present_balance_krw",AsyncMock(return_value={"totals":{"tot_asst_amt":3600}}))
+    monkeypatch.setattr(meritz_overseas,"get_present_balance_usd",AsyncMock(return_value={"totals":{"tot_asst_amt":3600}}))
 
     @managed
     async def run(c):
@@ -140,7 +140,7 @@ def test_broker_route_and_duplicate_dispatch(managed,monkeypatch):
     async def quote(client,ex,sym):
         return {"last":0 if sym=="ANGX" and ex!="NYSE" else 100}
     monkeypatch.setattr(meritz_overseas,"get_price",quote)
-    monkeypatch.setattr(meritz_overseas,"get_present_balance_krw",AsyncMock(return_value={
+    monkeypatch.setattr(meritz_overseas,"get_present_balance_usd",AsyncMock(return_value={
         "totals":{"tot_asst_amt":1000},"holdings":[
             dict(pdno=s,cblc_qty13=q,avg_unpr3=100) for s,q in [("WMT",3),("SCHD",2),("SGOV",3)]]}))
     monkeypatch.setattr(meritz_overseas,"get_buyable_cash",AsyncMock(return_value={

@@ -14,7 +14,7 @@ import logging
 import os
 import time
 from datetime import datetime, timedelta
-from typing import Optional
+from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
 import aiosqlite
@@ -34,6 +34,7 @@ from core.meritz_client import AsyncMeritzClient, MeritzApiError
 from core.meritz_websocket import MeritzWebSocketClient
 from core.news import sentiment as news_sentiment
 from core.risk import RiskManager
+from core.order_safety import TradingHalted
 from core.us_market import allocation
 from core.utils.krx_calendar import count_krx_trading_days, is_krx_market_open_now
 from core.utils.us_calendar import count_us_trading_days
@@ -51,6 +52,19 @@ CHART_LOOKBACK_DAYS = 135
 # 미국 거래소(NASD/NYSE/AMEX) 정규장. America/New_York 시간대로 판정하므로 서머타임 전환은
 # 자동 반영된다.
 _US_EXCHANGES = {"NASD", "NYSE", "AMEX"}
+
+
+async def _record_signal_pair(context, action, inputs, changed):
+    """Record both pre-execution signals. Never submit or mutate the alternative."""
+    def serialize(signal):
+        if signal is None:
+            return None
+        return {"side": signal.side, "qty": int(signal.qty), "reason": signal.reason}
+    try:
+        baseline = await signal_engine.decide(**inputs) if changed else action
+        context["signal_pair"] = {"base": serialize(baseline), "live": serialize(action)}
+    except Exception:
+        logger.warning("Could not capture paired signal", exc_info=True)
 
 
 def _format_shadow_action_diff(
@@ -566,7 +580,7 @@ class TradingEngine:
             return
         weights = await db.get_active_target_weights(self.conn)
         if us:
-            balance = await meritz_overseas.get_present_balance_krw(self.client)
+            balance = await meritz_overseas.get_present_balance_usd(self.client)
             equity = float(balance["totals"].get("tot_asst_amt") or 0)
         else:
             balance = await kis_domestic.get_balance(self.client, strict=True)
@@ -668,7 +682,7 @@ class TradingEngine:
             overseas_holdings_by_symbol: dict = {}
             overseas_balance_ok = False
             try:
-                present = await meritz_overseas.get_present_balance_krw(self.client)
+                present = await meritz_overseas.get_present_balance_usd(self.client)
                 overseas_holdings_by_symbol = {h["pdno"]: h for h in present["holdings"] if h.get("pdno")}
                 totals = present["totals"] or {}
                 total_equity = float(totals.get("tot_asst_amt") or 0)
@@ -1610,6 +1624,9 @@ class TradingEngine:
             onboarding_days_override=live_overlay.onboarding_days_override(settings.ONBOARDING_DAYS),
             war_room_buy_veto=live_overlay.buy_vetoed,
         )
+        await _record_signal_pair(
+            context, action, common_decide_kwargs, bool(live_overlay.active_features)
+        )
         # Shadow 모드: 미승격 Shadow 규칙이 실전(live_overlay) 결정을 바꿀 때만 증분 감사 원장에 기록
         if (
             wr_policy.is_shadow
@@ -2465,7 +2482,10 @@ class TradingEngine:
                         reason=wr_us_reason or f"DEFCON {wr_us_policy.defcon_level} 해외장 진입 필터",
                     )
 
-
+        await _record_signal_pair(
+            context, action, ovs_decide_kwargs,
+            wr_us_policy.is_active_mode3 and not wr_us_policy.is_stale,
+        )
         if action is None:
             await self._log_no_op(
                 cycle_id, symbol, target_weight,

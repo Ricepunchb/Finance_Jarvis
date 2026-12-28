@@ -81,6 +81,7 @@ def fetch_overseas_consensus(ticker: str, exchange: Optional[str] = None) -> Dic
     is_etf = is_known_etf(clean_ticker)
     should_fallback_yf = (not is_etf and target_mean is None) or (last_close is None)
 
+    yf_data = {}
     if should_fallback_yf:
         yf_data = yfinance_client.fetch_analyst_targets(clean_ticker)
         if yf_data:
@@ -106,6 +107,10 @@ def fetch_overseas_consensus(ticker: str, exchange: Optional[str] = None) -> Dic
     return {
         "symbol": clean_ticker,
         "target_price_mean": target_mean,
+        "target_low": _to_float(consensus_data.get("priceTargetLow")) or (yf_data or {}).get("price_target_low"),
+        "target_high": _to_float(consensus_data.get("priceTargetHigh")) or (yf_data or {}).get("price_target_high"),
+        "eps": (yf_data or {}).get("eps"),
+        "fiscal_period": (yf_data or {}).get("fiscal_period"),
         "recomm_mean": recomm_mean,
         "recomm_source": recomm_source,
         "per": per,

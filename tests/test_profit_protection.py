@@ -105,7 +105,7 @@ def test_extra_scan_only_evaluates_holdings(monkeypatch,us):
     bal = {"summary":{"nass_amt":1000},"totals":{"tot_asst_amt":1000},
            "holdings":[{"pdno":"A","hldg_qty":1,"cblc_qty13":1,"ovrs_excg_cd":"NASD"},{"pdno":"B"}]}
     monkeypatch.setattr(e.kis_domestic,"get_balance",AsyncMock(return_value=bal))
-    monkeypatch.setattr(e.meritz_overseas,"get_present_balance_krw",AsyncMock(return_value=bal))
+    monkeypatch.setattr(e.meritz_overseas,"get_present_balance_usd",AsyncMock(return_value=bal))
     handler = AsyncMock()
     monkeypatch.setattr(engine,"_process_overseas_symbol" if us else "_process_symbol",handler)
     asyncio.run(engine._scan_profits())

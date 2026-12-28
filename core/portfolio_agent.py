@@ -117,7 +117,7 @@ async def _resolve_total_equity(
     total_equity = 0.0
     try:
         if is_meritz:
-            present = await meritz_overseas.get_present_balance_krw(client)
+            present = await meritz_overseas.get_present_balance_usd(client)
             if isinstance(present, dict):
                 total_equity = float(((present.get("totals") or {}).get("tot_asst_amt")) or 0)
         else:

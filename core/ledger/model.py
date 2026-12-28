@@ -1,5 +1,6 @@
 """Normalize brokerage responses without relying on rounded average prices."""
 from dataclasses import dataclass
+from core.meritz_symbols import normalize_symbol, venue
 from decimal import Decimal, InvalidOperation
 from datetime import datetime
 import hashlib
@@ -96,7 +97,10 @@ def normalize(row, market):
         else row.get("excg_id_dvsn_cd") or row.get("ord_excg_id_dvsn_cd") or row.get("excg_dvsn_cd")
     )
     exchange = str(raw_excg or "").strip().upper()
-    return Order(no, parent if parent != no else "", row["pdno"], side, ordered,
+    if us:
+        exchange = venue(row)
+    symbol = normalize_symbol(row["pdno"], exchange) if us else row["pdno"]
+    return Order(no, parent if parent != no else "", symbol, side, ordered,
                  done, amount, status, key(row.get("cntg_no")) if done else "", exchange)
 
 

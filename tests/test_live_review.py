@@ -66,7 +66,7 @@ def test_rebalance_guards_and_verified_empty(initialized_account, monkeypatch):
             with patch("core.meritz_overseas.order", new_callable=AsyncMock) as send:
                 assert (await rb.execute_us_rebalance_plan(c, plan, object(), False))["status"] == "BLOCKED"
                 send.assert_not_called()
-            with patch("core.meritz_overseas.get_present_balance_krw", AsyncMock(return_value={"holdings": [], "totals": {}})), \
+            with patch("core.meritz_overseas.get_present_balance_usd", AsyncMock(return_value={"holdings": [], "totals": {}})), \
                  patch("core.meritz_overseas.get_buyable_cash", AsyncMock(return_value={"ovrs_ord_psbl_amt": 0})), \
                  patch.object(rb, "get_us_quote", AsyncMock(return_value={"price": 100})):
                 d = await rb.analyze_us_portfolio_drift(c, client=object(), target_weights={"XYZ": 1.0})
@@ -252,7 +252,7 @@ def test_no_rebalance_from_cost_basis(initialized_account, monkeypatch):
         try:
             holdings = [{"pdno": "XYZ", "cblc_qty13": 2, "avg_unpr3": 100}]
             with (
-                patch("core.meritz_overseas.get_present_balance_krw", AsyncMock(return_value={"holdings": holdings})),
+                patch("core.meritz_overseas.get_present_balance_usd", AsyncMock(return_value={"holdings": holdings})),
                 patch("core.meritz_overseas.get_buyable_cash", AsyncMock(return_value={"ovrs_ord_psbl_amt": 0})),
                 patch.object(rb, "get_us_quote", AsyncMock(return_value={})),
             ):

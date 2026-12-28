@@ -3,10 +3,11 @@ from __future__ import annotations
 
 import logging
 import time
+from datetime import datetime
 from typing import Optional
 
 from fastapi import APIRouter, HTTPException, Request
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from core import db, kis_domestic
 from core.config import settings
@@ -17,12 +18,30 @@ router = APIRouter()
 
 def _engine():
     import api.main as api_main
+
     return api_main.engine
+
+
+def _currency():
+    return (
+        "USD"
+        if settings.BROKER.lower() == "meritz"
+        or settings.PROFILE_NAME.lower() == "meritz"
+        else "KRW"
+    )
+
+
+def _validate_currency(currency):
+    if currency != _currency():
+        raise HTTPException(status_code=422, detail="계좌 통화와 배당 통화가 다릅니다.")
+    return currency
 
 
 class DividendCreateRequest(BaseModel):
     symbol: str
-    market: str = "domestic"
+    market: str = Field(
+        default_factory=lambda: "overseas" if _currency() == "USD" else "domestic"
+    )
     dividend_type: str = "CASH"
     record_date: Optional[str] = None
     payment_date: str
@@ -31,7 +50,7 @@ class DividendCreateRequest(BaseModel):
     gross_amount: Optional[float] = 0.0
     tax_amount: Optional[float] = 0.0
     net_amount: Optional[float] = None
-    currency: str = "KRW"
+    currency: str = Field(default_factory=_currency)
     fx_rate: float = 1.0
     notes: Optional[str] = None
     source: str = "MANUAL"
@@ -55,6 +74,7 @@ class DividendUpdateRequest(BaseModel):
 
 @router.post("/dividends")
 async def create_dividend(req: DividendCreateRequest):
+    _validate_currency(req.currency)
     conn = await db.get_connection()
     try:
         div_id = await db.add_dividend(conn, req.model_dump())
@@ -71,8 +91,10 @@ async def get_dividends(
 ):
     conn = await db.get_connection()
     try:
-        rows = await db.list_dividends(conn, symbol=symbol, start_date=start_date, end_date=end_date)
-        return rows
+        rows = await db.list_dividends(
+            conn, symbol=symbol, start_date=start_date, end_date=end_date
+        )
+        return [r for r in rows if r["currency"] == _currency()]
     finally:
         await conn.close()
 
@@ -81,29 +103,33 @@ async def get_dividends(
 async def get_dividends_summary():
     conn = await db.get_connection()
     try:
-        by_sym = await db.get_dividend_summary_by_symbol(conn)
-        monthly = await db.get_monthly_dividends(conn)
-        total_net = sum(v["total_net_krw"] for v in by_sym.values())
-        total_gross = sum(v["total_gross"] for v in by_sym.values())
-        total_tax = sum(v["total_tax"] for v in by_sym.values())
-        total_count = sum(v["count"] for v in by_sym.values())
-        is_usd = getattr(settings, "BROKER", "kis").lower() == "meritz" or getattr(settings, "PROFILE_NAME", "").lower() == "meritz"
+        currency = _currency()
+        by_sym = await db.get_dividend_summary_by_symbol(conn, currency)
+        monthly = await db.get_monthly_dividends(conn, currency)
+        totals = {
+            k: sum(v[k] for v in by_sym.values())
+            for k in ("total_net", "total_gross", "total_tax", "count")
+        }
+        if currency == "KRW":
+            totals.update({k + "_krw": v for k, v in totals.items() if k != "count"})
+
+        def local(v):
+            return {
+                **v,
+                "net_amount": v["total_net"],
+                "net_amount_krw": v["total_net_krw"],
+            }
+
         return {
-            "currency": "USD" if is_usd else "KRW",
-            "totals": {
-                "total_net_krw": total_net,
-                "total_gross_krw": total_gross,
-                "total_tax_krw": total_tax,
-                "count": total_count,
-            },
+            "currency": currency,
+            "totals": totals,
             "by_symbol": [
-                {"symbol": s, "net_amount_krw": v["total_net_krw"], **v}
-                for s, v in sorted(by_sym.items(), key=lambda x: x[1]["total_net_krw"], reverse=True)
+                {"symbol": s, **local(v)}
+                for s, v in sorted(
+                    by_sym.items(), key=lambda item: -item[1]["total_net"]
+                )
             ],
-            "by_month": [
-                {"net_amount_krw": m["total_net_krw"], **m}
-                for m in monthly
-            ],
+            "by_month": [local(v) for v in monthly],
         }
     finally:
         await conn.close()
@@ -125,6 +151,8 @@ async def get_dividend_endpoint(dividend_id: int):
 async def update_dividend_endpoint(dividend_id: int, req: DividendUpdateRequest):
     conn = await db.get_connection()
     try:
+        if req.currency:
+            _validate_currency(req.currency)
         data = {k: v for k, v in req.model_dump().items() if v is not None}
         ok = await db.update_dividend(conn, dividend_id, data)
         if not ok:
@@ -172,7 +200,8 @@ async def import_dividends_csv(request: Request):
                 "net_amount": float(row.get("net_amount") or 0.0),
                 "dividend_type": row.get("dividend_type", "CASH").strip(),
                 "notes": row.get("notes", "").strip(),
-                "currency": row.get("currency", "KRW").strip(),
+                "currency": _validate_currency(row.get("currency", _currency()).strip()),
+                "market": "overseas" if _currency()=="USD" else "domestic",
                 "source": "CSV_IMPORT",
             }
             if row.get("gross_amount"):
@@ -212,6 +241,8 @@ async def sync_dividends_endpoint(
     req: Optional[DividendSyncRequest] = None,
 ):
     """KIS OpenAPI(CTRGA011R)를 통해 계좌의 기간별 권리(배당/분배금)를 조회하여 DB에 동기화합니다."""
+    if _currency() != 'KRW':
+        raise HTTPException(status_code=422, detail='KIS 계좌만 동기화할 수 있습니다.')
     s_date = (start_date or (req.start_date if req else None) or "").replace("-", "").strip()
     e_date = (end_date or (req.end_date if req else None) or "").replace("-", "").strip()
     sym = (symbol or (req.symbol if req else None) or "").strip()

@@ -3,7 +3,7 @@
 import streamlit as st
 
 from core.config import settings
-from ui import backtest_tab
+from ui import backtest_tab, research_tab
 from ui.common import API_BASE, api_get, cached_get, clear_cache
 
 is_meritz = getattr(settings, "BROKER", "kis").lower() == "meritz"
@@ -40,4 +40,5 @@ if api_get("/engine/status", timeout=5) is None:
 names = cached_get("/portfolio/symbol-names", ttl=3600, timeout=60) or {}
 
 st.title("전략 백테스트")
+research_tab.render(cached_get)
 backtest_tab.render(names)

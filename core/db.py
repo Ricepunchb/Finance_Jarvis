@@ -20,6 +20,7 @@ from zoneinfo import ZoneInfo
 import aiosqlite
 
 from core.config import settings
+from core.repositories import observations, settlement
 from core.ledger.schema import SCHEMA as LEDGER_SCHEMA, ensure_order_source
 
 logger = logging.getLogger(__name__)
@@ -335,7 +336,7 @@ CREATE TABLE IF NOT EXISTS dividends (
     net_amount REAL NOT NULL,                    -- 세후 실수령액
     currency TEXT NOT NULL DEFAULT 'KRW',        -- KRW | USD
     fx_rate REAL NOT NULL DEFAULT 1.0,           -- 지급일 기준 환율
-    net_amount_krw REAL NOT NULL,                -- KRW 환산 세후 실수령액
+    net_amount_krw REAL,                         -- KRW 호환 필드. USD는 NULL
     source TEXT NOT NULL DEFAULT 'MANUAL',       -- 'AUTO_KIS' | 'MANUAL' | 'CSV'
     kis_mgmt_no TEXT,                            -- KIS 중복 방지 식별 키
     notes TEXT,                                  -- 메모
@@ -498,7 +499,7 @@ CREATE TABLE IF NOT EXISTS cash_reserve_plans (
 CREATE UNIQUE INDEX IF NOT EXISTS idx_crp_single_active
     ON cash_reserve_plans(market)
     WHERE status IN ('ACTIVE', 'FULFILLED');
-""" + LEDGER_SCHEMA
+""" + LEDGER_SCHEMA + observations.SCHEMA + settlement.SCHEMA
 
 
 async def get_connection() -> aiosqlite.Connection:
@@ -531,6 +532,8 @@ async def _migrate_add_missing_columns(conn: aiosqlite.Connection) -> None:
     """CREATE TABLE IF NOT EXISTS는 이미 존재하는 테이블의 컬럼을 추가해주지 않으므로,
     기존 DB 파일에 새로 추가된 컬럼을 놓치지 않도록 가벼운 마이그레이션을 직접 처리한다."""
     await ensure_order_source(conn)
+    from core.repositories.dividends import migrate_local_currency
+    await migrate_local_currency(conn)
     cur = await conn.execute("PRAGMA table_info(decision_log)")
     columns = {row["name"] for row in await cur.fetchall()}
     if "context_json" not in columns:
