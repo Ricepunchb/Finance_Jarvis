@@ -138,9 +138,11 @@ async def reconcile_positions(client: Any, conn: aiosqlite.Connection) -> None:
     try:
         present = await meritz_overseas.get_present_balance_krw(client)
     except Exception:
-        # 해외 잔고 조회가 실패해도(예: 보유 종목이 없어 계좌 자체가 해외 서비스 미이용) 국내
-        # positions 재동기화는 이미 끝났으니 여기서 조용히 넘어간다 - 다음 재기동 때 다시 시도.
-        # (조회 실패를 "보유 없음"으로 오인해 해외 포지션을 0으로 내리지 않도록 동기화도 건너뛴다.)
+        # 해외 잔고 조회 실패를 "보유 없음"으로 오인해 해외 포지션을 0으로 내리지 않도록 동기화도 건너뛴다.
+        if is_meritz:
+            logger.exception("메리츠 해외 잔고 동기화 실패 — 다음 대조에서 재시도")
+        else:
+            logger.debug("해외 잔고 조회 실패(국내 계좌 정상 스킵)", exc_info=True)
         return
     held_overseas = {
         h["pdno"]: (float(h.get("cblc_qty13") or 0), float(h.get("avg_unpr3") or 0), h.get("crcy_cd") or "USD")

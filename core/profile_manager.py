@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import os
+import shlex
 import shutil
 import subprocess
 import time
@@ -73,8 +74,8 @@ def _engine_run_cmd(port: int, profile_name: str, is_mock: bool = False) -> str:
 
     reload_flag = " --reload" if use_reload else ""
     return (
-        f"cd {ROOT} && JARVIS_PROFILE={profile_name} "
-        f"uv run uvicorn api.main:app --host {bind_host} --port {port}{reload_flag}"
+        f"cd {shlex.quote(str(ROOT))} && JARVIS_PROFILE={shlex.quote(profile_name)} "
+        f"uv run uvicorn api.main:app --host {shlex.quote(bind_host)} --port {int(port)}{reload_flag}"
     )
 
 
@@ -84,10 +85,10 @@ def _front_run_cmd(port: int, profile_name: Optional[str] = None) -> str:
     tailscale serve 등 리버스 프록시와 0.0.0.0 포트 충돌을 피하기 위해 기본 바인딩은 127.0.0.1로 고정한다.
     """
     bind_addr = os.environ.get("JARVIS_FRONT_ADDRESS", "127.0.0.1").strip() or "127.0.0.1"
-    env_prefix = f"JARVIS_PROFILE={profile_name} " if profile_name else ""
+    env_prefix = f"JARVIS_PROFILE={shlex.quote(profile_name)} " if profile_name else ""
     return (
-        f"cd {ROOT} && {env_prefix}uv run streamlit run app.py "
-        f"--server.port {port} --server.address {bind_addr}"
+        f"cd {shlex.quote(str(ROOT))} && {env_prefix}uv run streamlit run app.py "
+        f"--server.port {int(port)} --server.address {shlex.quote(bind_addr)}"
     )
 
 # 프로필 전환(.env.{profile} -> .env 동기화) 시 덮어쓰기로 소실되면 안 되는 공통(글로벌) API 키
@@ -505,10 +506,20 @@ def start_profile(name: str, auto_start_trading: bool = True) -> Tuple[bool, str
                 if status.get("manual_resume_required"):
                     return ok, msg + "\n현금 보호 중입니다. 매매 재개는 계좌에서 직접 시작하세요."
                 try:
-                    requests.post(f"http://127.0.0.1:{api_port}/engine/start", timeout=5.0)
-                    msg += f"\n트레이딩 루프(/engine/start)가 자동 활성화되었습니다."
+                    resp = requests.post(f"http://127.0.0.1:{api_port}/engine/start", timeout=5.0)
+                    if 200 <= resp.status_code < 300:
+                        msg += "\n트레이딩 루프(/engine/start)가 자동 활성화되었습니다."
+                    else:
+                        try:
+                            detail = resp.json().get("detail", resp.text)
+                        except Exception:
+                            detail = resp.text
+                        warn = f"/engine/start 실패 (HTTP {resp.status_code}): {detail}"
+                        logger.warning(warn)
+                        msg += f"\n{warn}"
                 except Exception as e:
                     logger.warning(f"Failed to trigger /engine/start: {e}")
+                    msg += f"\n/engine/start 호출 실패: {e}"
                 break
 
     return True, msg

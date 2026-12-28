@@ -180,6 +180,11 @@ class PortfolioScheduler:
         news = await self._news_event_trigger_detail(conn)
         if news:
             return RebalanceTrigger("NEWS_EVENT", news)
+        # 현금 확보 진행 중(ACTIVE)에는 상충되는 DRIFT/DISCOVERY 리밸런싱을 보류한다.
+        if conn is not None:
+            reserve_plan = await db.get_active_cash_reserve_plan(conn, market="domestic")
+            if reserve_plan and reserve_plan.get("status") == "ACTIVE":
+                return None
         if await self._periodic_due(conn):
             return RebalanceTrigger("SCHEDULED", f"{settings.AI_REBALANCE_PERIODIC_INTERVAL_DAYS}일 정기 재검토")
         drift = await self._drift_trigger_detail(conn)
@@ -341,9 +346,12 @@ class PortfolioScheduler:
             total_equity = float(summary.get("nass_amt") or 0)
             if total_equity <= 0:
                 return None
-            # 주문 가능 현금 우선, 없으면 예수금 총액(dnca_tot_amt)으로 계산
+            # 주문 가능 현금 우선, 없으면 예수금 총액(dnca_tot_amt)으로 계산하되 유보 현금은 차감
             raw_cash = summary.get("dnca_tot_amt")
             cash = float(raw_cash) if raw_cash not in (None, "") else 0.0
+            reserve_plan = await db.get_active_cash_reserve_plan(conn, market="domestic")
+            if reserve_plan:
+                cash = max(0.0, cash - float(reserve_plan.get("target_cash_amount") or 0.0))
             cash_ratio = max(0.0, min(1.0, cash / total_equity))
             active_count = sum(1 for w in active_weights.values() if (w or 0.0) > 0)
             eff_max = compute_effective_max_symbols(
@@ -407,7 +415,7 @@ class PortfolioScheduler:
         high_score_exemptions = {
             e["symbol"]
             for e in entries
-            if e.get("is_matured", True) and float(e.get("score") or 0.0) >= min_score
+            if e.get("is_matured", False) and float(e.get("score") or 0.0) >= min_score
         }
         recently_removed -= high_score_exemptions
         active_held = {s for s, w in active_weights.items() if (w or 0.0) > 0}
@@ -429,7 +437,7 @@ class PortfolioScheduler:
             sym = e.get("symbol")
             if not sym or sym not in enabled or sym in held_or_excluded or sym in triggered_map:
                 continue
-            if not e.get("is_matured", True):
+            if not e.get("is_matured", False):
                 continue
             if proxy_enabled:
                 proxy_info = proxy_mapping.get_proxy_etf(sym)

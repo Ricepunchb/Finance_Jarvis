@@ -21,7 +21,19 @@ from core.meritz_client import AsyncMeritzClient, MeritzApiError
 logger = logging.getLogger(__name__)
 
 KST = ZoneInfo("Asia/Seoul")
+NY = ZoneInfo("America/New_York")
 Side = Literal["buy", "sell"]
+
+_EXCHANGE_SUFFIXES = (".US", ".O", ".N", ".A", ".K", ".P", ".NASD", ".NYSE", ".AMEX")
+
+
+def _normalize_overseas_symbol(raw_sym: str) -> str:
+    """알려진 거래소 접미사만 제거하고 BRK.B / BF.B 같은 클래스 주식 티커는 보존한다."""
+    sym = (raw_sym or "").strip().upper()
+    for suffix in _EXCHANGE_SUFFIXES:
+        if sym.endswith(suffix) and len(sym) > len(suffix):
+            return sym[: -len(suffix)]
+    return sym
 
 # 시세 조회용 거래소 코드 (mrkt_cls_code)
 EXCG_TO_MRKT_CLS: Dict[str, str] = {
@@ -576,7 +588,7 @@ async def cancel_order(
         logger.info(f"[SHADOW MODE] 해외 가상 주문취소: orgn_odno={orgn_odno}, symbol={symbol}, qty={qty}")
         return {"ODNO": shadow_odno, "odno": shadow_odno, "oder_no": shadow_odno, "shadow": True}
 
-    date_str = oder_date or datetime.now(tz=KST).strftime("%Y%m%d")
+    date_str = oder_date or datetime.now(tz=NY).strftime("%Y%m%d")
     payload = {
         "oder_date": date_str,
         "orgl_oder_no": int(orgn_odno),
@@ -688,7 +700,7 @@ async def get_ccnl(
                 raise ValueError("해외 주문내역 행 형식 오류")
             continue
         raw_sym = (r.get("ovrs_stck_symb_iscd") or r.get("pdno") or r.get("iscd") or "").strip()
-        sym = raw_sym.split(".")[0].strip()
+        sym = _normalize_overseas_symbol(raw_sym)
         vndr = str(r.get("ovrs_exch_vndr_idno") or "0537").strip()
         excg = VNDR_IDNO_TO_EXCG.get(vndr, r.get("ovrs_excg_cd") or "NASD")
         # 메리츠 seln_byov_clcd / deal_cls_code: "1"=매도, "2"=매수 -> reconciliation 표준 "01"(매도), "02"(매수)

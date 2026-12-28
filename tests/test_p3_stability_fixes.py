@@ -363,9 +363,10 @@ def test_meritz_ws_invalidates_token_and_closes_on_ack_failure():
 
 
 def test_api_gemini_and_lock_hardening(tmp_path):
-    # 1. api/main.py skips .env.war_room in save_us_telegram and clears manual_resume_required for all profiles
+    # 1. api/main.py isolates save_us_telegram to the active profile file (no .env.* sweep) and clears manual_resume_required for all profiles
     api_src = Path("api/main.py").read_text(encoding="utf-8")
-    assert 'if p_file.name == ".env.war_room"' in api_src
+    assert 'root.glob(".env.*")' not in api_src
+    assert "update_env_file_atomic(target_file)" in api_src
     assert 'if settings.PROFILE_NAME == "meritz":' not in api_src
     assert "if engine.is_running:\n        await engine.stop()" in api_src
 

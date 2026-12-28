@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import html
 import json
 import os
 import time
@@ -721,25 +722,31 @@ def render_us_news_surprise_section(key_prefix: str = "us_news") -> None:
             if n_clusters > 1 and "개 매체" not in src_display:
                 src_display += f" (외 {n_clusters - 1}개 매체 보도)"
 
-            # 요약 문장 분리
+            # 요약 문장 분리 (XSS 방지 html.escape)
             summary_lines = [line.strip() for line in n_summary.split("\n") if line.strip()]
-            summary_html_items = "".join([f"<li style='margin-bottom:4px;'>{line}</li>" for line in summary_lines[:3]])
+            summary_html_items = "".join(
+                [f"<li style='margin-bottom:4px;'>{html.escape(line)}</li>" for line in summary_lines[:3]]
+            )
+            esc_sym = html.escape(str(n_sym or ""))
+            esc_title = html.escape(str(n_title or ""))
+            esc_sector = html.escape(str(n_sector or ""))
+            esc_source = html.escape(str(src_display or ""))
 
             news_card_html = (
                 f'<div style="background:rgba(127,127,127,0.05); border:1px solid rgba(127,127,127,0.18); '
                 f'border-left:5px solid {card_border}; border-radius:12px; padding:16px 20px; margin-bottom:14px;">'
                 f'<div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; margin-bottom:8px;">'
                 f'<div>'
-                f'<span style="font-size:1.25rem; font-weight:800; margin-right:10px;">[{n_sym}]</span>'
+                f'<span style="font-size:1.25rem; font-weight:800; margin-right:10px;">[{esc_sym}]</span>'
                 f'{impact_badge} {score_badge}'
                 f'</div>'
                 f'<div style="text-align:right; font-size:0.82rem; color:gray;">'
                 f'보도/발송: {fmt_kst(n_sent_at)}'
                 f'</div>'
                 f'</div>'
-                f'<div style="font-size:1.05rem; font-weight:700; margin-bottom:6px;">{n_title}</div>'
+                f'<div style="font-size:1.05rem; font-weight:700; margin-bottom:6px;">{esc_title}</div>'
                 f'<div style="font-size:0.84rem; color:#9ca3af; margin-bottom:10px;">'
-                f'영향 섹터/테마: <b style="color:#d1d5db;">{n_sector}</b> &nbsp;|&nbsp; 출처: {src_display}'
+                f'영향 섹터/테마: <b style="color:#d1d5db;">{esc_sector}</b> &nbsp;|&nbsp; 출처: {esc_source}'
                 f'</div>'
                 f'<div style="background:rgba(0,0,0,0.15); border-radius:8px; padding:10px 14px; font-size:0.92rem; line-height:1.5;">'
                 f'<ol style="margin:0; padding-left:18px;">{summary_html_items}</ol>'

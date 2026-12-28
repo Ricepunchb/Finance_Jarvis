@@ -109,7 +109,7 @@ with header_col2:
 # --- 프로필 데이터 조회 ---
 profiles = get_all_profiles_info()
 active_prof = get_active_profile()
-current_front_port = getattr(settings, "FRONT_PORT", 8501)
+current_front_port = st.config.get_option("server.port") or getattr(settings, "FRONT_PORT", 8501)
 
 # 통계 집계 (실전 계좌만 통화별 분리 합산 — USD/KRW 1:1 혼산 및 모의투자 잔고 합산 방지)
 real_krw_profiles = [p for p in profiles if not p.get("is_mock") and p.get("currency", "KRW") != "USD"]

@@ -17,9 +17,13 @@ from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from core import (
-    analytics, db, discovery, discovery_signals, discovery_sources, kis_domestic, portfolio_agent,
-    kr_sell_shadow, reconciliation, signal_engine,
+    analytics, cash_reserve, db, discovery, discovery_signals, discovery_sources, kis_domestic,
+    market_regime, meritz_overseas, order_manager, portfolio_agent, kr_sell_shadow,
+    reconciliation, signal_engine,
 )
+from core.utils.krx_calendar import KST, add_krx_trading_days, count_krx_trading_days
+from core.utils.tick_size import is_krx_etf
+from core.utils.us_calendar import NY, add_us_trading_days, count_us_trading_days
 from core.config import (
     get_effective_domestic_only, get_effective_proxy_trading, set_effective_proxy_trading, settings,
 )
@@ -74,6 +78,11 @@ async def lifespan(app: FastAPI):
 
 
 async def _shutdown_services(overseas: bool) -> None:
+    global _discovery_refresh_task
+    if _discovery_refresh_task is not None and not _discovery_refresh_task.done():
+        _discovery_refresh_task.cancel()
+        await asyncio.gather(_discovery_refresh_task, return_exceptions=True)
+        _discovery_refresh_task = None
     if engine.is_running:
         await engine.stop()
     if overseas:
@@ -444,6 +453,11 @@ async def propose_weights_via_llm():
     target_weights 행이 생성된다. 사람이 /portfolio/rebalance-events/{id}/decide로
     승인해야만 active_target_weights에 반영되어 실제 매매에 쓰인다 (approval_gated 고정).
     """
+    if getattr(engine, "is_meritz", False):
+        raise HTTPException(
+            status_code=400,
+            detail="해외(Meritz) 계좌는 국내 AI 리밸런싱 대신 US Rebalance 파이프라인을 사용해야 합니다.",
+        )
     if not settings.GEMINI_API_KEY:
         raise HTTPException(status_code=400, detail="GEMINI_API_KEY가 설정되지 않았습니다.")
 
@@ -602,12 +616,7 @@ async def recent_decisions(limit: int = 50):
 
 # --- 분석 대시보드(app.py)용 읽기 전용 조회. 계산은 core/analytics.py, 여기서는 얇게 감싼다. ---
 
-async def _with_conn(fn, *args, **kwargs):
-    conn = await db.get_connection()
-    try:
-        return await fn(conn, *args, **kwargs)
-    finally:
-        await conn.close()
+from api.deps import with_conn as _with_conn
 
 
 @app.get("/analytics/overview")
@@ -709,22 +718,28 @@ async def get_override_policies():
 async def put_override_policy(symbol: str, payload: dict):
     """P1-3: 종목별 수동 개입·재진입 제어 정책 설정."""
     market = str(payload.get("market") or ("overseas" if settings.BROKER.lower() == "meritz" else "domestic"))
-    return await _with_conn(
-        db.upsert_symbol_override_policy,
-        symbol,
-        market=market,
-        disposal_owner=str(payload.get("disposal_owner") or "AGENT"),
-        allow_new_buy=bool(payload.get("allow_new_buy", True)),
-        allow_reentry_after_manual_sell=bool(payload.get("allow_reentry_after_manual_sell", False)),
-        expires_at=payload.get("expires_at"),
-        reason=payload.get("reason"),
-    )
+    try:
+        return await _with_conn(
+            db.upsert_symbol_override_policy,
+            symbol,
+            market=market,
+            disposal_owner=str(payload.get("disposal_owner") or "AGENT"),
+            allow_new_buy=bool(payload.get("allow_new_buy", True)),
+            allow_reentry_after_manual_sell=bool(payload.get("allow_reentry_after_manual_sell", False)),
+            expires_at=payload.get("expires_at"),
+            reason=payload.get("reason"),
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 @app.delete("/portfolio/override-policies/{symbol}")
 async def remove_override_policy(symbol: str):
     await _with_conn(db.delete_symbol_override_policy, symbol)
     return {"deleted": symbol.strip().upper()}
+
+
+# --- /cash-reserve routes extracted to api/routers/cash_reserve.py ---
 
 
 @app.post("/discovery/seed")
@@ -925,414 +940,7 @@ async def run_backtest_endpoint(req: RunBacktestRequest):
 # --- AI 리포트/뉴스 인사이트 묶음 엔드포인트 ---
 
 
-@app.get("/insights/batches")
-async def get_insight_batches(limit: int = 30):
-    """최근 생성된 인사이트 묶음 목록을 반환한다."""
-    conn = await db.get_connection()
-    try:
-        batches = await db.list_insight_batches(conn, limit=limit)
-        res = []
-        for b in batches:
-            b_dict = dict(b)
-            if b_dict.get("counts_json"):
-                try:
-                    b_dict["counts"] = json.loads(b_dict["counts_json"])
-                except Exception:
-                    b_dict["counts"] = {}
-            else:
-                b_dict["counts"] = {}
-            res.append(b_dict)
-        return res
-    finally:
-        await conn.close()
-
-
-@app.get("/insights/batches/{batch_id}")
-async def get_insight_batch_detail(batch_id: int, kind: Optional[str] = None):
-    """특정 인사이트 묶음의 메타데이터와 하위 항목(리포트/헤드라인/뉴스/후보)을 반환한다."""
-    conn = await db.get_connection()
-    try:
-        batch = await db.get_insight_batch(conn, batch_id)
-        if not batch:
-            raise HTTPException(status_code=404, detail="Batch not found")
-        b_dict = dict(batch)
-        if b_dict.get("counts_json"):
-            try:
-                b_dict["counts"] = json.loads(b_dict["counts_json"])
-            except Exception:
-                b_dict["counts"] = {}
-        else:
-            b_dict["counts"] = {}
-
-        if b_dict.get("digest_json"):
-            try:
-                b_dict["digest"] = json.loads(b_dict["digest_json"])
-            except Exception:
-                b_dict["digest"] = None
-        else:
-            b_dict["digest"] = None
-
-        raw_items = await db.list_insight_items(conn, batch_id, kind=kind)
-        grouped_items: dict[str, list] = {
-            "broker_report": [],
-            "market_headline": [],
-            "holding_news": [],
-            "candidate": [],
-        }
-        for it in raw_items:
-            it_dict = dict(it)
-            if it_dict.get("payload_json"):
-                try:
-                    it_dict["payload"] = json.loads(it_dict["payload_json"])
-                except Exception:
-                    it_dict["payload"] = {}
-            else:
-                it_dict["payload"] = {}
-            k = it_dict.get("kind")
-            if k in grouped_items:
-                grouped_items[k].append(it_dict)
-            else:
-                grouped_items.setdefault(k, []).append(it_dict)
-
-        b_dict["items"] = grouped_items
-        return b_dict
-    finally:
-        await conn.close()
-
-
-@app.get("/insights/symbols/{symbol}")
-async def get_symbol_insights(symbol: str, limit: int = 50):
-    """특정 종목에 대한 시계열 인사이트(리포트, 뉴스, 후보 변동) 항목을 반환한다."""
-    conn = await db.get_connection()
-    try:
-        items = await db.list_symbol_insights(conn, symbol, limit=limit)
-        res = []
-        for it in items:
-            it_dict = dict(it)
-            if it_dict.get("payload_json"):
-                try:
-                    it_dict["payload"] = json.loads(it_dict["payload_json"])
-                except Exception:
-                    it_dict["payload"] = {}
-            else:
-                it_dict["payload"] = {}
-            res.append(it_dict)
-        return res
-    finally:
-        await conn.close()
-
-
-@app.get("/llm/usage/daily")
-async def get_llm_usage_daily(days: int = 7):
-    """최근 N일간 일일/주간 LLM 토큰 사용량·추정 비용·예산 서킷브레이커 상태를 반환한다."""
-    from core.intel.usage_tracker import UsageTracker
-
-    tracker = UsageTracker()
-    return await tracker.get_daily_summary(days=max(1, min(90, days)))
-
-
-@app.post("/insights/batches/{batch_id}/digest")
-async def regenerate_batch_digest(batch_id: int):
-    """특정 인사이트 묶음의 종합 AI 다이제스트를 Gemini로 재생성한다."""
-    conn = await db.get_connection()
-    try:
-        from core.insights import generate_batch_digest
-        from core.llm.factory import get_llm_provider
-
-        llm = get_llm_provider()
-        digest = await generate_batch_digest(conn, batch_id, llm)
-        if digest:
-            return {"status": "ok", "digest": digest}
-        else:
-            return {"status": "error", "message": "Failed to generate digest"}
-    finally:
-        await conn.close()
-
-
-# --- Dividends Endpoints ---
-
-
-class DividendCreateRequest(BaseModel):
-    symbol: str
-    market: str = "domestic"
-    dividend_type: str = "CASH"
-    record_date: Optional[str] = None
-    payment_date: str
-    qty: Optional[float] = 0.0
-    dps: Optional[float] = None
-    gross_amount: Optional[float] = 0.0
-    tax_amount: Optional[float] = 0.0
-    net_amount: Optional[float] = None
-    currency: str = "KRW"
-    fx_rate: float = 1.0
-    notes: Optional[str] = None
-    source: str = "MANUAL"
-
-
-class DividendUpdateRequest(BaseModel):
-    symbol: Optional[str] = None
-    market: Optional[str] = None
-    dividend_type: Optional[str] = None
-    record_date: Optional[str] = None
-    payment_date: Optional[str] = None
-    qty: Optional[float] = None
-    dps: Optional[float] = None
-    gross_amount: Optional[float] = None
-    tax_amount: Optional[float] = None
-    net_amount: Optional[float] = None
-    currency: Optional[str] = None
-    fx_rate: Optional[float] = None
-    notes: Optional[str] = None
-
-
-@app.post("/dividends")
-async def create_dividend(req: DividendCreateRequest):
-    conn = await db.get_connection()
-    try:
-        div_id = await db.add_dividend(conn, req.model_dump())
-        return {"status": "ok", "id": div_id}
-    finally:
-        await conn.close()
-
-
-@app.get("/dividends")
-async def get_dividends(
-    symbol: Optional[str] = None,
-    start_date: Optional[str] = None,
-    end_date: Optional[str] = None,
-):
-    conn = await db.get_connection()
-    try:
-        rows = await db.list_dividends(conn, symbol=symbol, start_date=start_date, end_date=end_date)
-        return rows
-    finally:
-        await conn.close()
-
-
-@app.get("/dividends/summary")
-async def get_dividends_summary():
-    conn = await db.get_connection()
-    try:
-        by_sym = await db.get_dividend_summary_by_symbol(conn)
-        monthly = await db.get_monthly_dividends(conn)
-        total_net = sum(v["total_net_krw"] for v in by_sym.values())
-        total_gross = sum(v["total_gross"] for v in by_sym.values())
-        total_tax = sum(v["total_tax"] for v in by_sym.values())
-        total_count = sum(v["count"] for v in by_sym.values())
-        is_usd = getattr(settings, "BROKER", "kis").lower() == "meritz" or getattr(settings, "PROFILE_NAME", "").lower() == "meritz"
-        return {
-            "currency": "USD" if is_usd else "KRW",
-            "totals": {
-                "total_net_krw": total_net,
-                "total_gross_krw": total_gross,
-                "total_tax_krw": total_tax,
-                "count": total_count,
-            },
-            "by_symbol": [
-                {"symbol": s, "net_amount_krw": v["total_net_krw"], **v}
-                for s, v in sorted(by_sym.items(), key=lambda x: x[1]["total_net_krw"], reverse=True)
-            ],
-            "by_month": [
-                {"net_amount_krw": m["total_net_krw"], **m}
-                for m in monthly
-            ],
-        }
-    finally:
-        await conn.close()
-
-
-@app.get("/dividends/{dividend_id}")
-async def get_dividend_endpoint(dividend_id: int):
-    conn = await db.get_connection()
-    try:
-        row = await db.get_dividend(conn, dividend_id)
-        if not row:
-            raise HTTPException(status_code=404, detail="Dividend not found")
-        return row
-    finally:
-        await conn.close()
-
-
-@app.put("/dividends/{dividend_id}")
-async def update_dividend_endpoint(dividend_id: int, req: DividendUpdateRequest):
-    conn = await db.get_connection()
-    try:
-        data = {k: v for k, v in req.model_dump().items() if v is not None}
-        ok = await db.update_dividend(conn, dividend_id, data)
-        if not ok:
-            raise HTTPException(status_code=404, detail="Dividend not found")
-        return {"status": "ok"}
-    finally:
-        await conn.close()
-
-
-@app.delete("/dividends/{dividend_id}")
-async def delete_dividend_endpoint(dividend_id: int):
-    conn = await db.get_connection()
-    try:
-        ok = await db.delete_dividend(conn, dividend_id)
-        if not ok:
-            raise HTTPException(status_code=404, detail="Dividend not found")
-        return {"status": "ok"}
-    finally:
-        await conn.close()
-
-
-@app.post("/dividends/import-csv")
-async def import_dividends_csv(request: Request):
-    import csv
-    import io
-
-    body = await request.body()
-    text = body.decode("utf-8")
-    reader = csv.DictReader(io.StringIO(text))
-    conn = await db.get_connection()
-    try:
-        inserted = 0
-        for row in reader:
-            if not row.get("symbol") or not row.get("payment_date"):
-                continue
-            data = {
-                "symbol": row["symbol"].strip(),
-                "payment_date": row["payment_date"].strip(),
-                "net_amount": float(row.get("net_amount") or 0.0),
-                "dividend_type": row.get("dividend_type", "CASH").strip(),
-                "notes": row.get("notes", "").strip(),
-                "currency": row.get("currency", "KRW").strip(),
-                "source": "CSV_IMPORT",
-            }
-            if row.get("gross_amount"):
-                data["gross_amount"] = float(row["gross_amount"])
-            if row.get("tax_amount"):
-                data["tax_amount"] = float(row["tax_amount"])
-            if row.get("qty"):
-                data["qty"] = float(row["qty"])
-            if row.get("dps"):
-                data["dps"] = float(row["dps"])
-            await db.add_dividend(conn, data)
-            inserted += 1
-        return {"status": "ok", "inserted_count": inserted}
-    finally:
-        await conn.close()
-
-
-class DividendSyncRequest(BaseModel):
-    start_date: Optional[str] = None
-    end_date: Optional[str] = None
-    symbol: Optional[str] = None
-
-
-@app.post("/dividends/sync")
-async def sync_dividends_endpoint(
-    start_date: Optional[str] = None,
-    end_date: Optional[str] = None,
-    symbol: Optional[str] = None,
-    req: Optional[DividendSyncRequest] = None,
-):
-    """KIS OpenAPI(CTRGA011R)를 통해 계좌의 기간별 권리(배당/분배금)를 조회하여 DB에 동기화합니다."""
-    s_date = (start_date or (req.start_date if req else None) or "").replace("-", "").strip()
-    e_date = (end_date or (req.end_date if req else None) or "").replace("-", "").strip()
-    sym = (symbol or (req.symbol if req else None) or "").strip()
-
-    if not s_date:
-        s_date = f"{datetime.now().year - 1}0101"
-    if not e_date:
-        e_date = datetime.now().strftime("%Y%m%d")
-
-    try:
-        rows = await kis_domestic.get_period_rights(
-            engine.client,
-            start_date=s_date,
-            end_date=e_date,
-            symbol=sym,
-        )
-    except kis_domestic.KisApiError as e:
-        logger.warning("KIS 권리조회 API 실패: %s", e)
-        msg = e.msg1 or str(e)
-        if "모의투자" in msg or settings.IS_MOCK:
-            detail_msg = f"모의투자 계좌에서는 KIS 계좌 권리조회(CTRGA011R)가 지원되지 않습니다 ({msg}). 실전투자 계좌를 이용하시거나 상단의 'CSV 파일 일괄 등록'을 이용해주세요."
-        else:
-            detail_msg = f"KIS API 오류: {msg}"
-        raise HTTPException(status_code=400, detail=detail_msg)
-    except Exception as e:
-        logger.error("KIS 권리조회 중 예외 발생: %s", e)
-        raise HTTPException(status_code=500, detail=f"KIS 권리조회 실패: {str(e)}")
-    parsed_items = []
-    for r in rows:
-        pdno = (r.get("shtn_pdno") or r.get("pdno") or "").strip()
-        if not pdno:
-            continue
-        if pdno.startswith("00000A"):
-            pdno = pdno[6:]
-        elif pdno.startswith("A") and len(pdno) == 7 and pdno[1:].isdigit():
-            pdno = pdno[1:]
-
-        cash_dfrm_dt = (r.get("cash_dfrm_dt") or "").strip().replace("-", "")
-        bass_dt = (r.get("bass_dt") or "").strip().replace("-", "")
-
-        # 지급일 (YYYY-MM-DD)
-        if len(cash_dfrm_dt) == 8 and cash_dfrm_dt.isdigit():
-            pay_date = f"{cash_dfrm_dt[:4]}-{cash_dfrm_dt[4:6]}-{cash_dfrm_dt[6:]}"
-        elif len(bass_dt) == 8 and bass_dt.isdigit():
-            pay_date = f"{bass_dt[:4]}-{bass_dt[4:6]}-{bass_dt[6:]}"
-        else:
-            pay_date = time.strftime("%Y-%m-%d")
-
-        # 기준일 (YYYY-MM-DD)
-        rec_date = f"{bass_dt[:4]}-{bass_dt[4:6]}-{bass_dt[6:]}" if len(bass_dt) == 8 and bass_dt.isdigit() else None
-
-        qty = float(r.get("cblc_qty") or r.get("tot_alct_qty") or r.get("last_alct_qty") or 0.0)
-        gross_amt = float(r.get("last_alct_amt") or 0.0)
-        tax_amt = float(r.get("tax_amt") or 0.0)
-        net_amt = gross_amt - tax_amt if gross_amt >= tax_amt else 0.0
-
-        dps = float(r.get("sbsc_unpr") or 0.0)
-        if dps <= 0 and qty > 0 and gross_amt > 0:
-            dps = round(gross_amt / qty, 2)
-
-        prdt_name = (r.get("prdt_name") or "").strip()
-        etf_keywords = ("TIGER", "KODEX", "ACE", "RISE", "SOL", "PLUS", "KOSEF", "KBSTAR", "ETF")
-        if any(k in prdt_name.upper() for k in etf_keywords):
-            div_type = "ETF_DIST"
-        elif gross_amt == 0 and qty > 0 and (r.get("last_alct_qty") or r.get("tot_alct_qty")):
-            div_type = "STOCK"
-        else:
-            div_type = "CASH"
-
-        acno10 = (r.get("acno10") or "").strip()
-        rght_type_cd = (r.get("rght_type_cd") or "").strip()
-        mgmt_no = f"KIS_{acno10}_{pdno}_{pay_date}_{bass_dt}_{rght_type_cd}_{int(gross_amt)}"
-
-        parsed_items.append({
-            "symbol": pdno,
-            "market": "domestic",
-            "dividend_type": div_type,
-            "record_date": rec_date,
-            "payment_date": pay_date,
-            "qty": qty,
-            "dps": dps if dps > 0 else None,
-            "gross_amount": gross_amt,
-            "tax_amount": tax_amt,
-            "net_amount": net_amt,
-            "currency": "KRW",
-            "fx_rate": 1.0,
-            "net_amount_krw": net_amt,
-            "source": "AUTO_KIS",
-            "kis_mgmt_no": mgmt_no,
-            "notes": f"{prdt_name} (KIS 계좌 권리조회)" if prdt_name else "KIS 계좌 권리조회",
-        })
-
-    conn = await db.get_connection()
-    try:
-        inserted, skipped = await db.upsert_kis_dividends(conn, parsed_items)
-        return {
-            "status": "ok",
-            "total_fetched": len(rows),
-            "inserted_count": inserted,
-            "skipped_count": skipped,
-        }
-    finally:
-        await conn.close()
+# --- /insights, /llm/usage, /dividends routes extracted to api/routers/{insights,dividends}.py ---
 
 
 # =========================================================================
@@ -1939,22 +1547,34 @@ async def test_us_telegram(req: USTelegramTestRequest):
 
 @app.post("/us-market/telegram/save")
 async def save_us_telegram(req: USTelegramSaveRequest):
-    """텔레그램 토큰 및 채팅 ID를 설정 파일(.env 및 현재 프로필)에 저장."""
+    """텔레그램 토큰 및 채팅 ID를 현재 프로필 설정 파일에만 원자적으로 저장한다."""
+    import tempfile
     from pathlib import Path
+
     token = req.token.strip()
     chat_id = req.chat_id.strip()
 
+    def _has_unsafe_env_chars(val: str) -> bool:
+        return any(ch in val for ch in ("\r", "\n", '"', "'")) or any(ord(ch) < 32 for ch in val)
+
+    if not token or not chat_id:
+        raise HTTPException(status_code=400, detail="토큰과 Chat ID를 모두 입력해야 합니다.")
+    if _has_unsafe_env_chars(token) or _has_unsafe_env_chars(chat_id):
+        raise HTTPException(
+            status_code=400,
+            detail="토큰 또는 Chat ID에 개행/따옴표/제어문자를 포함할 수 없습니다.",
+        )
+
     try:
-        # 메모리 및 환경변수 즉시 반영
+        # 현재 프로세스 메모리 및 환경변수 즉시 반영
         settings.TELEGRAM_BOT_TOKEN = token
         settings.TELEGRAM_CHAT_ID = chat_id
         os.environ["TELEGRAM_BOT_TOKEN"] = token
         os.environ["TELEGRAM_CHAT_ID"] = chat_id
 
-        # .env 파일 영구 저장 헬퍼
-        def update_env_file(filepath: Path):
+        def update_env_file_atomic(filepath: Path) -> bool:
             if not filepath.exists():
-                return
+                return False
             lines = filepath.read_text(encoding="utf-8").splitlines()
             token_found = False
             chat_found = False
@@ -1972,16 +1592,33 @@ async def save_us_telegram(req: USTelegramSaveRequest):
                 new_lines.append(f'TELEGRAM_BOT_TOKEN="{token}"')
             if not chat_found:
                 new_lines.append(f'TELEGRAM_CHAT_ID="{chat_id}"')
-            filepath.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+            payload = "\n".join(new_lines) + "\n"
+            fd, tmp_name = tempfile.mkstemp(prefix=".env.tmp.", dir=str(filepath.parent))
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as tmp_f:
+                    tmp_f.write(payload)
+                os.replace(tmp_name, filepath)
+            except BaseException:
+                if os.path.exists(tmp_name):
+                    os.unlink(tmp_name)
+                raise
+            return True
 
         root = Path(__file__).resolve().parent.parent
-        update_env_file(root / ".env")
-        for p_file in root.glob(".env.*"):
-            if p_file.name == ".env.war_room" or p_file.name.endswith((".template", ".example", ".bak")):
-                continue
-            update_env_file(p_file)
+        profile_name = str(getattr(settings, "PROFILE_NAME", "") or "").strip()
+        target_file = root / f".env.{profile_name}" if profile_name else root / ".env"
+        if not target_file.exists():
+            target_file = root / ".env"
+        if not update_env_file_atomic(target_file):
+            raise HTTPException(status_code=404, detail=f"설정 파일을 찾을 수 없습니다: {target_file.name}")
 
-        return {"status": "ok", "message": "텔레그램 설정이 .env에 성공적으로 저장되었습니다."}
+        return {
+            "status": "ok",
+            "saved_file": target_file.name,
+            "message": f"텔레그램 설정이 {target_file.name}에 안전하게 저장되었습니다.",
+        }
+    except HTTPException:
+        raise
     except Exception as e:
         logger.exception("텔레그램 설정 저장 중 오류")
         raise HTTPException(status_code=500, detail=f"설정 저장 실패: {e}")
@@ -1990,3 +1627,8 @@ async def save_us_telegram(req: USTelegramSaveRequest):
 
 
 
+
+from api.routers import cash_reserve as _cash_reserve_router, dividends as _dividends_router, insights as _insights_router  # noqa: E402
+app.include_router(_cash_reserve_router.router)
+app.include_router(_insights_router.router)
+app.include_router(_dividends_router.router)

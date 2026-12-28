@@ -375,3 +375,168 @@ def test_structural_shock_rejects_benign_notices_and_bullish_exports_but_catches
     assert "NVDA" in by_id["real1"].affected_symbols
     assert "SGOV" not in by_id["real1"].affected_symbols
 
+
+def test_selective_live_promotion_event_and_sizing_overlays_and_decide(monkeypatch, initialized_account):
+    from core import db
+    from core.config import settings
+
+    monkeypatch.setattr(settings, "WAR_ROOM_LIVE_FEATURES", ["event", "sizing"])
+    monkeypatch.setattr(settings, "ONBOARDING_ENABLED", False)
+    monkeypatch.setattr(settings, "MAX_ORDER_NOTIONAL_KRW", 10_000_000)
+    monkeypatch.setattr(settings, "MAX_POSITION_PCT", 0.50)
+    now_dt = datetime(2026, 12, 29, 10, 30, tzinfo=KST)
+    now_ts = now_dt.timestamp()
+    events = [
+        {
+            "importance": "HIGH",
+            "category": "INFLATION",
+            "region": "US",
+            "event_date": "2026-12-29",
+            "title": "US CPI",
+        }
+    ]
+    shocks = [
+        {
+            "verdict": "STRUCTURAL_SHOCK",
+            "published_at": now_ts - 60,
+            "domain": "SANCTIONS_TRADE",
+            "affected_symbols": ["000660"],
+            "title": "반도체 제재",
+        }
+    ]
+
+    # 1) PRE_EVENT_STANDDOWN은 실전 차단, 방어자산/적립식(ISA) 예외, 중복 shadow 없음
+    pol_ev = compute_war_room_policy(
+        _sample_briefing(created_at=now_ts - 60, defcon_level=4),
+        calendar_events=events,
+        integration_mode="shadow",
+        now_ts=now_ts,
+        now_dt=now_dt,
+    )
+    assert pol_ev.is_shadow is True
+    assert pol_ev.is_feature_live("event") is True
+    assert pol_ev.is_feature_live("shock_veto") is False
+
+    live_ev = pol_ev.live_signal_overlay("005930", "삼성전자")
+    shadow_ev = pol_ev.shadow_signal_overlay("005930", "삼성전자")
+    assert live_ev.buy_vetoed is True
+    assert live_ev.veto_rule == "PRE_EVENT_STANDDOWN"
+    assert live_ev.active_features == ("event",)
+    assert live_ev.same_decision_params(shadow_ev) is True
+
+    assert pol_ev.live_signal_overlay("005930", "삼성전자", is_defensive=True).buy_vetoed is False
+    assert pol_ev.live_signal_overlay("005930", "삼성전자", is_accumulation=True).buy_vetoed is False
+
+    # 2) HYPE_WARNING / DEFCON 3 -> sizing 실전 적용, shock_veto는 shadow에만 적용
+    pol_mix = compute_war_room_policy(
+        _sample_briefing(created_at=now_ts - 60, defcon_level=3, hype_divergence_label="HYPE_WARNING"),
+        recent_shocks=shocks,
+        integration_mode="shadow",
+        now_ts=now_ts,
+        now_dt=now_dt,
+    )
+    live_no_shock = pol_mix.live_signal_overlay("005930", "삼성전자")
+    shadow_no_shock = pol_mix.shadow_signal_overlay("005930", "삼성전자")
+    assert live_no_shock.swing_buy_threshold == 0.62
+    assert live_no_shock.buy_size_mult == 0.75
+    assert live_no_shock.active_features == ("sizing",)
+    assert live_no_shock.same_decision_params(shadow_no_shock) is True
+
+    live_shock = pol_mix.live_signal_overlay("000660", "SK하이닉스")
+    shadow_shock = pol_mix.shadow_signal_overlay("000660", "SK하이닉스")
+    assert live_shock.buy_vetoed is False
+    assert live_shock.swing_buy_threshold == 0.62
+    assert shadow_shock.buy_vetoed is True
+    assert shadow_shock.veto_rule == "SHOCK_VETO"
+    assert live_shock.same_decision_params(shadow_shock) is False
+
+    # 3) FALSE_PANIC (panic_accel)는 실전에 미적용, shadow에만 적용
+    pol_fp = compute_war_room_policy(
+        _sample_briefing(created_at=now_ts - 60, defcon_level=4, hype_divergence_label="FALSE_PANIC"),
+        integration_mode="shadow",
+        profile_type="isa_accumulation",
+        now_ts=now_ts,
+        now_dt=now_dt,
+    )
+    live_fp = pol_fp.live_signal_overlay("005930", "삼성전자", is_accumulation=True)
+    shadow_fp = pol_fp.shadow_signal_overlay("005930", "삼성전자", is_accumulation=True)
+    assert live_fp.swing_buy_threshold == 0.50
+    assert live_fp.onboarding_budget_mult == 1.0
+    assert shadow_fp.swing_buy_threshold == 0.48
+    assert shadow_fp.onboarding_budget_mult == 1.4
+    assert live_fp.same_decision_params(shadow_fp) is False
+
+    # 4) stale 브리핑 시 두 오버레이 모두 중립
+    pol_stale = compute_war_room_policy(
+        _sample_briefing(created_at=now_ts - 72 * 3600, defcon_level=2),
+        calendar_events=events,
+        recent_shocks=shocks,
+        integration_mode="shadow",
+        now_ts=now_ts,
+        now_dt=now_dt,
+    )
+    assert pol_stale.is_stale is True
+    assert pol_stale.live_signal_overlay("000660").buy_vetoed is False
+    assert pol_stale.live_signal_overlay("000660").swing_buy_threshold == 0.50
+    assert pol_stale.shadow_signal_overlay("000660").buy_vetoed is False
+
+    # 5) signal_engine.decide End-to-End 검증: live veto 차단, live sizing 감량, shadow shock_veto diff
+    common_kwargs = dict(
+        symbol="000660",
+        current_weight=0.05,
+        target_weight=0.30,
+        band=0.03,
+        tech_signal={"direction": "BUY", "strength": 0.90, "is_uptrend": True},
+        intraday_signal={"direction": "BUY", "strength": 0.90},
+        sentiment_signal={"direction": "BUY", "strength": 0.80},
+        valuation_signal={"direction": "HOLD", "strength": 0.0},
+        flow_signal={"direction": "BUY", "strength": 0.80},
+        price=100_000.0,
+        current_position_qty=5.0,
+        current_position_value=500_000.0,
+        total_equity=10_000_000.0,
+    )
+
+    async def _run_decide():
+        conn = await db.get_connection()
+        try:
+            risk = RiskManager(conn)
+            act_base = await signal_engine.decide(**common_kwargs, risk=risk)
+            act_ev_live = await signal_engine.decide(
+                **common_kwargs,
+                risk=risk,
+                swing_signal_threshold=live_ev.swing_buy_threshold,
+                buy_size_mult=live_ev.buy_size_mult,
+                onboarding_budget_mult=live_ev.onboarding_budget_mult,
+                onboarding_days_override=live_ev.onboarding_days_override(5),
+                war_room_buy_veto=live_ev.buy_vetoed,
+            )
+            act_mix_live = await signal_engine.decide(
+                **common_kwargs,
+                risk=risk,
+                swing_signal_threshold=live_shock.swing_buy_threshold,
+                buy_size_mult=live_shock.buy_size_mult,
+                onboarding_budget_mult=live_shock.onboarding_budget_mult,
+                onboarding_days_override=live_shock.onboarding_days_override(5),
+                war_room_buy_veto=live_shock.buy_vetoed,
+            )
+            act_mix_shadow = await signal_engine.decide(
+                **common_kwargs,
+                risk=risk,
+                swing_signal_threshold=shadow_shock.swing_buy_threshold,
+                buy_size_mult=shadow_shock.buy_size_mult,
+                onboarding_budget_mult=shadow_shock.onboarding_budget_mult,
+                onboarding_days_override=shadow_shock.onboarding_days_override(5),
+                war_room_buy_veto=shadow_shock.buy_vetoed,
+            )
+            return act_base, act_ev_live, act_mix_live, act_mix_shadow
+        finally:
+            await conn.close()
+
+    act_base, act_ev_live, act_mix_live, act_mix_shadow = asyncio.run(_run_decide())
+    assert act_base is not None and act_base.side == "buy"
+    assert act_ev_live is None
+    assert act_mix_live is not None and act_mix_live.side == "buy"
+    assert act_mix_live.qty < act_base.qty
+    assert act_mix_shadow is None
+

@@ -249,6 +249,11 @@ async def _propose_rebalance_inner(
         return {"event_id": event_id, "status": "SKIPPED", "reason": "관찰 중인 종목 없음"}
 
     is_meritz = getattr(settings, "BROKER", "kis").lower() == "meritz"
+    # 해외(Meritz) 전용 심볼 집합이면 국내 AI 리밸런싱 파이프라인으로 진입하지 않는다(통화/벤치마크 혼입 방지).
+    if is_meritz and not any(s.isdigit() for s in symbols):
+        msg = "해외(Meritz) 계좌는 국내 AI 리밸런싱 대신 US Rebalance 파이프라인을 사용해야 합니다."
+        await db.finish_rebalance_event(conn, event_id, status="SKIPPED", error=msg)
+        return {"event_id": event_id, "status": "SKIPPED", "reason": msg}
     total_equity = await _resolve_total_equity(conn, client, is_meritz, positions)
 
     # 벤치마크(KODEX 200) 수익률 시계열은 베타 계산에 쓰이며, 보유종목/후보종목 전체에서
@@ -344,6 +349,19 @@ async def _propose_rebalance_inner(
             logger.exception("후보종목 스크리닝 실패 - 발굴 없이 재비중만 제안")
 
     macro_context = await macro.get_fear_greed_context(conn)
+    reserve_market = "overseas" if is_meritz else "domestic"
+    reserve_plan_row = await db.get_active_cash_reserve_plan(conn, market=reserve_market)
+    max_total_weight_pct = 1.02
+    if reserve_plan_row and total_equity and total_equity > 0:
+        reserved_amt = float(reserve_plan_row.get("target_cash_amount") or 0.0)
+        reserve_ratio = min(1.0, max(0.0, reserved_amt / total_equity))
+        max_total_weight_pct = max(0.0, min(1.02, (1.0 - reserve_ratio) + 0.02))
+        ccy = reserve_plan_row.get("currency") or ("USD" if is_meritz else "KRW")
+        reserve_note = (
+            f"[현금 유보 제약] 출금용 현금 {ccy} {reserved_amt:,.0f} ({reserve_ratio:.1%}) 유보 중 — "
+            f"전체 종목 목표비중 합은 최대 {max(0.0, 1.0 - reserve_ratio):.1%} 이하로 유지하라."
+        )
+        macro_context = f"{reserve_note}\n\n{macro_context}" if macro_context else reserve_note
     if not expose_candidates:
         defense_note = (
             "[트랙: 방어·위험관리 전용(DEFENSE)] 이번 검토는 국면 급변·악재·드리프트 대응 전용이다. "
@@ -569,6 +587,7 @@ async def _propose_rebalance_inner(
         position_returns=position_returns,
         min_hold_days=settings.AI_REBALANCE_MIN_HOLD_DAYS,
         min_hold_loss_bypass_pct=settings.AI_REBALANCE_MIN_HOLD_LOSS_BYPASS_PCT,
+        max_total_weight_pct=max_total_weight_pct,
     )
     # Shadow 모드: 실제로는 차단하지 않고, 모드 2 총량 상한이 켜져 있었다면 차단됐을 제안을 감사 원장에 기록
     if validation.ok and wr_policy.is_shadow and not wr_policy.is_stale and wr_policy.gross_equity_cap < 0.999:
@@ -595,6 +614,7 @@ async def _propose_rebalance_inner(
             position_returns=position_returns,
             min_hold_days=settings.AI_REBALANCE_MIN_HOLD_DAYS,
             min_hold_loss_bypass_pct=settings.AI_REBALANCE_MIN_HOLD_LOSS_BYPASS_PCT,
+            max_total_weight_pct=max_total_weight_pct,
         )
         if not shadow_check.ok:
             await log_war_room_shadow_event(

@@ -252,7 +252,11 @@ with h_col1:
         "context": "모드 2 활성 (AI 리밸런싱·발굴 연동)",
         "guarded": "모드 2+3 전면 활성 (실시간 방어 가드레일 가동)",
     }
-    mode_tag = _mode_labels.get(_mode_raw, _mode_raw)
+    _live_feats = list(getattr(settings, "WAR_ROOM_LIVE_FEATURES", []) or [])
+    if _mode_raw == "shadow" and _live_feats:
+        mode_tag = f"Shadow 검증 모드 + KR 선택 실전 활성 ({', '.join(_live_feats)})"
+    else:
+        mode_tag = _mode_labels.get(_mode_raw, _mode_raw)
     st.title("미래전략실 (Strategic War Room)")
     st.caption(f"지표·데이터 기반 시황 진단 · 선동 필터링 · 거시 국면 예측 참모본부 | 현재 운영: `{mode_tag}`")
 

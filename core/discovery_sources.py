@@ -26,6 +26,7 @@ from core.config import get_effective_domestic_only, settings
 from core.fundamentals.naver_consensus import fetch_consensus
 from core.fundamentals.naver_research import fetch_company_research
 from core.fundamentals.overseas_consensus import fetch_overseas_consensus, fetch_overseas_research
+from core.news.naver_finance import fetch_recent_news
 from core.kis_client import AsyncKISClient
 from core.kis_common import KisApiError
 from core.utils import symbol_mapper

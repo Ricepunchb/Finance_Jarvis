@@ -1,6 +1,5 @@
 # pages/2_인사이트.py
 """인사이트 대시보드 — 국내 계좌는 AI 인사이트(리포트·뉴스·발굴 묶음), 메리츠 해외 계좌는 글로벌 인사이트(유망 종목 발굴·뉴스 서프라이즈)를 제공한다."""
-import importlib
 import streamlit as st
 
 from core.config import settings
@@ -10,8 +9,6 @@ from ui.common import API_BASE, api_get, api_post, cached_get, clear_cache, fmt_
 is_meritz = getattr(settings, "BROKER", "kis").lower() == "meritz"
 
 if is_meritz:
-    import ui.us_market_ui as _us_ui_mod
-    importlib.reload(_us_ui_mod)
     from ui.us_market_ui import (
         inject_us_ui_styles,
         render_us_discovery_section,

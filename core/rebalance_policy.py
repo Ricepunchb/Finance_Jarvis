@@ -119,15 +119,20 @@ def evaluate_trigger_gate(
         if (
             require_open_slot_for_discovery
             and mode in ("pre_market_single", "weekly_pre_market")
-            and capacity is not None
-            and not capacity.can_add_without_eviction
         ):
-            return TriggerGateResult(
-                False,
-                "OPPORTUNITY",
-                f"만석/여유현금 부족(슬롯 {capacity.active_symbol_count}/{capacity.max_symbols}, "
-                f"현금 {capacity.cash_ratio:.1%}) — DISCOVERY 즉시 트리거 보류, 정기 리밸런싱 이관",
-            )
+            if capacity is None:
+                return TriggerGateResult(
+                    False,
+                    "OPPORTUNITY",
+                    "계좌 수용력 조회 불가 — 보수적 폴백으로 DISCOVERY 즉시 트리거 보류",
+                )
+            if not capacity.can_add_without_eviction:
+                return TriggerGateResult(
+                    False,
+                    "OPPORTUNITY",
+                    f"만석/여유현금 부족(슬롯 {capacity.active_symbol_count}/{capacity.max_symbols}, "
+                    f"현금 {capacity.cash_ratio:.1%}) — DISCOVERY 즉시 트리거 보류, 정기 리밸런싱 이관",
+                )
         return TriggerGateResult(True, "OPPORTUNITY", "여유 슬롯·숙성 후보 충족으로 DISCOVERY 허용")
 
     return TriggerGateResult(True, track, f"{normalized_kind or 'UNKNOWN'} 허용")

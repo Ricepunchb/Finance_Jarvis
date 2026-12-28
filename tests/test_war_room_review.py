@@ -112,3 +112,27 @@ def test_snapshot_renders_only_when_fresh(monkeypatch, initialized_account):
     assert "unavailable" in load_review(time.time()+49*3600)
     monkeypatch.setattr(settings, "WAR_ROOM_ENABLED", False)
     assert load_review() == {}
+
+
+def test_selective_live_features_validation_and_isolation(monkeypatch):
+    valid = Settings(WAR_ROOM_LIVE_FEATURES=["event", "sizing"])
+    assert valid.WAR_ROOM_LIVE_FEATURES == ["event", "sizing"]
+    for bad in (["shock_veto"], ["kr_exit"], ["typo"]):
+        with pytest.raises(ValidationError):
+            Settings(WAR_ROOM_LIVE_FEATURES=bad)
+    with pytest.raises(ValidationError):
+        Settings(WAR_ROOM_FEATURE_MODES={"sizing": "live"})
+
+    monkeypatch.setattr(settings, "WAR_ROOM_LIVE_FEATURES", ["event", "sizing"])
+    modes = feature_modes("shadow")
+    assert modes["event"] == "live"
+    assert modes["sizing"] == "live"
+    assert modes["shock_veto"] == "shadow"
+    assert modes["panic_accel"] == "shadow"
+    assert modes["kr_exit"] == "shadow"
+    assert "live" not in feature_modes("shadow", allow_live_overrides=False).values()
+
+    p_review = policy(integration_mode="shadow", review_only=True)
+    assert "live" not in p_review.modes.values()
+    assert not p_review.is_feature_live("event")
+    assert not p_review.is_feature_live("sizing")

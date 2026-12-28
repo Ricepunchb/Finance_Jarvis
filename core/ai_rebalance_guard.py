@@ -85,27 +85,33 @@ def validate_proposal(
     position_returns: Optional[Dict[str, float]] = None,
     min_hold_days: int = 0,
     min_hold_loss_bypass_pct: float = -0.05,
+    max_total_weight_pct: float = 1.02,
 ) -> ValidationResult:
     if not proposed_weights:
         return ValidationResult(False, "제안된 비중이 비어 있음")
 
-    # LLM이 종목 청산/제외 의도로 0.0 대신 0.001(0.1%) 등의 극소 비중을 출력한 경우, 0.0(제외)으로 스냅
-    for s, w in list(proposed_weights.items()):
-        if 0 < w < 0.005:
-            proposed_weights[s] = 0.0
+    # 호출자 dict를 in-place 변경하지 않고 극소 비중(0 < w < 0.005)을 0.0(제외)으로 정규화한다.
+    norm_weights: Dict[str, float] = {
+        s: (0.0 if 0 < w < 0.005 else w) for s, w in proposed_weights.items()
+    }
 
     # 현금 보유(미배분)는 정상 상태다 (예: 라이브 포트폴리오도 3종목 x 15% = 45%만 배분,
     # 나머지 55%는 의도적 현금 — REBALANCE_BAND_PCT/MAX_POSITION_PCT 기반 보수적 운용).
     # 합이 1.0을 넘는 것만 반려한다(그 종목들의 실제 비중 합이 100%를 초과할 수는 없으므로).
-    total = sum(proposed_weights.values())
-    if total > 1.02:
+    total = sum(norm_weights.values())
+    if total > max_total_weight_pct:
+        if max_total_weight_pct < 1.019:
+            return ValidationResult(
+                False,
+                f"현금 유보 제약 초과 (비중 합={total:.1%} > 상한 {max_total_weight_pct:.1%})",
+            )
         return ValidationResult(False, f"비중 합이 1.0을 초과함 (합={total:.3f})")
 
     # [모드 2] 미래전략실 DEFCON 연동 공격형(비방어) 주식 총량 상한 가드레일
     if max_non_defensive_equity_pct is not None and max_non_defensive_equity_pct < 0.999:
         def_set = {s.upper() for s in (defensive_symbols or set())}
         non_def_total = sum(
-            w for s, w in proposed_weights.items()
+            w for s, w in norm_weights.items()
             if w > 0 and s.upper() not in def_set
         )
         # 기존 포트폴리오가 이미 상한을 넘고 있었다면, 최소한 공격형 비중을 더 늘리는 제안만 차단(점진 감축 허용)
@@ -123,7 +129,7 @@ def validate_proposal(
 
     # 비중 0은 "제외(보유하지 않음)"의 정상적인 표현이다 - 종목 수/하한 검사에서는
     # 실제로 보유하려는 종목(비중>0)만 센다.
-    held_weights = {s: w for s, w in proposed_weights.items() if w > 0}
+    held_weights = {s: w for s, w in norm_weights.items() if w > 0}
     active_held_count = sum(1 for w in active_weights.values() if w > 0)
 
     if active_held_count <= max_portfolio_symbols:
@@ -173,24 +179,26 @@ def validate_proposal(
                     f"({target_alloc:,.0f}원, {weight:.1%})을 초과하여 1주 매수 불가",
                 )
 
-    turnover = compute_turnover(active_weights, proposed_weights)
+    turnover = compute_turnover(active_weights, norm_weights)
     if turnover > max_turnover_pct + 1e-9:
         return ValidationResult(False, f"회전율 상한 초과 (turnover={turnover:.1%} > {max_turnover_pct:.1%})")
 
-    # 제외(removes) 대상은 의도적 전량 축소(목표비중 0)이므로 종목당 변화폭 상한을 적용하지
-    # 않는다 - 보유비중이 크던 작던 "뺀다"는 결정 자체는 max_symbols_removed로 별도 제한된다.
-    # (반면 그냥 재조정 중인 보유종목이 갑자기 크게 변하는 것은 여기서 계속 막는다.)
-    remove_set = set(removes)
+    # removes에 명시하지 않고 weights[sym]=0.0(또는 극소 비중 스냅)으로 암묵 제거한 경우도
+    # 반드시 유효 제거 집합에 포함해 max_symbols_removed / min_hold_days 우회를 차단한다.
+    implicit_removes = {
+        s for s, w in active_weights.items() if w > 0 and norm_weights.get(s, 0.0) <= 0.0
+    }
+    remove_set = set(removes) | implicit_removes
     add_set = set(adds)
     add_delta_cap = (
         max(max_weight_delta_pct, max_add_weight_pct)
         if max_add_weight_pct is not None
         else max_weight_delta_pct
     )
-    for symbol in set(active_weights) | set(proposed_weights):
+    for symbol in set(active_weights) | set(norm_weights):
         if symbol in remove_set:
             continue
-        delta = abs(proposed_weights.get(symbol, 0.0) - active_weights.get(symbol, 0.0))
+        delta = abs(norm_weights.get(symbol, 0.0) - active_weights.get(symbol, 0.0))
         allowed_delta = add_delta_cap if symbol in add_set else max_weight_delta_pct
         if delta > allowed_delta + 1e-9:
             return ValidationResult(
@@ -199,15 +207,15 @@ def validate_proposal(
 
     if len(adds) > max_symbols_added:
         return ValidationResult(False, f"신규 편입 종목 수 상한 초과 ({len(adds)} > {max_symbols_added})")
-    if len(removes) > max_symbols_removed:
-        return ValidationResult(False, f"제외 종목 수 상한 초과 ({len(removes)} > {max_symbols_removed})")
+    if len(remove_set) > max_symbols_removed:
+        return ValidationResult(False, f"제외 종목 수 상한 초과 ({len(remove_set)} > {max_symbols_removed})")
 
     # 신규 편입 직후 잦은 번복(flip-flop) 회전 방지: 최소 보유기간 미달 보유 종목은
     # 명백한 펀더멘털 훼손(THESIS_BREAK) 또는 진입 대비 유의미한 손실 확대(RISK + return <= bypass) 외 조기 제외를 차단한다.
     if min_hold_days > 0 and holding_days:
         exit_map = remove_exit_types or {}
         ret_map = position_returns or {}
-        for sym in removes:
+        for sym in sorted(remove_set):
             if held_quantities is not None and held_quantities.get(sym, 0.0) <= 0:
                 continue
             days = holding_days.get(sym)

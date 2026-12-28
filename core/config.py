@@ -61,6 +61,7 @@ class Settings(BaseSettings):
     # --- 메리츠증권 Open API (해외 계좌 전용) ---
     MERITZ_APP_KEY: str = ""
     MERITZ_APP_SECRET: str = ""
+    MERITZ_ACCOUNT_NO: str = ""
     MERITZ_BASE_URL: str = "https://openapi.imeritz.com:9443"
     MERITZ_WS_URL: str = "wss://openapi.imeritz.com:29443/websocket"
     # 메리츠는 모의투자 서버가 없으므로 SHADOW_MODE=True(드라이런)로 시그널/주문 판단만 기록하고 실제 주문 전송을 차단할 수 있다.
@@ -429,6 +430,9 @@ class Settings(BaseSettings):
         "sizing", "panic_accel", "freeze", "shock_veto", "sector_veto",
         "event", "earnings", "kr_exit", "us_exit", "income_parking",
     ], Literal["off", "shadow"]] = {}
+    # 선택적 실전 승격 Allowlist (Shadow 모드 유지 중 검증 완료된 개별 KR 시그널 규칙만 실전 적용).
+    # WAR_ROOM_FEATURE_MODES(Shadow 수집 필터)와 엄격히 분리하여 실전 권한 오남용을 방지한다.
+    WAR_ROOM_LIVE_FEATURES: list[Literal["event", "sizing"]] = []
     WAR_ROOM_MACRO_INTERVAL_SEC: int = 21600       # 6시간 주기 거시·시장 스트레스 갱신
     WAR_ROOM_EVENT_INTERVAL_SEC: int = 3600        # 1시간 주기 글로벌 7대 쇼크·유튜브 스캔
     WAR_ROOM_LLM_MIN_INTERVAL_SEC: int = 43200     # 국면/DEFCON 변동 없을 때 LLM 브리핑 최소 재호출 간격 (12시간)

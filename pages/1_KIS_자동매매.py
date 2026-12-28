@@ -5,6 +5,7 @@
 먼저 `uvicorn api.main:app --port 8800` 로 제어 플레인을 띄운 뒤 이 페이지를 사용한다.
 """
 import ast
+import html
 import json
 import time
 import os
@@ -89,6 +90,9 @@ def api_post(path: str, json_body: dict | None = None, timeout: int | None = Non
             f"{eff_timeout}초 안에 응답이 없습니다 — 서버 쪽에서는 계속 처리 중일 수 있으니 "
             "새로고침으로 실제 상태(engine_running)를 먼저 확인하세요."
         )
+        return None
+    except requests.exceptions.RequestException as e:
+        st.warning(f"API 서버 연결 실패: {e}")
         return None
     if resp.status_code >= 400:
         try:
@@ -266,9 +270,6 @@ with st.sidebar:
 
 # --- 메리츠 해외 자동매매 대시보드 렌더러 ---
 def render_meritz_overseas_dashboard(status: dict, config: dict) -> None:
-    import importlib
-    import ui.us_market_ui as _us_ui_mod
-    importlib.reload(_us_ui_mod)
     from ui.us_market_ui import (
         inject_us_ui_styles,
         render_us_rebalance_section,
@@ -291,13 +292,14 @@ def render_meritz_overseas_dashboard(status: dict, config: dict) -> None:
             api_post("/engine/clear-kill-switch")
             st.rerun()
 
-    tab_overview, tab_rebalance, tab_signals, tab_watchlist, tab_log, tab_settings = st.tabs(
+    tab_overview, tab_rebalance, tab_signals, tab_watchlist, tab_log, tab_cash_reserve, tab_settings = st.tabs(
         [
             "개요",
             "자산배분 · 리밸런싱",
             "30분 시그널 보드",
             "관심종목 관리",
             "매매 · 시그널 로그",
+            "현금 확보",
             "설정 · 리스크 · 알림",
         ]
     )
@@ -412,6 +414,10 @@ def render_meritz_overseas_dashboard(status: dict, config: dict) -> None:
             st.dataframe(pd.DataFrame(rows), width='stretch', hide_index=True)
 
     # 6. 설정 · 리스크 · 알림 탭
+    with tab_cash_reserve:
+        from ui.cash_reserve_tab import render_cash_reserve_tab
+        render_cash_reserve_tab(api_get, api_post, key_prefix="meritz")
+
     with tab_settings:
         st.markdown("#### 메리츠 해외 계좌 실행 파라미터 (읽기 전용)")
         r1, r2, r3 = st.columns(3)
@@ -447,8 +453,8 @@ if status["kill_switch_active"]:
         api_post("/engine/clear-kill-switch")
         st.rerun()
 
-tab_overview, tab_settings, tab_portfolio, tab_ai, tab_log = st.tabs(
-    ["개요", "설정 · 리스크", "포트폴리오 · 비중", "AI 에이전트", "매매 로그"]
+tab_overview, tab_settings, tab_portfolio, tab_ai, tab_log, tab_cash_reserve = st.tabs(
+    ["개요", "설정 · 리스크", "포트폴리오 · 비중", "AI 에이전트", "매매 로그", "현금 확보"]
 )
 
 # =========================================================================
@@ -762,13 +768,16 @@ with tab_ai:
                 )
                 extra = ""
                 if adds:
-                    extra += f"<div class='jarvis-muted'>신규 편입: {', '.join(label(a['symbol']) for a in adds)}</div>"
+                    add_txt = html.escape(", ".join(label(a["symbol"]) for a in adds))
+                    extra += f"<div class='jarvis-muted'>신규 편입: {add_txt}</div>"
                 if removes:
-                    extra += f"<div class='jarvis-muted'>제외: {', '.join(label(r['symbol']) for r in removes)}</div>"
-                rationale = rows[0].get("rationale", "")
+                    rem_txt = html.escape(", ".join(label(r["symbol"]) for r in removes))
+                    extra += f"<div class='jarvis-muted'>제외: {rem_txt}</div>"
+                rationale = html.escape(str(rows[0].get("rationale", "") or ""))
+                proposed_by = html.escape(str(rows[0].get("proposed_by", "") or ""))
                 st.markdown(
                     f'<div class="jarvis-card"><h4>제안 #{event_id if event_id is not None else "-"} '
-                    f'<span class="jarvis-muted">({rows[0]["proposed_by"]})</span></h4>'
+                    f'<span class="jarvis-muted">({proposed_by})</span></h4>'
                     f'{weight_lines}{extra}'
                     f'<div class="jarvis-muted" style="margin-top:6px">{rationale}</div></div>',
                     unsafe_allow_html=True,
@@ -1093,6 +1102,13 @@ with tab_log:
                 except json.JSONDecodeError:
                     ctx = {"raw": target.get("context_json")}
                 st.json(ctx)
+
+# =========================================================================
+# 현금 확보
+# =========================================================================
+with tab_cash_reserve:
+    from ui.cash_reserve_tab import render_cash_reserve_tab
+    render_cash_reserve_tab(api_get, api_post, key_prefix="kr")
 
 if auto_refresh:
     time.sleep(refresh_sec)

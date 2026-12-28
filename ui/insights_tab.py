@@ -1,6 +1,7 @@
 # ui/insights_tab.py
 """💡 AI 인사이트 탭 렌더링 모듈 — 증권사 리포트, 시장 헤드라인, 보유종목 뉴스, 발굴 결과 및 종목 타임라인."""
 from datetime import datetime
+import html
 from typing import Any, Dict, List, Optional
 
 import pandas as pd
@@ -22,12 +23,13 @@ def render_digest_card(digest: Optional[Dict[str, Any]], names: Dict[str, str]) 
         st.info("이 묶음의 AI 종합 다이제스트가 아직 생성되지 않았습니다.")
         return
 
+    headline_esc = html.escape(str(digest.get("headline", "") or ""))
     st.markdown(
         f"""
         <div style="background: rgba(30, 41, 59, 0.5); border: 1px solid rgba(148, 163, 184, 0.2);
                     border-radius: 12px; padding: 18px 22px; margin-bottom: 18px;">
             <div style="font-size: 1.15rem; font-weight: 700; color: #38bdf8; margin-bottom: 8px;">
-                {digest.get('headline', '')}
+                {headline_esc}
             </div>
         </div>
         """,

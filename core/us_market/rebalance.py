@@ -891,6 +891,7 @@ async def analyze_us_portfolio_drift(
         verified = (math.isfinite(broker_equity) and broker_equity > 0 and
                     abs(total_equity_usd - broker_equity) <= .03 * broker_equity)
     blocked = await live_block_reason(conn, "overseas") if not settings.SHADOW_MODE else None
+    us_reserve_plan = await db.get_active_cash_reserve_plan(conn, market="overseas")
     return {
         "managed": managed,
         "strategy_mode": settings.us_strategy_mode,
@@ -912,6 +913,7 @@ async def analyze_us_portfolio_drift(
         "quotes": quotes,
         "target_weight_warning": target_weight_warning,
         "target_weights_sum": round(total_target_w, 4),
+        "cash_reserve_plan": us_reserve_plan,
     }
 
 
@@ -1015,9 +1017,19 @@ def build_us_rebalance_plan(
             warning=target_weight_warning,
         )
 
-    # 매수 예산 계산 = 현재 가용 달러 + 매도 예상 회수 달러
+    # 선언적 현금 확보(Cash Reserve, USD) 잠금 반영 — 출금용 달러는 매수 및 SGOV 파킹에서 제외한다.
+    us_reserve_plan = drift_data.get("cash_reserve_plan")
+    reserved_usd = float(us_reserve_plan.get("target_cash_amount") or 0.0) if us_reserve_plan else 0.0
+    reserve_blocks_buys = bool(
+        us_reserve_plan
+        and us_reserve_plan.get("status") == "ACTIVE"
+        and available_usd < reserved_usd
+    )
+    deployable_usd = 0.0 if reserve_blocks_buys else max(0.0, available_usd - reserved_usd)
+
+    # 매수 예산 계산 = 유보금 차감 후 가용 달러 + 매도 예상 회수 달러
     managed = drift_data.get("managed", False)
-    buy_budget = available_usd if managed else available_usd + total_sell_usd
+    buy_budget = 0.0 if reserve_blocks_buys else (deployable_usd if managed else deployable_usd + total_sell_usd)
 
     # 저비중 종목들에게 결손액(gap) 비율로 매수 예산 배분 (10일 쿨다운 중인 인컴 ETF는 매수 제외)
     from core.us_market.strategy import CASH_PARKING_ETFS
@@ -1079,9 +1091,14 @@ def build_us_rebalance_plan(
                         )
                     )
 
-    # 3-Sleeve 유휴 달러(배당금/부분익절 잔여 현금) SGOV 자동 파킹
-    if not managed and settings.us_allocation_enabled and getattr(settings, "US_PARK_IDLE_CASH_IN_SGOV", True):
-        residual_after_buys = round(available_usd + total_sell_usd - total_buy_usd, 2)
+    # 3-Sleeve 유휴 달러(배당금/부분익절 잔여 현금) SGOV 자동 파킹 (현금 유보금 차감 필수)
+    if (
+        not managed
+        and not reserve_blocks_buys
+        and settings.us_allocation_enabled
+        and getattr(settings, "US_PARK_IDLE_CASH_IN_SGOV", True)
+    ):
+        residual_after_buys = round(deployable_usd + total_sell_usd - total_buy_usd, 2)
         sgov_pos = next((p for p in positions if p.symbol in CASH_PARKING_ETFS and p.current_price > 0), None)
         existing_sgov_item = next(
             (it for it in items if it.symbol in CASH_PARKING_ETFS and it.action == "BUY"),

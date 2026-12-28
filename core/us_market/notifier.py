@@ -442,24 +442,25 @@ async def notify_news_surprise_if_needed(
 
     from core.us_market.surprise import format_news_surprise_telegram_message
 
-    resolved_company_name = resolve_symbol_name(sym_u, explicit_name=company_name)
-    msg = format_news_surprise_telegram_message(
-        symbol=symbol,
-        company_name=resolved_company_name,
-        analysis=analysis,
-        sources=sources or [],
-        cluster_count=cluster_count,
-        published_ts=published_ts,
-    )
+    def _build_and_send() -> Tuple[bool, str]:
+        resolved_company_name = resolve_symbol_name(sym_u, explicit_name=company_name)
+        msg = format_news_surprise_telegram_message(
+            symbol=symbol,
+            company_name=resolved_company_name,
+            analysis=analysis,
+            sources=sources or [],
+            cluster_count=cluster_count,
+            published_ts=published_ts,
+        )
+        # 이모지 배제 및 특수기호 깨짐 방지를 위해 parse_mode="" (Plain Text) 전송
+        return send_telegram_message_with_result(
+            effective_token,
+            effective_chat_id,
+            msg,
+            parse_mode="",
+        )
 
-    # 이모지 배제 및 특수기호 깨짐 방지를 위해 parse_mode="" (Plain Text) 전송
-    ok, desc = await asyncio.to_thread(
-        send_telegram_message_with_result,
-        effective_token,
-        effective_chat_id,
-        msg,
-        parse_mode="",
-    )
+    ok, desc = await asyncio.to_thread(_build_and_send)
     if ok:
         _LAST_NEWS_ALERT_SENT[sym_u] = (topic_key, now)
     return ok, desc
@@ -555,25 +556,27 @@ async def notify_trade_fill(
         logger.debug("텔레그램 미설정으로 체결 알림 생략 (symbol=%s, side=%s)", symbol, side_l)
         return False, "텔레그램 토큰 또는 Chat ID 미설정"
 
-    msg = format_trade_fill_telegram_message(
-        side=side_l,
-        symbol=symbol,
-        qty=qty,
-        price=price,
-        market=market,
-        symbol_name=symbol_name,
-        profile=profile,
-        reason=reason,
-        order_no=order_no,
-        filled_ts=filled_ts,
-    )
-    return await asyncio.to_thread(
-        send_telegram_message_with_result,
-        effective_token,
-        effective_chat_id,
-        msg,
-        parse_mode="",
-    )
+    def _build_and_send() -> Tuple[bool, str]:
+        msg = format_trade_fill_telegram_message(
+            side=side_l,
+            symbol=symbol,
+            qty=qty,
+            price=price,
+            market=market,
+            symbol_name=symbol_name,
+            profile=profile,
+            reason=reason,
+            order_no=order_no,
+            filled_ts=filled_ts,
+        )
+        return send_telegram_message_with_result(
+            effective_token,
+            effective_chat_id,
+            msg,
+            parse_mode="",
+        )
+
+    return await asyncio.to_thread(_build_and_send)
 
 
 def format_rebalance_event_telegram_message(
@@ -654,22 +657,24 @@ async def notify_rebalance_event(
         logger.debug("텔레그램 미설정으로 리밸런싱 알림 생략 (title=%s)", title)
         return False, "텔레그램 토큰 또는 Chat ID 미설정"
 
-    msg = format_rebalance_event_telegram_message(
-        title=title,
-        summary=summary,
-        weights=weights,
-        executed_orders=executed_orders,
-        symbol_names=symbol_names,
-        profile=profile,
-        event_ts=event_ts,
-    )
-    return await asyncio.to_thread(
-        send_telegram_message_with_result,
-        effective_token,
-        effective_chat_id,
-        msg,
-        parse_mode="",
-    )
+    def _build_and_send() -> Tuple[bool, str]:
+        msg = format_rebalance_event_telegram_message(
+            title=title,
+            summary=summary,
+            weights=weights,
+            executed_orders=executed_orders,
+            symbol_names=symbol_names,
+            profile=profile,
+            event_ts=event_ts,
+        )
+        return send_telegram_message_with_result(
+            effective_token,
+            effective_chat_id,
+            msg,
+            parse_mode="",
+        )
+
+    return await asyncio.to_thread(_build_and_send)
 
 
 def format_llm_credit_alert_telegram_message(

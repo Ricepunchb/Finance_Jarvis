@@ -64,19 +64,64 @@ _POLICY_CACHE_TTL_SEC = 300.0
 MODE2 = ("macro_context", "gross_cap", "discovery_tilt", "regime_shift")
 VETO_FEATURES = ("freeze", "shock_veto", "sector_veto", "event", "earnings")
 MODE3 = ("sizing", "panic_accel", *VETO_FEATURES, "kr_exit", "us_exit", "income_parking")
+LIVE_PROMOTABLE_FEATURES = ("event", "sizing")
+_VETO_RULE_TO_FEATURE: Dict[str, str] = {
+    "DEFCON1_FREEZE": "freeze",
+    "VIX_PANIC_FREEZE": "freeze",
+    "SHOCK_VETO": "shock_veto",
+    "BLOCKED_SECTOR_VETO": "sector_veto",
+    "PRE_EVENT_STANDDOWN": "event",
+    "EARNINGS_STANDDOWN": "earnings",
+}
 
 
-def feature_modes(mode: str) -> dict[str, str]:
-    """The shadow filter has no authority to enable trading."""
+def feature_modes(mode: str, *, allow_live_overrides: bool = True) -> dict[str, str]:
+    """Resolve effective feature states; WAR_ROOM_FEATURE_MODES alone cannot enable live trading."""
+    live_overrides = (
+        set(getattr(settings, "WAR_ROOM_LIVE_FEATURES", []) or []) & set(LIVE_PROMOTABLE_FEATURES)
+        if allow_live_overrides
+        else set()
+    )
     modes = {}
     for feature in (*MODE2, *MODE3):
         value = "off"
         if mode == "shadow":
-            value = settings.WAR_ROOM_FEATURE_MODES.get(feature, "shadow")
+            if feature in live_overrides:
+                value = "live"
+            else:
+                value = settings.WAR_ROOM_FEATURE_MODES.get(feature, "shadow")
         elif mode == "guarded" or (mode == "context" and feature in MODE2):
             value = "live"
         modes[feature] = value
     return modes
+
+
+@dataclass(frozen=True)
+class SignalPolicyOverlay:
+    """실시간 시그널 엔진(`signal_engine.decide`)에 전달할 순수 정책 오버레이."""
+
+    swing_buy_threshold: float = 0.50
+    buy_size_mult: float = 1.0
+    onboarding_budget_mult: float = 1.0
+    onboarding_days_mult: float = 1.0
+    buy_vetoed: bool = False
+    veto_rule: str = ""
+    veto_reason: str = ""
+    active_features: Tuple[str, ...] = ()
+
+    def onboarding_days_override(self, base_days: int) -> Optional[int]:
+        if self.onboarding_days_mult == 1.0:
+            return None
+        return max(1, int(round(base_days * self.onboarding_days_mult)))
+
+    def same_decision_params(self, other: "SignalPolicyOverlay") -> bool:
+        return (
+            self.swing_buy_threshold == other.swing_buy_threshold
+            and self.buy_size_mult == other.buy_size_mult
+            and self.onboarding_budget_mult == other.onboarding_budget_mult
+            and self.onboarding_days_mult == other.onboarding_days_mult
+            and self.buy_vetoed == other.buy_vetoed
+        )
 
 
 @dataclass
@@ -180,6 +225,93 @@ class WarRoomTradingPolicy:
             return True, "EARNINGS_STANDDOWN", f"{sym} 분기 실적 발표 직전 — 결과 확인 후 진입 대기"
 
         return False, "", ""
+
+    def is_feature_live(self, feature: str) -> bool:
+        return (not self.is_stale) and (self.modes.get(feature) == "live")
+
+    def _sizing_feature_key(self) -> Optional[str]:
+        if self.swing_buy_threshold < 0.50 or self.onboarding_budget_mult > 1.0:
+            return "panic_accel"
+        if (
+            self.swing_buy_threshold > 0.50
+            or self.buy_size_mult < 1.0
+            or self.onboarding_budget_mult < 1.0
+            or self.onboarding_days_mult > 1.0
+        ):
+            return "sizing"
+        return None
+
+    def _build_signal_overlay(
+        self,
+        symbol: str,
+        symbol_name: str = "",
+        *,
+        allowed_states: Tuple[str, ...],
+        is_defensive: bool = False,
+        is_accumulation: bool = False,
+    ) -> SignalPolicyOverlay:
+        if self.is_stale:
+            return SignalPolicyOverlay()
+        veto_feats = tuple(f for f in VETO_FEATURES if self.modes.get(f) in allowed_states)
+        if veto_feats:
+            vetoed, veto_rule, veto_reason = self.is_symbol_buy_vetoed(
+                symbol,
+                symbol_name,
+                is_defensive=is_defensive,
+                is_accumulation=is_accumulation,
+                features=veto_feats,
+            )
+        else:
+            vetoed, veto_rule, veto_reason = False, "", ""
+        sizing_key = self._sizing_feature_key()
+        apply_sizing = bool(sizing_key and self.modes.get(sizing_key) in allowed_states)
+        active: List[str] = []
+        if vetoed:
+            active.append(_VETO_RULE_TO_FEATURE.get(veto_rule, veto_rule))
+        if apply_sizing and sizing_key:
+            active.append(sizing_key)
+        return SignalPolicyOverlay(
+            swing_buy_threshold=self.swing_buy_threshold if apply_sizing else 0.50,
+            buy_size_mult=self.buy_size_mult if apply_sizing else 1.0,
+            onboarding_budget_mult=self.onboarding_budget_mult if apply_sizing else 1.0,
+            onboarding_days_mult=self.onboarding_days_mult if apply_sizing else 1.0,
+            buy_vetoed=vetoed,
+            veto_rule=veto_rule,
+            veto_reason=veto_reason,
+            active_features=tuple(active),
+        )
+
+    def live_signal_overlay(
+        self,
+        symbol: str,
+        symbol_name: str = "",
+        *,
+        is_defensive: bool = False,
+        is_accumulation: bool = False,
+    ) -> SignalPolicyOverlay:
+        return self._build_signal_overlay(
+            symbol,
+            symbol_name,
+            allowed_states=("live",),
+            is_defensive=is_defensive,
+            is_accumulation=is_accumulation,
+        )
+
+    def shadow_signal_overlay(
+        self,
+        symbol: str,
+        symbol_name: str = "",
+        *,
+        is_defensive: bool = False,
+        is_accumulation: bool = False,
+    ) -> SignalPolicyOverlay:
+        return self._build_signal_overlay(
+            symbol,
+            symbol_name,
+            allowed_states=("live", "shadow"),
+            is_defensive=is_defensive,
+            is_accumulation=is_accumulation,
+        )
 
 
 def _safe_float(val: Any, default: Optional[float] = None) -> Optional[float]:
@@ -288,7 +420,7 @@ def compute_war_room_policy(
 
     policy = WarRoomTradingPolicy(
         integration_mode=mode,
-        modes=feature_modes(mode),
+        modes=feature_modes(mode, allow_live_overrides=not review_only),
         is_active_mode2=mode in ("context", "guarded"),
         is_active_mode3=(mode == "guarded"),
         is_shadow=(mode == "shadow"),

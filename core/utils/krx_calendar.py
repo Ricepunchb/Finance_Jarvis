@@ -82,6 +82,39 @@ def last_krx_trading_day(d: Optional[date] = None) -> date:
     return cur
 
 
+def add_krx_trading_days(start: date, offset: int) -> date:
+    """기준일 `start`로부터 KRX 거래일 기준 `offset`일 이동한 날짜를 반환한다.
+    offset=0이면 거래일일 때 그대로, 휴장일이면 직후 거래일을 반환한다."""
+    cur = start
+    if offset == 0:
+        while not is_krx_trading_day(cur):
+            cur += timedelta(days=1)
+        return cur
+    step = 1 if offset > 0 else -1
+    remaining = abs(int(offset))
+    while remaining > 0:
+        cur += timedelta(days=step)
+        if is_krx_trading_day(cur):
+            remaining -= 1
+    return cur
+
+
+def count_krx_trading_days(start: date, end: date) -> int:
+    """`start` 이후 `end`까지 남은 KRX 거래일 수를 반환한다.
+    end == start면 0, end < start(기한 초과)면 -1을 반환한다."""
+    if end == start:
+        return 0
+    if end < start:
+        return -1
+    count = 0
+    cur = start + timedelta(days=1)
+    while cur <= end:
+        if is_krx_trading_day(cur):
+            count += 1
+        cur += timedelta(days=1)
+    return count
+
+
 def is_krx_market_open_now(dt: Optional[datetime] = None) -> bool:
     """현재 시각(KST)이 KRX 정규장 개장 중(09:00 ~ 15:30, 공휴일 제외)인지 확인."""
     if dt is None:

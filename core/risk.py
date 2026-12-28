@@ -154,7 +154,8 @@ class RiskManager:
             "FROM priced_fills f JOIN sell_context s USING(intent_id) JOIN order_intents o USING(intent_id) "
             "WHERE f.filled_at>=? AND s.basis>0 "
             "AND COALESCE(o.kis_order_no,'') NOT GLOB 'SIM_*' "
-            "AND COALESCE(o.kis_order_no,'') NOT GLOB 'SHADOW_*'", (midnight,),
+            "AND COALESCE(o.kis_order_no,'') NOT GLOB 'SHADOW_*' "
+            "AND COALESCE(o.reason,'') NOT IN ('cash_reserve_liquidation', 'cash_reserve_urgent')", (midnight,),
         )
         accum = float((await cur.fetchone())[0])
         manual = await self.conn.execute_fetchall(

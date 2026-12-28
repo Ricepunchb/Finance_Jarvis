@@ -20,7 +20,7 @@ from zoneinfo import ZoneInfo
 import aiosqlite
 
 from core import (
-    db, execution, exit_guard, flow_signals, indicators, intraday, kis_domestic, kr_sell_shadow, market_regime,
+    cash_reserve, db, execution, exit_guard, flow_signals, indicators, intraday, kis_domestic, kr_sell_shadow, market_regime,
     market_stream, meritz_overseas, meta_labeling, order_manager, portfolio_risk, profit_protection, proxy_mapping, reconciliation, signal_engine,
 )
 from core.config import get_effective_domestic_only, get_effective_proxy_trading, settings
@@ -35,7 +35,8 @@ from core.meritz_websocket import MeritzWebSocketClient
 from core.news import sentiment as news_sentiment
 from core.risk import RiskManager
 from core.us_market import allocation
-from core.utils.krx_calendar import is_krx_market_open_now
+from core.utils.krx_calendar import count_krx_trading_days, is_krx_market_open_now
+from core.utils.us_calendar import count_us_trading_days
 from core.utils.tick_size import adjust_to_tick_size, is_krx_etf
 from core.websocket_client import KISWebSocketClient
 
@@ -132,6 +133,12 @@ class TradingEngine:
         self._cycle_domestic_dfs: dict = {}
         self._cycle_cov_est: Optional[portfolio_risk.CovarianceEstimate] = None
         self._cycle_held_weights: dict = {}
+        self._cycle_reserve_plan: Optional[cash_reserve.CashReservePlan] = None
+        self._cycle_reserve_budget: Optional[cash_reserve.ReserveBudget] = None
+        self._cycle_free_buy_cash: Optional[float] = None
+        self._cycle_reserve_candidates: list = []
+        self._bg_tasks: set[asyncio.Task] = set()
+        self._last_ws_persist_ts: float = 0.0
 
     @property
     def is_running(self) -> bool:
@@ -208,6 +215,12 @@ class TradingEngine:
             await self._loop_task
         if self.ws_client is not None:
             await self.ws_client.stop()
+        if self._bg_tasks:
+            pending_tasks = list(self._bg_tasks)
+            for t in pending_tasks:
+                t.cancel()
+            await asyncio.gather(*pending_tasks, return_exceptions=True)
+            self._bg_tasks.clear()
 
         conn = self.conn if self.conn is not None else await db.get_connection()
         try:
@@ -241,7 +254,19 @@ class TradingEngine:
             await self.stop()
 
     async def _on_any_ws_message(self) -> None:
-        if self.risk is not None:
+        if self.risk is None:
+            return
+        now = time.monotonic()
+        if (now - self._last_ws_persist_ts) < 10.0:
+            return
+        self._last_ws_persist_ts = now
+        if self._cycle_lock.locked():
+            conn = await db.get_connection()
+            try:
+                await RiskManager(conn).mark_ws_message_received()
+            finally:
+                await conn.close()
+        else:
             await self.risk.mark_ws_message_received()
 
     async def _on_ws_tick(self, row: dict) -> None:
@@ -260,7 +285,9 @@ class TradingEngine:
         side = "buy" if ccld == "1" else ("sell" if ccld == "5" else None)
         event = self._stream_aggregator.on_tick(symbol, price, volume, cttr=cttr, side=side)
         if event is not None:
-            asyncio.create_task(self._handle_stream_event(event))
+            task = asyncio.create_task(self._handle_stream_event(event))
+            self._bg_tasks.add(task)
+            task.add_done_callback(self._bg_tasks.discard)
 
     async def _on_ws_program(self, row: dict) -> None:
         """KIS 실시간 프로그램매매(H0UPPGM0) 수신 -> 1분 롤링 델타 반영."""
@@ -290,6 +317,8 @@ class TradingEngine:
             return
 
         async with self._cycle_lock:
+            if self.conn is None or self.risk is None or self._stop_event.is_set():
+                return
             try:
                 balance = await kis_domestic.get_balance(self.client, strict=True)
                 holdings_by_symbol = {h["pdno"]: h for h in balance["holdings"] if h.get("pdno")}
@@ -388,102 +417,107 @@ class TradingEngine:
             cntg_yn, rfus_yn, row.get("CNTG_QTY"), row.get("CNTG_UNPR"),
         )
 
-        cur = await self.conn.execute(
-            "SELECT * FROM order_intents WHERE ltrim(kis_order_no,'0')=? AND market=? "
-            "AND status IN ('PENDING','SUBMITTED','PARTIALLY_FILLED','UNKNOWN')",
-            (odno_key, "overseas" if self.is_meritz else "domestic"),
-        )
-        matches = await cur.fetchall()
-        if len(matches) != 1:
-            return
-        intent = matches[0]
-        tz = ZoneInfo("America/New_York") if self.is_meritz else KST
-        if datetime.fromtimestamp(intent["created_at"], tz).date() != datetime.now(tz).date():
-            return  # 전일 통보는 거래일이 포함된 REST 내역으로 확정
-        symbol = str(row.get("STCK_SHRN_ISCD") or "").strip()
-        if symbol and symbol != intent["symbol"]:
-            return
-        side = str(row.get("SELN_BYOV_CLS") or "").strip()
-        if side and side.lstrip("0") != ("1" if intent["side"] == "sell" else "2"):
-            return
-
-        if rfus_yn == "Y":
-            if settings.ORDER_LEDGER_ENABLED:
-                if self.client is not None:
-                    await reconciliation.reconcile_unresolved_intents(self.client, self.conn)
-            elif intent["status"] != "PARTIALLY_FILLED":
-                await db.update_order_intent(self.conn, intent["intent_id"], status="REJECTED")
-            return
-
-        if cntg_yn == "2":  # 실제 체결
-            try:
-                cntg_qty = float(row.get("CNTG_QTY") or 0)
-                cntg_price = float(row.get("CNTG_UNPR") or 0)
-            except ValueError:
-                cntg_qty, cntg_price = 0.0, 0.0
-            fill_ts = time.time()
-            if not (0 < cntg_qty <= intent["qty"] and 0 < cntg_price < float("inf")):
+        use_dedicated_conn = self._cycle_lock.locked()
+        fill_conn = await db.get_connection() if use_dedicated_conn else self.conn
+        try:
+            cur = await fill_conn.execute(
+                "SELECT * FROM order_intents WHERE ltrim(kis_order_no,'0')=? AND market=? "
+                "AND status IN ('PENDING','SUBMITTED','PARTIALLY_FILLED','UNKNOWN')",
+                (odno_key, "overseas" if self.is_meritz else "domestic"),
+            )
+            matches = await cur.fetchall()
+            if len(matches) != 1:
                 return
-            if settings.ORDER_LEDGER_ENABLED:
-                from core.ledger.store import ws_fill
-                inserted = await ws_fill(self.conn, intent, cntg_qty, cntg_price, fill_ts)
-                if not inserted:
-                    if self.client is not None and intent["status"] == "PARTIALLY_FILLED":
-                        await reconciliation.reconcile_unresolved_intents(self.client, self.conn)
-                    return
-            else:
-                # 두 번째 통보부터는 지연·재전송과 별도 체결을 구별할 ID가 없다.
-                # 첫 통보만 즉시 반영하고 나머지는 브로커 누적량으로 확정한다.
-                inserted = await self.conn.execute(
-                    "INSERT INTO fills(intent_id, qty, price, filled_at, source) "
-                    "SELECT ?, ?, ?, ?, 'WS' WHERE ?<=? AND NOT EXISTS "
-                    "(SELECT 1 FROM fills WHERE intent_id=?)",
-                    (intent["intent_id"], cntg_qty, cntg_price, fill_ts, cntg_qty,
-                     intent["qty"], intent["intent_id"]),
-                )
-                await self.conn.commit()
-                if not inserted.rowcount:
-                    if self.client is not None and intent["status"] == "PARTIALLY_FILLED":
-                        await reconciliation.reconcile_unresolved_intents(self.client, self.conn)
-                    return
-                total = await self.conn.execute(
-                    "SELECT SUM(qty) AS filled FROM fills WHERE intent_id=?", (intent["intent_id"],)
-                )
-                status = "FILLED" if (await total.fetchone())["filled"] >= float(intent["qty"]) else "PARTIALLY_FILLED"
-                await self.conn.execute(
-                    "UPDATE order_intents SET status=?, updated_at=? WHERE intent_id=? "
-                    "AND status IN ('PENDING','SUBMITTED','UNKNOWN','PARTIALLY_FILLED')",
-                    (status, fill_ts, intent["intent_id"]),
-                )
-                await self.conn.commit()
+            intent = matches[0]
+            tz = ZoneInfo("America/New_York") if self.is_meritz else KST
+            if datetime.fromtimestamp(intent["created_at"], tz).date() != datetime.now(tz).date():
+                return  # 전일 통보는 거래일이 포함된 REST 내역으로 확정
+            symbol = str(row.get("STCK_SHRN_ISCD") or "").strip()
+            if symbol and symbol != intent["symbol"]:
+                return
+            side = str(row.get("SELN_BYOV_CLS") or "").strip()
+            if side and side.lstrip("0") != ("1" if intent["side"] == "sell" else "2"):
+                return
 
-            # 실제 매수/매도 체결 텔레그램 알림 발송
-            if cntg_qty > 0:
-                try:
-                    from core.us_market.notifier import notify_trade_fill
-                    await notify_trade_fill(
-                        side=str(intent["side"] or ""),
-                        symbol=str(intent["symbol"] or row.get("STCK_SHRN_ISCD") or ""),
-                        qty=cntg_qty,
-                        price=cntg_price,
-                        market=str(intent["market"] or "domestic"),
-                        reason=str(intent["reason"] or ""),
-                        order_no=str(kis_order_no or ""),
-                        filled_ts=fill_ts,
-                    )
-                except Exception:
-                    logger.exception("체결통보 텔레그램 알림 발송 중 예외")
+            if rfus_yn == "Y":
+                if settings.ORDER_LEDGER_ENABLED:
+                    if self.client is not None:
+                        await reconciliation.reconcile_unresolved_intents(self.client, fill_conn)
+                elif intent["status"] != "PARTIALLY_FILLED":
+                    await db.update_order_intent(fill_conn, intent["intent_id"], status="REJECTED")
+                return
 
-            # [체결 후 실잔고 재조회 및 더블 체크]
-            # 주문이 실제로 체결되었으므로 한투 API를 호출해 실제 잔고를 즉시 더블 체크하고 positions를 확정 갱신한다.
-            if self.client is not None:
+            if cntg_yn == "2":  # 실제 체결
                 try:
-                    await reconciliation.reconcile_positions(self.client, self.conn)
-                    logger.info(
-                        f"체결통보 수신 후 KIS 실잔고 재조회(더블 체크) 완료 (intent={intent['intent_id']}, cntg_qty={cntg_qty})"
+                    cntg_qty = float(row.get("CNTG_QTY") or 0)
+                    cntg_price = float(row.get("CNTG_UNPR") or 0)
+                except ValueError:
+                    cntg_qty, cntg_price = 0.0, 0.0
+                fill_ts = time.time()
+                if not (0 < cntg_qty <= intent["qty"] and 0 < cntg_price < float("inf")):
+                    return
+                if settings.ORDER_LEDGER_ENABLED:
+                    from core.ledger.store import ws_fill
+                    inserted = await ws_fill(fill_conn, intent, cntg_qty, cntg_price, fill_ts)
+                    if not inserted:
+                        if self.client is not None and intent["status"] == "PARTIALLY_FILLED":
+                            await reconciliation.reconcile_unresolved_intents(self.client, fill_conn)
+                        return
+                else:
+                    # 두 번째 통보부터는 지연·재전송과 별도 체결을 구별할 ID가 없다.
+                    # 첫 통보만 즉시 반영하고 나머지는 브로커 누적량으로 확정한다.
+                    inserted = await fill_conn.execute(
+                        "INSERT INTO fills(intent_id, qty, price, filled_at, source) "
+                        "SELECT ?, ?, ?, ?, 'WS' WHERE ?<=? AND NOT EXISTS "
+                        "(SELECT 1 FROM fills WHERE intent_id=?)",
+                        (intent["intent_id"], cntg_qty, cntg_price, fill_ts, cntg_qty,
+                         intent["qty"], intent["intent_id"]),
                     )
-                except Exception:
-                    logger.exception("체결통보 후 KIS 실잔고 재조회(더블 체크) 실패")
+                    await fill_conn.commit()
+                    if not inserted.rowcount:
+                        if self.client is not None and intent["status"] == "PARTIALLY_FILLED":
+                            await reconciliation.reconcile_unresolved_intents(self.client, fill_conn)
+                        return
+                    total = await fill_conn.execute(
+                        "SELECT SUM(qty) AS filled FROM fills WHERE intent_id=?", (intent["intent_id"],)
+                    )
+                    status = "FILLED" if (await total.fetchone())["filled"] >= float(intent["qty"]) else "PARTIALLY_FILLED"
+                    await fill_conn.execute(
+                        "UPDATE order_intents SET status=?, updated_at=? WHERE intent_id=? "
+                        "AND status IN ('PENDING','SUBMITTED','UNKNOWN','PARTIALLY_FILLED')",
+                        (status, fill_ts, intent["intent_id"]),
+                    )
+                    await fill_conn.commit()
+
+                # 실제 매수/매도 체결 텔레그램 알림 발송
+                if cntg_qty > 0:
+                    try:
+                        from core.us_market.notifier import notify_trade_fill
+                        await notify_trade_fill(
+                            side=str(intent["side"] or ""),
+                            symbol=str(intent["symbol"] or row.get("STCK_SHRN_ISCD") or ""),
+                            qty=cntg_qty,
+                            price=cntg_price,
+                            market=str(intent["market"] or "domestic"),
+                            reason=str(intent["reason"] or ""),
+                            order_no=str(kis_order_no or ""),
+                            filled_ts=fill_ts,
+                        )
+                    except Exception:
+                        logger.exception("체결통보 텔레그램 알림 발송 중 예외")
+
+                # [체결 후 실잔고 재조회 및 더블 체크]
+                if self.client is not None:
+                    try:
+                        await reconciliation.reconcile_positions(self.client, fill_conn)
+                        logger.info(
+                            f"체결통보 수신 후 KIS 실잔고 재조회(더블 체크) 완료 (intent={intent['intent_id']}, cntg_qty={cntg_qty})"
+                        )
+                    except Exception:
+                        logger.exception("체결통보 후 KIS 실잔고 재조회(더블 체크) 실패")
+        finally:
+            if use_dedicated_conn and fill_conn is not None:
+                await fill_conn.close()
 
     async def _run_loop(self) -> None:
         # A restart between regular cycles must not run an extra round of buys.
@@ -501,7 +535,9 @@ class TradingEngine:
                 except Exception:
                     logger.exception("사이클 실행 중 처리되지 않은 예외 — 다음 사이클로 계속")
                 if self.conn is not None:
-                    await db.set_state(self.conn, "heartbeat_at", str(time.time()))
+                    async with self._cycle_lock:
+                        if self.conn is not None:
+                            await db.set_state(self.conn, "heartbeat_at", str(time.time()))
                 regular = (now if settings.PROFIT_FAST_SCAN else time.monotonic()) + CYCLE_INTERVAL_SEC
                 scan = now + PROFIT_SCAN_INTERVAL_SEC
             elif settings.PROFIT_FAST_SCAN and now >= scan:
@@ -580,11 +616,21 @@ class TradingEngine:
     async def _run_one_cycle_locked(self) -> None:
         assert self.conn is not None and self.risk is not None
         krx_open = (not self.is_meritz) and _is_krx_open_now()
-        us_open = (not settings.DOMESTIC_ONLY) and _is_us_market_open_now()
+        us_open = self.is_meritz and (not settings.DOMESTIC_ONLY) and _is_us_market_open_now()
         if not (krx_open or us_open):
             return  # 거래 대상 시장이 모두 닫혀있으면 이번 사이클은 아예 건너뛴다 (불필요한 API 호출 방지)
         if await self.risk.is_kill_switch_active():
             return
+        # 하루 1회 과거 캐시/시계열 테이블 TTL 정리 (실거래 DB 락 최소화, VACUUM 제외)
+        today_kst = datetime.now(tz=KST).strftime("%Y-%m-%d")
+        if await db.get_state(self.conn, "last_db_pruned_day") != today_kst:
+            try:
+                pruned = await db.prune_historical_tables(self.conn)
+                await db.set_state(self.conn, "last_db_pruned_day", today_kst)
+                if sum(pruned.values()) > 0:
+                    logger.info("[DB Retention] 일일 TTL 정리 완료: %s", pruned)
+            except Exception:
+                logger.warning("[DB Retention] 일일 TTL 정리 실패 — 다음 사이클 재시도", exc_info=True)
         await db.mark_active_rebalance_executable(self.conn)
 
         active_weights = await db.get_active_target_weights(self.conn)
@@ -613,6 +659,8 @@ class TradingEngine:
         self._orders_submitted_in_cycle = 0
 
         balance_started_at = time.time()
+        reserve_d0_cash = 0.0
+        reserve_settled_cash = 0.0
         if self.is_meritz:
             balance = {"holdings": [], "summary": {}}
             holdings_by_symbol = {}
@@ -622,7 +670,10 @@ class TradingEngine:
             try:
                 present = await meritz_overseas.get_present_balance_krw(self.client)
                 overseas_holdings_by_symbol = {h["pdno"]: h for h in present["holdings"] if h.get("pdno")}
-                total_equity = float((present["totals"] or {}).get("tot_asst_amt") or 0)
+                totals = present["totals"] or {}
+                total_equity = float(totals.get("tot_asst_amt") or 0)
+                reserve_settled_cash = float(totals.get("cash_usd") or totals.get("available_usd") or 0)
+                reserve_d0_cash = reserve_settled_cash
                 await db.sync_positions_from_balance(
                     self.conn,
                     {s: (float(h.get("cblc_qty13") or 0), float(h.get("avg_unpr3") or 0), h.get("crcy_cd") or "USD")
@@ -635,7 +686,11 @@ class TradingEngine:
         else:
             balance = await kis_domestic.get_balance(self.client, strict=True)
             holdings_by_symbol = {h["pdno"]: h for h in balance["holdings"] if h.get("pdno")}
-            total_equity = float(balance["summary"].get("nass_amt") or 0)
+            summary = balance["summary"] or {}
+            total_equity = float(summary.get("nass_amt") or 0)
+            reserve_d0_cash = float(summary.get("dnca_tot_amt") or 0)
+            raw_d2 = summary.get("prvs_rcdl_excc_amt")
+            reserve_settled_cash = float(raw_d2) if raw_d2 not in (None, "") else reserve_d0_cash
             # 잔고에서 사라진(전량 청산) 종목도 qty=0으로 내려야 진입가/고점이 초기화된다.
             await db.sync_positions_from_balance(
                 self.conn,
@@ -645,6 +700,54 @@ class TradingEngine:
             )
             overseas_holdings_by_symbol = {}
             overseas_balance_ok = False
+
+        # MTM 일일 순자산 손실 및 고점 대비 낙폭(MDD) 실시간 감시 (한도 0.0이면 관찰·기록만 수행)
+        if total_equity > 0:
+            try:
+                mtm_res = await self.risk.evaluate_mtm_and_drawdown(total_equity)
+                if mtm_res.get("daily_mtm_breached"):
+                    reason = f"MTM 일일 손실 한도 초과 ({float(mtm_res['daily_mtm_return'] or 0.0):.2%})"
+                    logger.critical("[Risk] %s — 긴급정지 트립", reason)
+                    await self.risk.trip_kill_switch(reason)
+                    return
+                if mtm_res.get("drawdown_breached"):
+                    reason = f"고점 대비 낙폭(MDD) 한도 초과 ({float(mtm_res['drawdown'] or 0.0):.2%})"
+                    logger.critical("[Risk] %s — 긴급정지 트립", reason)
+                    await self.risk.trip_kill_switch(reason)
+                    return
+            except Exception:
+                logger.exception("MTM/MDD 리스크 감시 중 예외 — 기존 사이클 계속")
+
+        # 선언적 현금 확보(Cash Reserve) 사이클 컨텍스트 초기화
+        active_market = "overseas" if self.is_meritz else "domestic"
+        self._cycle_reserve_plan = None
+        self._cycle_reserve_budget = None
+        self._cycle_free_buy_cash = None
+        self._cycle_reserve_candidates = []
+        try:
+            plan_row = await db.get_active_cash_reserve_plan(self.conn, market=active_market)
+            if plan_row is not None:
+                plan = cash_reserve.CashReservePlan.from_row(plan_row)
+                pending_sell = await db.get_pending_sell_notional(self.conn, market=active_market)
+                budget = cash_reserve.compute_reserve_budget(
+                    total_equity=total_equity,
+                    settled_cash=reserve_settled_cash,
+                    d0_cash=reserve_d0_cash,
+                    pending_sell_notional=pending_sell,
+                    plan=plan,
+                )
+                if plan.status == "ACTIVE" and budget.is_fulfilled:
+                    await db.mark_cash_reserve_fulfilled(self.conn, plan.id)
+                    plan = cash_reserve.CashReservePlan.from_row({**plan_row, "status": "FULFILLED", "fulfilled_at": time.time()})
+                    logger.info(
+                        "[CashReserve] #%s 목표 현금 확보 완료 (%s %s) — 재매수 잠금 유지",
+                        plan.id, plan.currency, f"{plan.target_cash_amount:,.2f}",
+                    )
+                self._cycle_reserve_plan = plan
+                self._cycle_reserve_budget = budget
+                self._cycle_free_buy_cash = budget.free_buy_cash
+        except Exception:
+            logger.exception("현금 확보(CashReserve) 상태 로드 실패 - 이번 사이클은 유보 계산 생략")
 
         domestic_only = await get_effective_domestic_only(self.conn)
 
@@ -803,6 +906,27 @@ class TradingEngine:
         if domestic_symbol_count > 0:
             # 해외 종목은 VI 개념이 없어 halted 판정에 안 들어가므로, 분모를 국내 종목 수로만 잡는다.
             await self.risk.check_market_wide_halt_breadth(halted_count, domestic_symbol_count)
+
+        # 선언적 현금 확보(Cash Reserve) 전용 매도 패스:
+        # 정상 시그널·손절·익절 순회 이후에도 부족액이 남아 있으면 우선순위대로 분할 매도한다.
+        if (
+            self._cycle_reserve_plan is not None
+            and self._cycle_reserve_plan.status == "ACTIVE"
+            and self._cycle_reserve_budget is not None
+            and self._cycle_reserve_budget.shortfall > 0
+            and ws_ok
+            and not self._stop_event.is_set()
+            and not await self.risk.is_kill_switch_active()
+        ):
+            try:
+                await self._run_cash_reserve_pass(
+                    cycle_id=cycle_id,
+                    total_equity=total_equity,
+                    holdings_by_symbol=overseas_holdings_by_symbol if self.is_meritz else holdings_by_symbol,
+                    active_weights=active_weights,
+                )
+            except Exception:
+                logger.exception("[CashReserve] 전용 매도 패스 실패 - 다음 사이클에 재시도")
 
         if self._orders_submitted_in_cycle > 0:
             logger.info(
@@ -1023,7 +1147,7 @@ class TradingEngine:
         side: str,
         reason: str,
         arrival_price: float,
-        atr_pct: Optional[float],
+        atr_pct: Optional[float] = None,
         context: dict,
         is_exit_order: bool = False,
     ) -> Optional[execution.ExecutionPlan]:
@@ -1066,11 +1190,11 @@ class TradingEngine:
     ) -> bool:
         """국내 청산. 익절은 비용을 보전할 수 있는 호가에서만 실행한다."""
         qty = float(int(qty))
+        policy = await db.get_symbol_override_policy(self.conn, symbol)
+        if policy and policy.get("disposal_owner") == "MANUAL":
+            logger.info("%s 수동 처분 지정으로 자동 청산(%s) 보류", symbol, exit_reason)
+            return False
         if settings.PROFIT_FAST_SCAN and exit_reason == profit_protection.TP:
-            policy = await db.get_symbol_override_policy(self.conn, symbol)
-            if policy and policy.get("disposal_owner") == "MANUAL":
-                logger.info("%s 수동 처분 지정으로 자동 익절 보류", symbol)
-                return False
             book = await kis_domestic.get_asking_price(self.client, symbol)
             bid = float(book.get("bidp1") or 0)
             fee = settings.BACKTEST_DEFAULT_FEE_PCT
@@ -1101,6 +1225,10 @@ class TradingEngine:
             )
             kis_order_no = result.get("ODNO") or result.get("odno")
             await db.update_order_intent(self.conn, intent_id, status="SUBMITTED", kis_order_no=kis_order_no)
+            if self.conn is not None:
+                await db.record_execution_telemetry(
+                    self.conn, intent_id, ack_price=float(price), ack_ts=time.time(), exchange_code="KRX"
+                )
             self._orders_submitted_in_cycle += 1
         except KisApiError as e:
             await db.update_order_intent(self.conn, intent_id, status="REJECTED")
@@ -1330,13 +1458,11 @@ class TradingEngine:
 
         prof_type = "isa_accumulation" if is_accumulation else "kr_swing"
         wr_policy = await load_active_war_room_policy(profile_type=prof_type)
-        wr_vetoed, wr_veto_rule, wr_veto_reason = wr_policy.is_symbol_buy_vetoed(
+        live_overlay = wr_policy.live_signal_overlay(
             symbol, sym_name, is_defensive=is_defensive, is_accumulation=is_accumulation
         )
-        wr_days_override = (
-            max(1, int(round(settings.ONBOARDING_DAYS * wr_policy.onboarding_days_mult)))
-            if (not wr_policy.is_stale and wr_policy.onboarding_days_mult != 1.0)
-            else None
+        shadow_overlay = wr_policy.shadow_signal_overlay(
+            symbol, sym_name, is_defensive=is_defensive, is_accumulation=is_accumulation
         )
         context["war_room_policy"] = {
             "mode": wr_policy.integration_mode,
@@ -1344,8 +1470,14 @@ class TradingEngine:
             "defcon": wr_policy.defcon_level,
             "regime": wr_policy.current_regime,
             "hype_div": wr_policy.hype_divergence_label,
-            "buy_veto": wr_vetoed,
-            "veto_rule": wr_veto_rule,
+            "buy_veto": shadow_overlay.buy_vetoed,
+            "veto_rule": shadow_overlay.veto_rule,
+            "live_enabled_features": [k for k, v in wr_policy.modes.items() if v == "live"],
+            "live_active_features": list(live_overlay.active_features),
+            "live_buy_veto": live_overlay.buy_vetoed,
+            "live_veto_rule": live_overlay.veto_rule,
+            "live_swing_threshold": live_overlay.swing_buy_threshold,
+            "live_buy_size_mult": live_overlay.buy_size_mult,
         }
 
         exclusion_reason = "candidate_dropout"
@@ -1389,6 +1521,31 @@ class TradingEngine:
         )
         if settings.KR_SELL_SHADOW_ENABLED:
             context["kr_combined"] = combined_preview
+
+        if (
+            self._cycle_reserve_plan is not None
+            and self._cycle_reserve_plan.status == "ACTIVE"
+            and qty >= 1
+            and price > 0
+        ):
+            pol_row = await db.get_symbol_override_policy(self.conn, symbol)
+            self._cycle_reserve_candidates.append(
+                cash_reserve.HoldingCandidate(
+                    symbol=symbol,
+                    name=sym_name,
+                    qty=qty,
+                    price=price,
+                    avg_price=avg_price,
+                    current_weight=current_weight,
+                    target_weight=target_weight,
+                    combined_dir=str(combined_preview.get("direction") or "HOLD"),
+                    combined_strength=float(combined_preview.get("strength") or 0.0),
+                    is_defensive=is_defensive,
+                    is_etf=is_krx_etf(symbol),
+                    is_cash_parking=False,
+                    disposal_owner=str((pol_row or {}).get("disposal_owner") or "AGENT"),
+                )
+            )
 
         # [Phase 2] Meta-Labeling 2차 확률 게이트 & 연속 사이징 (shadow / active)
         meta_mode = getattr(settings, "META_LABELING_MODE", "off").lower()
@@ -1445,57 +1602,71 @@ class TradingEngine:
             if risk_mode == "active":
                 common_decide_kwargs["risk_size_mult"] = combined_risk_mult
 
-        if wr_policy.is_active_mode3 and not wr_policy.is_stale:
-            action = await signal_engine.decide(
+        action = await signal_engine.decide(
+            **common_decide_kwargs,
+            swing_signal_threshold=live_overlay.swing_buy_threshold,
+            buy_size_mult=live_overlay.buy_size_mult,
+            onboarding_budget_mult=live_overlay.onboarding_budget_mult,
+            onboarding_days_override=live_overlay.onboarding_days_override(settings.ONBOARDING_DAYS),
+            war_room_buy_veto=live_overlay.buy_vetoed,
+        )
+        # Shadow 모드: 미승격 Shadow 규칙이 실전(live_overlay) 결정을 바꿀 때만 증분 감사 원장에 기록
+        if (
+            wr_policy.is_shadow
+            and not wr_policy.is_stale
+            and not shadow_overlay.same_decision_params(live_overlay)
+        ):
+            shadow_action = await signal_engine.decide(
                 **common_decide_kwargs,
-                swing_signal_threshold=wr_policy.swing_buy_threshold,
-                buy_size_mult=wr_policy.buy_size_mult,
-                onboarding_budget_mult=wr_policy.onboarding_budget_mult,
-                onboarding_days_override=wr_days_override,
-                war_room_buy_veto=wr_vetoed,
+                swing_signal_threshold=shadow_overlay.swing_buy_threshold,
+                buy_size_mult=shadow_overlay.buy_size_mult,
+                onboarding_budget_mult=shadow_overlay.onboarding_budget_mult,
+                onboarding_days_override=shadow_overlay.onboarding_days_override(settings.ONBOARDING_DAYS),
+                war_room_buy_veto=shadow_overlay.buy_vetoed,
             )
-        else:
-            action = await signal_engine.decide(**common_decide_kwargs)
-            # Shadow 모드: 실주문은 baseline 그대로 유지하고, 모드 3 적용 시 달라졌을 가상 결정만 원장에 기록
-            if wr_policy.is_shadow and not wr_policy.is_stale:
-                shadow_action = await signal_engine.decide(
-                    **common_decide_kwargs,
-                    swing_signal_threshold=wr_policy.swing_buy_threshold,
-                    buy_size_mult=wr_policy.buy_size_mult,
-                    onboarding_budget_mult=wr_policy.onboarding_budget_mult,
-                    onboarding_days_override=wr_days_override,
-                    war_room_buy_veto=wr_vetoed,
+            diff_pair = _format_shadow_action_diff(action, shadow_action)
+            if diff_pair is not None:
+                base_desc, sh_desc = diff_pair
+                shadow_added_veto = shadow_overlay.buy_vetoed and not live_overlay.buy_vetoed
+                rule_tag = (
+                    shadow_overlay.veto_rule
+                    if (action and action.side == "buy" and shadow_action is None and shadow_added_veto)
+                    else "FALSE_PANIC_ACCEL"
+                    if (
+                        wr_policy.hype_divergence_label == "FALSE_PANIC"
+                        and shadow_action
+                        and action
+                        and shadow_action.qty > action.qty
+                    )
+                    else "HYPE_THRESHOLD_OR_SIZE"
                 )
-                diff_pair = _format_shadow_action_diff(action, shadow_action)
-                if diff_pair is not None:
-                    base_desc, sh_desc = diff_pair
-                    rule_tag = (
-                        wr_veto_rule if (action and action.side == "buy" and shadow_action is None and wr_vetoed)
-                        else "FALSE_PANIC_ACCEL" if (wr_policy.hype_divergence_label == "FALSE_PANIC" and shadow_action and action and shadow_action.qty > action.qty)
-                        else "HYPE_THRESHOLD_OR_SIZE"
-                    )
-                    reason_txt = wr_veto_reason or f"DEFCON {wr_policy.defcon_level} / {wr_policy.hype_divergence_label} (문턱 {wr_policy.swing_buy_threshold:.2f}, 배수 {wr_policy.buy_size_mult:.2f})"
-                    await log_war_room_shadow_event(
-                        profile=settings.PROFILE_NAME,
-                        integration_mode="shadow",
-                        stage="MODE3_SIGNAL",
-                        rule_name=rule_tag,
-                        symbol=symbol,
-                        market="KR",
-                        baseline_action=base_desc,
-                        war_room_action=sh_desc,
-                        ref_price=price,
-                        defcon_level=wr_policy.defcon_level,
-                        regime=wr_policy.current_regime,
-                        reason=reason_txt,
-                    )
+                reason_txt = (
+                    (shadow_overlay.veto_reason if shadow_added_veto else "")
+                    or f"DEFCON {wr_policy.defcon_level} / {wr_policy.hype_divergence_label} "
+                    f"(문턱 {shadow_overlay.swing_buy_threshold:.2f}, 배수 {shadow_overlay.buy_size_mult:.2f})"
+                )
+                await log_war_room_shadow_event(
+                    profile=settings.PROFILE_NAME,
+                    integration_mode="shadow",
+                    stage="MODE3_SIGNAL",
+                    rule_name=rule_tag,
+                    symbol=symbol,
+                    market="KR",
+                    baseline_action=base_desc,
+                    war_room_action=sh_desc,
+                    ref_price=price,
+                    defcon_level=wr_policy.defcon_level,
+                    regime=wr_policy.current_regime,
+                    reason=reason_txt,
+                )
 
         if action is None:
+            wr_veto_note = f", war_room_veto={live_overlay.veto_rule}" if live_overlay.buy_vetoed else ""
             await self._log_no_op(
                 cycle_id, symbol, target_weight,
                 ("정리 대기 - 매도 신호 대기 중 " if winddown_liquidating is not None else "조건 미충족 ")
                 + f"(tech={tech_signal}, intraday={intraday_signal}, flow={flow_signal}, "
-                f"regime={regime_label}, news_veto={context['news_veto']})",
+                f"regime={regime_label}, news_veto={context['news_veto']}{wr_veto_note})",
                 context,
             )
             return False
@@ -1511,6 +1682,13 @@ class TradingEngine:
             if raw_buy_qty in (None, ""):
                 raw_buy_qty = psbl.get("max_buy_qty")
             action.qty = min(action.qty, float(raw_buy_qty or 0))
+            if self._cycle_free_buy_cash is not None and price > 0:
+                reserve_cap = float(int(max(0.0, self._cycle_free_buy_cash) // price))
+                action.qty = min(action.qty, reserve_cap)
+                context["cash_reserve_buy_cap"] = {
+                    "free_buy_cash": round(self._cycle_free_buy_cash, 2),
+                    "qty_cap": reserve_cap,
+                }
         else:
             # 매도가능수량조회(inquire-psbl-sell)는 모의투자에서 "EGW02006 모의투자 TR이
             # 아닙니다"로 거부되는 것을 실제로 확인했다 — 모의투자에서는 이번 사이클 시작에
@@ -1622,6 +1800,9 @@ class TradingEngine:
                 ack_ts=time.time(), exchange_code="KRX",
             )
             self._orders_submitted_in_cycle += 1
+            if action.side == "buy" and self._cycle_free_buy_cash is not None:
+                est_used = float(action.qty) * float(clean_price if clean_price is not None else price)
+                self._cycle_free_buy_cash = max(0.0, self._cycle_free_buy_cash - est_used)
             if winddown_liquidating is not None:
                 await db.mark_winddown_sell_started(self.conn, symbol)
         except KisApiError as e:
@@ -2073,13 +2254,12 @@ class TradingEngine:
             }
             if exit_decision is not None:
                 sell_qty = qty if exit_decision.sell_ratio >= 1.0 else max(1.0, float(int(qty * exit_decision.sell_ratio)))
-                if allocation.enabled() or (fast_us and exit_decision.reason in profit_protection.PROFITS):
-                    policy = await db.get_symbol_override_policy(self.conn, symbol)
-                    if policy and policy.get("disposal_owner") == "MANUAL":
-                        await self._log_no_op(cycle_id, symbol, target_weight, "수동 처분 종목", context)
-                        return
-                    if risk_qty and not profit_only:
-                        sell_qty = risk_qty
+                policy = await db.get_symbol_override_policy(self.conn, symbol)
+                if policy and policy.get("disposal_owner") == "MANUAL":
+                    await self._log_no_op(cycle_id, symbol, target_weight, "수동 처분 종목", context)
+                    return
+                if (allocation.enabled() or (fast_us and exit_decision.reason in profit_protection.PROFITS)) and risk_qty and not profit_only:
+                    sell_qty = risk_qty
                 await self._submit_exit_order_overseas(
                     cycle_id, symbol, exchange, target_weight, current_weight, sell_qty,
                     price_foreign, price_krw, avg_price_krw, exit_decision.reason, context,
@@ -2193,6 +2373,36 @@ class TradingEngine:
                 context["exclusion_reason"] = ovs_exclusion_reason
             except Exception:
                 logger.debug("'%s' 해외 제외 사유 조회 실패 - 기본값 사용", symbol, exc_info=True)
+
+        ovs_combined = signal_engine.combine_signals(
+            tech_signal, intraday_signal, sentiment_signal, valuation_signal, flow=flow_signal
+        )
+        if (
+            self._cycle_reserve_plan is not None
+            and self._cycle_reserve_plan.status == "ACTIVE"
+            and self.is_meritz
+            and qty >= 1
+            and price_foreign > 0
+        ):
+            pol_ovs = await db.get_symbol_override_policy(self.conn, symbol)
+            self._cycle_reserve_candidates.append(
+                cash_reserve.HoldingCandidate(
+                    symbol=symbol,
+                    name=symbol,
+                    qty=qty,
+                    price=price_foreign,
+                    avg_price=eval_avg_price,
+                    current_weight=current_weight,
+                    target_weight=target_weight,
+                    combined_dir=str(ovs_combined.get("direction") or "HOLD"),
+                    combined_strength=float(ovs_combined.get("strength") or 0.0),
+                    is_defensive=is_defensive or (symbol.upper() in cash_reserve.CASH_PARKING_SYMBOLS),
+                    is_etf=(symbol.upper() in cash_reserve.CASH_PARKING_SYMBOLS),
+                    is_cash_parking=(symbol.upper() in cash_reserve.CASH_PARKING_SYMBOLS),
+                    disposal_owner=str((pol_ovs or {}).get("disposal_owner") or "AGENT"),
+                    exchange=exchange,
+                )
+            )
 
         ovs_decide_kwargs = dict(
             symbol=symbol,
@@ -2398,6 +2608,13 @@ class TradingEngine:
             psbl = await meritz_overseas.get_buyable_cash(self.client, exchange, symbol, price_foreign)
             context["buyable_check"] = psbl
             action.qty = min(action.qty, float(psbl.get("max_ord_psbl_qty") or 0))
+            if self._cycle_free_buy_cash is not None and price_foreign > 0:
+                reserve_cap_ovs = float(int(max(0.0, self._cycle_free_buy_cash) // price_foreign))
+                action.qty = min(action.qty, reserve_cap_ovs)
+                context["cash_reserve_buy_cap"] = {
+                    "free_buy_cash": round(self._cycle_free_buy_cash, 2),
+                    "qty_cap": reserve_cap_ovs,
+                }
         else:
             # 해외는 매도가능수량 전용 실시간 재조회 API를 아직 연결하지 않았다 — 이번 사이클
             # 시작에 조회한 present_balance의 주문가능수량(ord_psbl_qty1)을 상한으로 쓴다.
@@ -2476,6 +2693,8 @@ class TradingEngine:
                 ack_price=float(clean_overseas_price), ack_ts=time.time(), exchange_code=exchange,
             )
             self._orders_submitted_in_cycle += 1
+            if action.side == "buy" and self._cycle_free_buy_cash is not None:
+                self._cycle_free_buy_cash = max(0.0, self._cycle_free_buy_cash - float(action.qty) * float(clean_overseas_price))
             if shadow:
                 await db.record_rest_fill(self.conn, intent_id, float(action.qty), clean_overseas_price)
             if winddown_liquidating is not None:
@@ -2498,3 +2717,297 @@ class TradingEngine:
             current_weight - target_weight, tech_signal["direction"], str(sentiment_signal),
             action.side.upper(), action.qty, action.reason, intent_id, context=context,
         )
+
+    async def _backfill_reserve_candidates(
+        self,
+        *,
+        market: str,
+        total_equity: float,
+        holdings_by_symbol: dict,
+        active_weights: Optional[dict] = None,
+    ) -> list:
+        """조기 return(SGOV 과비중 유지, 쿨다운, 일일손실 등)으로 누락된 실제 보유 종목을 보충한다."""
+        candidates = list(self._cycle_reserve_candidates)
+        seen_syms = {c.symbol for c in candidates}
+        w_map = active_weights or {}
+        for sym, h in (holdings_by_symbol or {}).items():
+            if not sym or sym in seen_syms:
+                continue
+            if market == "overseas":
+                qty = float(h.get("cblc_qty13") or h.get("ord_psbl_qty1") or 0)
+                price = float(h.get("ovrs_now_pric1") or h.get("now_pric") or h.get("pchs_avg_pric") or h.get("avg_unpr3") or 0)
+                avg_px = float(h.get("avg_unpr3") or h.get("pchs_avg_pric") or 0)
+                nm = str(h.get("ovrs_item_name") or sym)
+                ex = str(h.get("ovrs_excg_cd") or "NASD")
+                is_park = sym.upper() in cash_reserve.CASH_PARKING_SYMBOLS
+                is_etf = is_park
+                is_def = is_park or market_regime.is_defensive_asset(sym, nm)
+            else:
+                qty = float(h.get("hldg_qty") or h.get("ord_psbl_qty") or 0)
+                price = float(h.get("prpr") or h.get("pchs_avg_pric") or 0)
+                avg_px = float(h.get("pchs_avg_pric") or 0)
+                nm = str(h.get("prdt_name") or sym)
+                ex = None
+                is_park = False
+                is_etf = is_krx_etf(sym)
+                is_def = market_regime.is_defensive_asset(sym, nm)
+            if qty < 1 or price <= 0:
+                continue
+            pol = await db.get_symbol_override_policy(self.conn, sym)
+            candidates.append(
+                cash_reserve.HoldingCandidate(
+                    symbol=sym,
+                    name=nm,
+                    qty=qty,
+                    price=price,
+                    avg_price=avg_px,
+                    current_weight=(qty * price / total_equity) if total_equity > 0 else 0.0,
+                    target_weight=float(w_map.get(sym, 0.0)),
+                    combined_dir="HOLD",
+                    combined_strength=0.0,
+                    is_defensive=is_def,
+                    is_etf=is_etf,
+                    is_cash_parking=is_park,
+                    disposal_owner=str((pol or {}).get("disposal_owner") or "AGENT"),
+                    exchange=ex,
+                )
+            )
+            seen_syms.add(sym)
+        return candidates
+
+    async def _run_cash_reserve_pass(
+        self,
+        *,
+        cycle_id: int,
+        total_equity: float,
+        holdings_by_symbol: dict,
+        active_weights: Optional[dict] = None,
+    ) -> None:
+        """선언적 현금 확보(Cash Reserve) 전용 매도 패스 (국내 KIS + 해외 Meritz 공용).
+
+        기한 여유 시 매도 시그널·수익 과비중 종목부터 PASSIVE_ADAPTIVE 분할 매도하고,
+        마감일 오후/기한 초과(FINAL_DEADLINE)에는 최소 손실 순으로 확정 매도한다.
+        """
+        from datetime import date as _date
+
+        plan = self._cycle_reserve_plan
+        budget = self._cycle_reserve_budget
+        if plan is None or budget is None or plan.status != "ACTIVE" or budget.shortfall <= 0:
+            return
+
+        market = "overseas" if self.is_meritz else "domestic"
+        if market == "overseas":
+            if not _is_us_market_open_now():
+                return
+            now_local = datetime.now(tz=NY)
+            sell_by = _date.fromisoformat(plan.sell_by_date)
+            rem_days = count_us_trading_days(now_local.date(), sell_by)
+        else:
+            if not _is_krx_open_now():
+                return
+            now_local = datetime.now(tz=KST)
+            sell_by = _date.fromisoformat(plan.sell_by_date)
+            rem_days = count_krx_trading_days(now_local.date(), sell_by)
+
+        # 동일 사이클 선행 매도(손절/익절/리밸런싱)로 발생한 미체결 금액을 재차감해 과잉 매도를 차단한다.
+        pending_sell = await db.get_pending_sell_notional(self.conn, market=market)
+        budget = cash_reserve.compute_reserve_budget(
+            total_equity=total_equity,
+            settled_cash=budget.settled_cash,
+            d0_cash=budget.d0_cash,
+            pending_sell_notional=pending_sell,
+            plan=plan,
+        )
+        if budget.shortfall <= 0:
+            logger.info("[CashReserve] #%s 동일 사이클 선행 매도로 부족액 해소 — 추가 매도 스킵", plan.id)
+            return
+
+        candidates = await self._backfill_reserve_candidates(
+            market=market,
+            total_equity=total_equity,
+            holdings_by_symbol=holdings_by_symbol,
+            active_weights=active_weights,
+        )
+
+        if not candidates:
+            return
+
+        phase = cash_reserve.compute_urgency_phase(
+            remaining_trading_days=rem_days,
+            local_hour=now_local.hour,
+            market=market,
+        )
+        max_notional = self.risk.get_max_order_notional(market=market) if self.risk is not None else None
+        orders = cash_reserve.plan_reserve_sells(
+            candidates,
+            budget.shortfall,
+            phase,
+            max_order_notional=max_notional,
+        )
+        if not orders:
+            logger.info(
+                "[CashReserve] #%s %s 단계(%s일 남음) 적격 매도 후보 없음 (부족액 %s)",
+                plan.id, phase, rem_days, f"{budget.shortfall:,.2f}",
+            )
+            return
+
+        cand_by_sym = {c.symbol: c for c in candidates}
+        for order in orders:
+            if self._stop_event.is_set() or await self.risk.is_kill_switch_active():
+                break
+            live_plan = await db.get_active_cash_reserve_plan(self.conn, market=market)
+            if live_plan is None or int(live_plan["id"]) != plan.id or live_plan["status"] != "ACTIVE":
+                logger.info(
+                    "[CashReserve] #%s 사이클 중 계획 종료/상태변경 감지 — 잔여 매도 중단",
+                    plan.id,
+                )
+                break
+            sym = order.symbol
+            cand = cand_by_sym.get(sym)
+            holding = holdings_by_symbol.get(sym) or {}
+            sell_qty = float(int(order.qty))
+
+            if market == "overseas":
+                sellable = float(holding.get("ord_psbl_qty1") or holding.get("cblc_qty13") or sell_qty)
+                sell_qty = min(sell_qty, sellable)
+            else:
+                if settings.IS_MOCK:
+                    sellable = float(holding.get("ord_psbl_qty") or holding.get("hldg_qty") or sell_qty)
+                    sell_qty = min(sell_qty, sellable)
+                else:
+                    psbl = await kis_domestic.get_sellable_qty(self.client, sym)
+                    sell_qty = min(sell_qty, float(psbl.get("ord_psbl_qty") or 0))
+            sell_qty = float(int(sell_qty))
+            if sell_qty <= 0:
+                continue
+
+            ctx = {
+                "cash_reserve_plan_id": plan.id,
+                "cash_reserve_phase": phase,
+                "cash_reserve_priority": order.priority_tag,
+                "cash_reserve_shortfall": round(budget.shortfall, 2),
+                "cash_reserve_remaining_days": rem_days,
+                "price": order.price,
+                "total_equity": total_equity,
+                "current_weight": cand.current_weight if cand else 0.0,
+                "target_weight": cand.target_weight if cand else 0.0,
+            }
+            if market == "overseas":
+                ex = order.exchange or "NASD"
+                exec_mode = getattr(settings, "EXECUTION_MODE", "off").lower()
+                exec_plan = self._plan_overseas_execution(
+                    side="sell",
+                    reason=order.reason,
+                    arrival_price=order.price,
+                    atr_pct=None,
+                    context=ctx,
+                    is_exit_order=(order.reason == "cash_reserve_urgent"),
+                )
+                eff_price = float(adjust_to_tick_size(order.price, market="overseas"))
+                if exec_plan is not None and exec_mode == "active" and exec_plan.limit_price and exec_plan.limit_price > 0:
+                    eff_price = float(exec_plan.limit_price)
+                try:
+                    intent_id = await db.create_order_intent(
+                        self.conn, cycle_id, sym, "sell", sell_qty, "limit", eff_price,
+                        order.reason, market="overseas",
+                        arrival_price=order.price,
+                        execution_style=exec_plan.urgency if exec_plan is not None else None,
+                        sell_basis=cand.avg_price if cand else None,
+                    )
+                except (aiosqlite.IntegrityError, db.StaleTargetError):
+                    continue
+                try:
+                    shadow = getattr(settings, "SHADOW_MODE", False)
+                    res = await guarded_send(
+                        self.conn, intent_id, meritz_overseas.order,
+                        self.client, ex, sym, "sell", int(sell_qty), eff_price, shadow=shadow,
+                    )
+                    order_no = res.get("ODNO") or res.get("odno")
+                    await db.update_order_intent(
+                        self.conn, intent_id, status="FILLED" if shadow else "SUBMITTED", kis_order_no=order_no
+                    )
+                    await db.record_execution_telemetry(
+                        self.conn, intent_id, ack_price=eff_price, ack_ts=time.time(), exchange_code=ex
+                    )
+                    if shadow:
+                        await db.record_rest_fill(self.conn, intent_id, sell_qty, eff_price)
+                    self._orders_submitted_in_cycle += 1
+                    await db.log_decision(
+                        self.conn, cycle_id, sym,
+                        cand.current_weight if cand else 0.0, cand.target_weight if cand else 0.0,
+                        (cand.current_weight - cand.target_weight) if cand else 0.0,
+                        cand.combined_dir if cand else "HOLD", "None",
+                        "SELL", sell_qty, order.reason, intent_id, context=ctx,
+                    )
+                except TradingHalted as e:
+                    logger.warning("[CashReserve] '%s' 해외 매도 보류(TradingHalted): %s", sym, e)
+                    continue
+                except (KisApiError, MeritzApiError) as e:
+                    await db.update_order_intent(self.conn, intent_id, status="REJECTED")
+                    err_msg = getattr(e, "msg1", None) or getattr(e, "rsp_msg", None) or str(e)
+                    await db.log_decision(
+                        self.conn, cycle_id, sym,
+                        cand.current_weight if cand else 0.0, cand.target_weight if cand else 0.0,
+                        0.0, "HOLD", "None", "SELL", sell_qty, f"현금확보 매도 거부: {err_msg}",
+                        intent_id, context=ctx,
+                    )
+            else:
+                exec_mode = getattr(settings, "EXECUTION_MODE", "off").lower()
+                exec_plan = await self._plan_domestic_execution(
+                    symbol=sym, side="sell", reason=order.reason, arrival_price=order.price,
+                    signal_strength=cand.combined_strength if cand else 0.5,
+                    ws_snapshot=self._stream_aggregator.get_snapshot(sym), context=ctx,
+                )
+                eff_order_type = "limit"
+                eff_price: Optional[float] = order.price
+                exec_style = exec_plan.urgency if exec_plan is not None else None
+                if exec_plan is not None and exec_mode == "active":
+                    eff_order_type = exec_plan.order_type
+                    eff_price = exec_plan.limit_price if eff_order_type == "limit" else None
+                clean_px = (
+                    adjust_to_tick_size(eff_price, market="domestic", is_etf=is_krx_etf(sym), side="sell")
+                    if eff_price is not None and eff_price > 0
+                    else None
+                )
+                try:
+                    intent_id = await db.create_order_intent(
+                        self.conn, cycle_id, sym, "sell", sell_qty, eff_order_type, clean_px,
+                        order.reason, market="domestic",
+                        arrival_price=order.price, execution_style=exec_style,
+                        sell_basis=cand.avg_price if cand else None,
+                    )
+                except (aiosqlite.IntegrityError, db.StaleTargetError):
+                    continue
+                try:
+                    res = await guarded_send(
+                        self.conn, intent_id, kis_domestic.order_cash,
+                        self.client, sym, "sell", int(sell_qty), clean_px,
+                    )
+                    odno = res.get("ODNO") or res.get("odno")
+                    await db.update_order_intent(self.conn, intent_id, status="SUBMITTED", kis_order_no=odno)
+                    await db.record_execution_telemetry(
+                        self.conn, intent_id,
+                        ack_price=float(clean_px if clean_px is not None else order.price),
+                        ack_ts=time.time(), exchange_code="KRX",
+                    )
+                    self._orders_submitted_in_cycle += 1
+                    await db.log_decision(
+                        self.conn, cycle_id, sym,
+                        cand.current_weight if cand else 0.0, cand.target_weight if cand else 0.0,
+                        (cand.current_weight - cand.target_weight) if cand else 0.0,
+                        cand.combined_dir if cand else "HOLD", "None",
+                        "SELL", sell_qty, order.reason, intent_id, context=ctx,
+                    )
+                except TradingHalted as e:
+                    logger.warning("[CashReserve] '%s' 국내 매도 보류(TradingHalted): %s", sym, e)
+                    continue
+                except KisApiError as e:
+                    await db.update_order_intent(self.conn, intent_id, status="REJECTED")
+                    await self.risk.record_order_rejection()
+                    await db.log_decision(
+                        self.conn, cycle_id, sym,
+                        cand.current_weight if cand else 0.0, cand.target_weight if cand else 0.0,
+                        0.0, "HOLD", "None", "SELL", sell_qty, f"현금확보 매도 거부: {e.msg1}",
+                        intent_id, context=ctx,
+                    )
+

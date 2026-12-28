@@ -37,6 +37,7 @@ EMERGENCY_EXIT_REASONS = frozenset({
     "INCOME_NAV_BREAK",
     "winddown_liquidation",
     "risk_excluded_liquidation",
+    "cash_reserve_urgent",
 })
 
 # 개장 직후 호가 공백/허수 갭 노이즈 회피 대상 (신규 매수 전용)

@@ -216,6 +216,25 @@ async def tick(conn, client):
     if due or not await db.get_state(conn, "ledger_balance_at") or await db.get_state(conn, "ledger_health") != "ok":
         positions = await read_holdings(client, market)
         await snapshot(conn, market, {s: p[0] for s, p in positions.items()}, positions=positions)
+    # 최근 15일 내 close/next/weekend 체크가 끝났지만 ledger_period_status가 누락된 날짜도 복구한다.
+    orphan_rows = await rows(
+        conn,
+        """
+        SELECT DISTINCT c.trading_day
+        FROM ledger_checks c
+        WHERE c.market = ?
+          AND c.stage IN ('close', 'next', 'weekend')
+          AND c.checked_at > ?
+          AND NOT EXISTS (
+              SELECT 1 FROM ledger_period_status s
+              WHERE s.market = c.market AND s.trading_day = c.trading_day
+          )
+        """,
+        (market, time.time() - 15 * 86400),
+    )
+    for r in orphan_rows:
+        if r["trading_day"] not in eod_days:
+            eod_days.append(r["trading_day"])
     for day in eod_days:
         try:
             await audit_eod_bidirectional(conn, market, day)
