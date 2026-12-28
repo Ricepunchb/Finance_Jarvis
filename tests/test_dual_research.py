@@ -37,8 +37,53 @@ def test_keep_class_and_validate_venue():
     assert normalize_symbol("MSFT.OQ", "0537") == "MSFT"
     assert normalize_symbol("MSFT.OQ", "NYSE") == "MSFT.OQ"
     assert normalize_symbol("BRK.B", "NYSE") == "BRK.B"
+    assert normalize_symbol("HSAI.OQ", "") == "HSAI"
+    assert normalize_symbol("SGOV.NY", "") == "SGOV"
+    assert normalize_symbol("ANGX.NY", "NYSE") == "ANGX"
+    assert normalize_symbol("SPY.AX", "") == "SPY"
+    assert normalize_symbol("SPY.AX", "AMEX") == "SPY"
+    assert normalize_symbol("BF.A", "") == "BF.A"
+    assert normalize_symbol("BF.A", "AMEX") == "BF.A"
+    assert venue({"iscd": "HSAI.OQ"}) == "NASD"
+    assert venue({"iscd": "SGOV.NY"}) == "NYSE"
+    assert venue({"iscd": "SPY.AX"}) == "AMEX"
     with pytest.raises(ValueError):
         venue(dict(ovrs_excg_cd="NASD", ovrs_exch_vndr_idno="0321"))
+
+
+def test_ledger_normalize_meritz_empty_venue_suffix():
+    from core.ledger.model import normalize as normalize_order
+
+    hsai_row = {
+        "odno": "495982",
+        "orgl_oder_no": 0,
+        "pdno": "HSAI.OQ",
+        "iscd": "HSAI.OQ",
+        "ovrs_excg_cd": "",
+        "sll_buy_dvsn_cd": "02",
+        "ft_ord_qty": "14",
+        "ft_ccld_qty": "14",
+        "cntg_camt": "237.9600",
+        "ncnt_odqt": 0,
+        "cntg_no": 0,
+    }
+    sgov_row = {
+        "odno": "495987",
+        "orgl_oder_no": 0,
+        "pdno": "SGOV.NY",
+        "iscd": "SGOV.NY",
+        "ovrs_excg_cd": "",
+        "sll_buy_dvsn_cd": "02",
+        "ft_ord_qty": "1",
+        "ft_ccld_qty": "0",
+        "cntg_camt": "0.0000",
+        "ncnt_odqt": 1,
+        "cntg_no": 0,
+    }
+    o_hsai = normalize_order(hsai_row, "overseas")
+    o_sgov = normalize_order(sgov_row, "overseas")
+    assert (o_hsai.symbol, o_hsai.exchange, o_hsai.status) == ("HSAI", "NASD", "FILLED")
+    assert (o_sgov.symbol, o_sgov.exchange, o_sgov.status) == ("SGOV", "NYSE", "SUBMITTED")
 
 
 def fixture_ledger():
