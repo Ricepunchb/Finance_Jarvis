@@ -20,6 +20,7 @@ from zoneinfo import ZoneInfo
 import aiosqlite
 
 from core import (
+    isa_live,
     cash_reserve, db, execution, exit_guard, flow_signals, indicators, intraday, kis_domestic, kr_sell_shadow, market_regime,
     market_stream, meritz_overseas, meta_labeling, order_manager, portfolio_risk, profit_protection, proxy_mapping, reconciliation, signal_engine,
 )
@@ -319,6 +320,8 @@ class TradingEngine:
         """분 단위 급락/급등 이벤트 Fast-Path 핸들러."""
         if self.conn is None or self.risk is None or self._stop_event.is_set():
             return
+        if await isa_live.enabled(self.conn):
+            return
         if not _is_krx_open_now() or await self.risk.is_kill_switch_active():
             return
 
@@ -579,6 +582,7 @@ class TradingEngine:
         if await self.risk.is_kill_switch_active() or (us and await get_effective_domestic_only(self.conn)):
             return
         weights = await db.get_active_target_weights(self.conn)
+        monthly_isa = await isa_live.enabled(self.conn)
         if us:
             balance = await meritz_overseas.get_present_balance_usd(self.client)
             equity = float(balance["totals"].get("tot_asst_amt") or 0)
@@ -602,6 +606,8 @@ class TradingEngine:
             if self._stop_event.is_set() or await self.risk.is_kill_switch_active():
                 break
             symbol = h.get("pdno")
+            if monthly_isa and symbol not in isa_live.LEGACY:
+                continue
             if not symbol or float(h.get("cblc_qty13" if us else "hldg_qty") or 0) <= 0:
                 continue
             try:
@@ -609,6 +615,8 @@ class TradingEngine:
                 if not position or position["qty"] <= 0:
                     continue
                 target = weights.get(symbol, 0.)
+                if monthly_isa:
+                    target = isa_live.LEGACY[symbol]
                 if us:
                     exchange = h.get("ovrs_excg_cd") or info.get(symbol, {}).get("exchange")
                     if not _is_market_open("overseas", exchange):
@@ -784,8 +792,14 @@ class TradingEngine:
             if s not in active_weights:
                 all_symbols.append(s)
 
+        monthly_isa = await isa_live.enabled(self.conn)
+        if monthly_isa:
+            # No excluded-liquidation, swing orders or tactical exits on monthly ETF holdings.
+            await isa_live.run_month(self, cycle_id, balance, holdings_by_symbol, ws_ok)
+            all_symbols = sorted(held_domestic_symbols.intersection(isa_live.LEGACY))
+
         # 국내 웹소켓 시장 스트림 구독 동기화 + 시장 레짐(RISK_OFF) 1회 평가
-        if not self.is_meritz and _is_krx_open_now():
+        if not monthly_isa and not self.is_meritz and _is_krx_open_now():
             domestic_subs = [
                 s for s in all_symbols
                 if (symbol_info.get(s) or {}).get("market", "domestic") != "overseas"
@@ -839,6 +853,12 @@ class TradingEngine:
         for symbol in all_symbols:
             if self._stop_event.is_set() or await self.risk.is_kill_switch_active():
                 break
+            if monthly_isa:
+                await self._process_symbol(
+                    cycle_id, symbol, isa_live.LEGACY[symbol], holdings_by_symbol[symbol],
+                    total_equity, ws_ok, profit_only=True,
+                )
+                continue
             info = symbol_info.get(symbol) or {}
             if symbol not in symbol_info:
                 if symbol in held_overseas_symbols:

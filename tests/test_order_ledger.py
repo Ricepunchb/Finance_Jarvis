@@ -249,3 +249,209 @@ def test_existing_manual_order_migration_and_old_writer(replay):
         await c.execute(old_insert, (KR, day, "8", *args[3:]))
         assert [r[0] for r in await rows(c, "SELECT order_source FROM broker_orders")] == [
             "계좌주 수동 매매", "계좌주 수동 매매"]
+
+
+def test_domestic_day_expiry_zero_fill_and_guards(replay, monkeypatch):
+    @replay
+    async def run(c, _):
+        day = "20261222"
+        now = datetime(2026, 12, 22, 12, tzinfo=zone(KR)).timestamp()
+        iid = await submit(c, "005930", 2, 101, market=KR)
+        await c.execute("UPDATE order_intents SET created_at=? WHERE intent_id=?", (now, iid))
+        await c.execute(
+            "INSERT INTO ledger_holds VALUES(?,?,?,?,?)",
+            (KR, "005930", "UNVERIFIED_OPEN_ORDER", "absent", now),
+        )
+        await c.commit()
+        open_row = dict(kr("005930", 101, 2, 0, 0), ord_dt=day)
+        rsvn_row = dict(open_row, rsvn_ord_end_dt="20261230")
+
+        async def check(row, expected="SUBMITTED", complete=True):
+            assert not await audit_day(c, KR, day, [row], complete=complete)
+            for table in ("order_intents", "broker_orders"):
+                assert (await rows(c, f"SELECT status FROM {table}"))[0][0] == expected
+
+        with monkeypatch.context() as m:
+            # Same trading day must stay open.
+            m.setattr(time, "time", lambda: now + 3600)
+            await check(open_row, "SUBMITTED")
+            # Next day but incomplete page or active reservation order must stay open.
+            m.setattr(time, "time", lambda: now + 86400)
+            await check(open_row, "SUBMITTED", complete=False)
+            await check(rsvn_row, "SUBMITTED")
+            # Complete history after KST rollover resolves to CANCELLED idempotently.
+            await check(open_row, "CANCELLED")
+            await check(open_row, "CANCELLED")
+
+        assert not await rows(c, "SELECT * FROM fills")
+        assert not await rows(c, "SELECT * FROM ledger_holds")
+        assert len(await rows(c, "SELECT * FROM reconciliation_log WHERE kind='KIS_DAY_EXPIRED'")) == 1
+        assert len(await rows(c, "SELECT * FROM reconciliation_log WHERE kind='RESOLVED' AND detail='UNVERIFIED_OPEN_ORDER'")) == 1
+
+
+def test_domestic_day_expiry_partial_fill_and_revised_chain(replay, monkeypatch):
+    @replay
+    async def run(c, _):
+        day = "20261222"
+        now = datetime(2026, 12, 22, 12, tzinfo=zone(KR)).timestamp()
+        iid = await submit(c, "000660", 10, 1, market=KR)
+        await db.record_order_revision(c, iid, 105, new_order_no="2")
+        await c.execute("UPDATE order_intents SET created_at=? WHERE intent_id=?", (now, iid))
+        await c.commit()
+        parent = dict(kr("000660", 1, 10, 4, 400), ord_dt=day)
+        child = dict(kr("000660", 2, 6, 0, 0), ord_dt=day, orgn_odno="1")
+
+        with monkeypatch.context() as m:
+            m.setattr(time, "time", lambda: now + 86400)
+            changes = await audit_day(c, KR, day, [parent, child])
+            assert len(changes) == 1
+            assert not await audit_day(c, KR, day, [parent, child])
+
+        assert await totals(c, iid) == (4, Decimal("400"))
+        assert (await rows(c, "SELECT status FROM order_intents WHERE intent_id=?", (iid,)))[0][0] == "CANCELLED"
+        assert (await rows(c, "SELECT status FROM broker_orders WHERE order_no='2'"))[0][0] == "CANCELLED"
+        assert len(await rows(c, "SELECT * FROM reconciliation_log WHERE kind='KIS_DAY_EXPIRED'")) == 1
+
+
+def test_domestic_day_expiry_manual_order_clears_hold(replay, monkeypatch):
+    @replay
+    async def run(c, _):
+        day = "20261222"
+        now = datetime(2026, 12, 22, 12, tzinfo=zone(KR)).timestamp()
+        manual = dict(kr("035420", 77, 3, 0, 0, "sell"), ord_dt=day)
+        with monkeypatch.context() as m:
+            m.setattr(time, "time", lambda: now)
+            await audit_day(c, KR, day, [manual])
+            assert (await rows(c, "SELECT reason FROM ledger_holds"))[0][0] == f"EXTERNAL:{day}/77"
+            m.setattr(time, "time", lambda: now + 86400)
+            await audit_day(c, KR, day, [manual])
+            await audit_day(c, KR, day, [manual])
+
+        assert not await rows(c, "SELECT * FROM order_intents")
+        assert not await rows(c, "SELECT * FROM fills")
+        assert not await rows(c, "SELECT * FROM ledger_holds")
+        assert (await rows(c, "SELECT status FROM broker_orders WHERE order_no='77'"))[0][0] == "CANCELLED"
+        assert len(await rows(c, "SELECT * FROM reconciliation_log WHERE kind='KIS_DAY_EXPIRED'")) == 1
+
+
+def test_meritz_day_expiry_partial_fill(replay, monkeypatch):
+    monkeypatch.setattr(settings, "BROKER", "meritz")
+
+    @replay
+    async def run(c, _):
+        day = "20261222"
+        now = datetime(2026, 12, 22, 12, tzinfo=zone(US)).timestamp()
+        iid = await submit(c, "SGOV", 10, 501, market=US)
+        await c.execute("UPDATE order_intents SET created_at=? WHERE intent_id=?", (now, iid))
+        await c.commit()
+        working = dict(meritz_row(day, 4, "401.20", 6), pdno="SGOV", odno="501", ft_ord_qty=10)
+        expired = dict(working, ncnt_odqt=0)
+
+        with monkeypatch.context() as m:
+            m.setattr(time, "time", lambda: now)
+            assert len(await audit_day(c, US, day, [working])) == 1
+            assert (await rows(c, "SELECT status FROM order_intents"))[0][0] == "PARTIALLY_FILLED"
+            m.setattr(time, "time", lambda: now + 86400)
+            assert not await audit_day(c, US, day, [expired])
+            assert not await audit_day(c, US, day, [expired])
+
+        assert await totals(c, iid) == (4, Decimal("401.20"))
+        assert (await rows(c, "SELECT status FROM order_intents"))[0][0] == "CANCELLED"
+        assert (await rows(c, "SELECT status FROM broker_orders WHERE order_no='501'"))[0][0] == "CANCELLED"
+        assert len(await rows(c, "SELECT * FROM reconciliation_log WHERE kind='MERITZ_DAY_EXPIRED'")) == 1
+
+
+def test_meritz_day_expiry_revised_chain(replay, monkeypatch):
+    monkeypatch.setattr(settings, "BROKER", "meritz")
+
+    @replay
+    async def run(c, _):
+        day = "20261222"
+        now = datetime(2026, 12, 22, 12, tzinfo=zone(US)).timestamp()
+        iid = await submit(c, "OZEM", 5, 100, market=US)
+        await db.record_order_revision(c, iid, 31.0, new_order_no="101")
+        await c.execute("UPDATE order_intents SET created_at=? WHERE intent_id=?", (now, iid))
+        await c.commit()
+        parent = dict(meritz_row(day, 0, "0", 0), pdno="OZEM", odno="100", ft_ord_qty=5)
+        child_working = dict(
+            meritz_row(day, 0, "0", 5),
+            pdno="OZEM", odno="101", orgl_oder_no="100", ft_ord_qty=5, oder_rctf_cncl_cls_code="1",
+        )
+        child_expired = dict(child_working, ncnt_odqt=0)
+
+        with monkeypatch.context() as m:
+            m.setattr(time, "time", lambda: now)
+            await audit_day(c, US, day, [parent, child_working])
+            assert (await rows(c, "SELECT status FROM order_intents"))[0][0] == "SUBMITTED"
+            m.setattr(time, "time", lambda: now + 86400)
+            await audit_day(c, US, day, [parent, child_expired])
+            await audit_day(c, US, day, [parent, child_expired])
+
+        assert not await rows(c, "SELECT * FROM fills")
+        assert (await rows(c, "SELECT status FROM order_intents"))[0][0] == "CANCELLED"
+        assert (await rows(c, "SELECT status FROM broker_orders WHERE order_no='101'"))[0][0] == "CANCELLED"
+        assert len(await rows(c, "SELECT * FROM reconciliation_log WHERE kind='MERITZ_DAY_EXPIRED'")) == 1
+
+
+def test_meritz_day_expiry_manual_order_clears_hold(replay, monkeypatch):
+    monkeypatch.setattr(settings, "BROKER", "meritz")
+
+    @replay
+    async def run(c, _):
+        day = "20261222"
+        now = datetime(2026, 12, 22, 12, tzinfo=zone(US)).timestamp()
+        working = dict(meritz_row(day, 0, "0", 2), pdno="SGOV", odno="888", ft_ord_qty=2)
+        expired = dict(working, ncnt_odqt=0)
+
+        with monkeypatch.context() as m:
+            m.setattr(time, "time", lambda: now)
+            await audit_day(c, US, day, [working])
+            assert (await rows(c, "SELECT reason FROM ledger_holds"))[0][0] == f"EXTERNAL:{day}/888"
+            m.setattr(time, "time", lambda: now + 86400)
+            await audit_day(c, US, day, [expired])
+            await audit_day(c, US, day, [expired])
+
+        assert not await rows(c, "SELECT * FROM order_intents")
+        assert not await rows(c, "SELECT * FROM fills")
+        assert not await rows(c, "SELECT * FROM ledger_holds")
+        assert (await rows(c, "SELECT status FROM broker_orders WHERE order_no='888'"))[0][0] == "CANCELLED"
+        assert len(await rows(c, "SELECT * FROM reconciliation_log WHERE kind='MERITZ_DAY_EXPIRED'")) == 1
+
+
+def test_service_tick_rechecks_provisional_past_day_on_open_resolution(replay, monkeypatch):
+    monkeypatch.setattr(settings, "BROKER", "kis")
+    monkeypatch.setattr(settings, "IS_MOCK", True)
+
+    @replay
+    async def run(c, _):
+        day = "20261222"
+        t_day = datetime(2026, 12, 22, 10, tzinfo=zone(KR)).timestamp()
+        manual = dict(kr("035420", 99, 2, 0, 0, "buy"), ord_dt=day)
+        await c.execute(
+            "INSERT INTO ledger_baseline_statements("
+            "market,statement_date,symbol,qty,cash_balance,currency,source,verified_at,note"
+            ") VALUES(?,?,?,?,?,?,?,?,?)",
+            (KR, day, "035420", 0.0, 0.0, "KRW", "kis_balance_api", t_day, ""),
+        )
+        await c.commit()
+
+        from core.kis_domestic import PagedRows
+        from core.ledger.reconcile import audit_eod_bidirectional
+
+        with monkeypatch.context() as m:
+            m.setattr(time, "time", lambda: t_day)
+            await audit_day(c, KR, day, [manual], exchange_scope="ALL")
+            status_before = await audit_eod_bidirectional(c, KR, day)
+            assert status_before["status"] == "PROVISIONAL"
+
+            # Next day tick: EXTERNAL hold triggers ("open") audit, clears hold, and promotes PROVISIONAL -> CONFIRMED.
+            next_day = datetime(2026, 12, 23, 10, tzinfo=zone(KR)).timestamp()
+            m.setattr(time, "time", lambda: next_day)
+            m.setattr(service, "fetch_day", AsyncMock(return_value=PagedRows([manual], pages=1, complete=True, exchange_scope="ALL")))
+            m.setattr(service, "read_holdings", AsyncMock(return_value={}))
+            m.setattr(service, "schedule", lambda market, now: [])
+            await service.tick(c, object())
+
+        assert not await rows(c, "SELECT * FROM ledger_holds")
+        period = (await rows(c, "SELECT status FROM ledger_period_status WHERE market=? AND trading_day=?", (KR, day)))[0][0]
+        assert period == "CONFIRMED"

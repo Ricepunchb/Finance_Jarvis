@@ -175,7 +175,7 @@ async def tick(conn, client):
     external = await rows(conn, "SELECT reason FROM ledger_holds WHERE market=? AND reason LIKE 'EXTERNAL:%'", (market,))
     for row in external:
         day = row[0].split(":")[1].split("/")[0]
-        if (day, "session") not in jobs:
+        if (day, "session") not in jobs and (day, "open") not in jobs:
             jobs.append((day, "open"))
     hot = bool(external) or any(time.time() - i["created_at"] < 86400 for i in pending)
     checks = {(r["trading_day"], r["stage"]): r["checked_at"] for r in await rows(
@@ -206,6 +206,14 @@ async def tick(conn, client):
                 await notify(changes)
             if any(s in ("close", "next", "weekend") for s in stages):
                 eod_days.append(day)
+            elif day < trading_day(time.time(), market):
+                ps = await rows(
+                    conn,
+                    "SELECT status FROM ledger_period_status WHERE market=? AND trading_day=?",
+                    (market, day),
+                )
+                if changes or (ps and ps[0]["status"] != "CONFIRMED"):
+                    eod_days.append(day)
         except Exception as exc:
             failure = exc
         if settings.IS_MOCK:

@@ -243,6 +243,8 @@ async def get_config():
     """UI가 리스크/LLM 설정값을 보여주기 위한 읽기전용 엔드포인트. 비밀값(API 키 원문)은 노출하지 않는다."""
     conn = await db.get_connection()
     try:
+        from core import isa_live
+        monthly_isa = await isa_live.enabled(conn)
         is_domestic = await get_effective_domestic_only(conn)
         is_proxy = await get_effective_proxy_trading(conn)
     finally:
@@ -252,6 +254,7 @@ async def get_config():
         "is_mock": settings.IS_MOCK,
         "domestic_only": is_domestic,
         "proxy_trading_enabled": is_proxy,
+        "isa_monthly_etf": isa_live.TARGET if monthly_isa else None,
         "cycle_interval_sec": CYCLE_INTERVAL_SEC,
         "us_managed_allocation": settings.US_MANAGED_ALLOCATION,
         "us_strategy_mode": settings.us_strategy_mode if settings.BROKER == "meritz" else None,

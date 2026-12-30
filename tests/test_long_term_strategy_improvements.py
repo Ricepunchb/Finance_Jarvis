@@ -203,6 +203,66 @@ def test_drift_trigger_ignores_pending_liquidation_zero_target_symbols(monkeypat
     asyncio.run(run())
 
 
+def test_drift_distinguishes_entry_from_lost_exposure(monkeypatch, initialized_account):
+    monkeypatch.setattr(settings, "REBALANCE_BAND_PCT", 0.05)
+    monkeypatch.setattr(settings, "AI_REBALANCE_DRIFT_TRIGGER_BUFFER_PCT", 0.05)
+    balance = AsyncMock(return_value={"summary": {"nass_amt": "1000000"}})
+    monkeypatch.setattr(portfolio_scheduler.kis_domestic, "get_balance", balance)
+    monkeypatch.setattr(
+        portfolio_scheduler.kis_domestic, "get_price", AsyncMock(return_value={"stck_prpr": "10000"}),
+    )
+
+    async def run():
+        conn = await db.get_connection()
+        try:
+            sched = portfolio_scheduler.PortfolioScheduler(client=MagicMock())
+            symbol = "005930"
+            await db.add_portfolio_symbol(conn, symbol, market="domestic")
+            proposal = await db.propose_target_weight(conn, symbol, 0.20, "manual")
+            await db.decide_target_weight(conn, proposal, True)
+
+            # 첫 매수 대기, 이어서 4%까지 분할 진입
+            assert await sched._drift_trigger_detail(conn) is None
+            balance.assert_not_awaited()
+            await db.upsert_position(conn, symbol, 4, 10000)
+            assert await sched._drift_trigger_detail(conn) is None
+
+            # NO_OP 관측만으로도 목표 밴드 도달 후 이탈을 구분한다.
+            await db.log_decision(
+                conn, 1, symbol, None, 0.20, None, "N/A", "N/A", "NO_OP", None,
+                "hold", context={"current_weight": 0.15},
+            )
+            detail = await sched._drift_trigger_detail(conn)
+            assert detail and symbol in detail
+
+            # 전량 매도 후 재진입하면 이전 보유 기간의 관측값은 무효다.
+            await db.upsert_position(conn, symbol, 0, 0)
+            assert await sched._drift_trigger_detail(conn) is None
+            await db.upsert_position(conn, symbol, 4, 10000)
+            assert await sched._drift_trigger_detail(conn) is None
+            await db.log_decision(
+                conn, 2, symbol, 0.19, 0.20, -0.01, "SELL", "N/A", "SELL", 15, "swing_signal",
+            )
+            detail = await sched._drift_trigger_detail(conn)
+            assert detail and symbol in detail
+
+            # 새 계획 승인 후에는 이미 검토한 저비중으로 다시 기안하지 않는다.
+            proposal = await db.propose_target_weight(conn, symbol, 0.20, "manual")
+            await db.decide_target_weight(conn, proposal, True)
+            assert await sched._drift_trigger_detail(conn) is None
+
+            # 과비중은 관측 이력 없이도 한도를 초과하는 즉시 재검토한다.
+            await db.upsert_position(conn, symbol, 30, 10000)
+            assert await sched._drift_trigger_detail(conn) is None
+            await db.upsert_position(conn, symbol, 31, 10000)
+            detail = await sched._drift_trigger_detail(conn)
+            assert detail and symbol in detail
+        finally:
+            await conn.close()
+
+    asyncio.run(run())
+
+
 def test_cooldown_active_respects_consolidation_mode(monkeypatch):
     async def run():
         async with aiosqlite.connect(":memory:") as conn:

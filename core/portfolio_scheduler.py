@@ -88,6 +88,9 @@ class PortfolioScheduler:
 
         conn = await db.get_connection()
         try:
+            from core import isa_live
+            if await isa_live.enabled(conn):
+                return
             refreshed = await self._maybe_refresh_discovery(conn)
             try:
                 await self._warm_shadow_cache(conn, datetime.now(KST))
@@ -487,6 +490,26 @@ class PortfolioScheduler:
         detail = f"고득점 발굴 포착: {top['symbol']}({top.get('name', '')}) 점수 {float(top['score']):.2f} [{angle_str}]{extra}"
         return detail if mark_triggered else (detail, mark_syms)
 
+    async def _reached_weight_floor(self, conn, symbol: str, floor: float) -> bool:
+        """현재 목표 승인과 최근 진입 이후에 밴드 하단 이상을 관측했는지 확인한다."""
+        # NO_OP는 current_weight 컬럼을 비우고 context_json에 관측 비중을 남긴다.
+        cur = await conn.execute(
+            """
+            SELECT 1 FROM active_target_weights a
+            JOIN positions p ON p.symbol = a.symbol
+            JOIN decision_log d ON d.symbol = a.symbol
+            WHERE a.symbol = ? AND p.qty > 0
+              AND d.ts >= MAX(a.approved_at, COALESCE(p.entry_opened_at, 0))
+              AND COALESCE(d.current_weight,
+                    CASE WHEN json_valid(d.context_json)
+                         THEN CAST(json_extract(d.context_json, '$.current_weight') AS REAL)
+                    END) >= ?
+            LIMIT 1
+            """,
+            (symbol, round(floor, 12)),
+        )
+        return await cur.fetchone() is not None
+
     async def _drift_trigger_detail(self, conn) -> Optional[str]:
         """국내 종목만 검사한다 - 해외는 환율까지 조회해야 해 이 저빈도 체크의 범위를
         벗어난다 (해외 종목의 드리프트는 정기(SCHEDULED) 트리거가 대신 커버한다)."""
@@ -495,9 +518,11 @@ class PortfolioScheduler:
             return None
         symbol_info = await db.get_portfolio_symbol_info(conn)
         positions = await db.get_positions(conn)
+        # 진입 대기와 편출 후 청산 대기는 매매 엔진이 처리한다.
         domestic_symbols = [
-            s for s in active_weights
-            if (symbol_info.get(s) or {}).get("market", "domestic") == "domestic"
+            s for s, target in active_weights.items()
+            if target > 0 and float(positions.get(s, {}).get("qty") or 0) > 0
+            and symbol_info.get(s, {}).get("market", "domestic") == "domestic"
         ]
         if not domestic_symbols:
             return None
@@ -519,18 +544,20 @@ class PortfolioScheduler:
                 continue
             if price <= 0:
                 continue
-            qty = float((positions.get(symbol) or {}).get("qty") or 0)
+            qty = float(positions[symbol]["qty"])
             current_weight = (qty * price) / total_equity
             target = active_weights[symbol]
-            if target <= 0:
-                # 이미 제외(목표비중 0)되어 트레이딩 엔진의 청산을 기다리는 종목은
-                # 드리프트 리밸런싱 트리거 대상에서 제외한다(휴장일 연쇄 리밸런스·제외 사유 덮어쓰기 방지).
-                continue
             drift = rebalancer.compute_drift(current_weight, target, settings.REBALANCE_BAND_PCT)
-            if not drift.in_band and abs(drift.drift) > (
-                settings.REBALANCE_BAND_PCT + settings.AI_REBALANCE_DRIFT_TRIGGER_BUFFER_PCT
+            threshold = drift.band + settings.AI_REBALANCE_DRIFT_TRIGGER_BUFFER_PCT
+            exceeds_threshold = round(abs(drift.drift), 12) > round(threshold, 12)
+            if drift.in_band or not exceeds_threshold:
+                continue
+            # 분할 매수 중인 저비중은 허용한다. 밴드에 도달한 뒤 다시 이탈하면 재검토한다.
+            if drift.required_direction == "BUY" and not await self._reached_weight_floor(
+                conn, symbol, drift.edge_weight(),
             ):
-                return f"{symbol} 드리프트 {drift.drift:+.1%} (목표 {target:.1%}, 현재 {current_weight:.1%})"
+                continue
+            return f"{symbol} 드리프트 {drift.drift:+.1%} (목표 {target:.1%}, 현재 {current_weight:.1%})"
         return None
 
     async def _news_event_trigger_detail(self, conn) -> Optional[str]:
